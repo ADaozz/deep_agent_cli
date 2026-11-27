@@ -18,6 +18,7 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.layout.processors import Processor, Transformation, TransformationInput
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
+from agent.cli.completion import format_completion_menu
 from agent.cli.pasted_content import PastedContentDraft
 from agent.cli.skills import SkillDraft
 from agent.cli.formatting import _truncate_cells
@@ -241,6 +242,124 @@ class _BackToBottomControl(_ScrollableTextControl):
             self._on_click()
             return None
         return super().mouse_handler(mouse_event)
+
+
+class _InlineCompletionControl(UIControl):
+    """Borderless two-column inline slash command completion list rendered under the editor."""
+
+    def __init__(
+        self,
+        *,
+        buffer: Any,
+        max_visible: int,
+        on_accept: Callable[[], None],
+        invalidate: Callable[[], None],
+        terminal_rows: Callable[[], int],
+        on_select_outside: Callable[[Any], bool] | None = None,
+    ) -> None:
+        self._buffer = buffer
+        self.max_visible = max(1, int(max_visible))
+        self._on_accept = on_accept
+        self._invalidate = invalidate
+        self._terminal_rows = terminal_rows
+        self._on_select_outside = on_select_outside
+        self._scroll_top = 0
+        self._last_state: Any = None
+
+    def _sync_state(self, state: Any) -> None:
+        if state is not self._last_state:
+            self._last_state = state
+            self._scroll_top = 0
+
+    def effective_limit(self) -> int:
+        try:
+            rows = int(self._terminal_rows())
+        except Exception:  # noqa: BLE001
+            rows = 30
+        return min(self.max_visible, max(1, rows - 10))
+
+    def move(self, delta: int) -> bool:
+        """Move completion highlight clamped at list boundaries without mutating buffer text."""
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return False
+        self._sync_state(state)
+        total = len(state.completions)
+        current = 0 if state.complete_index is None else state.complete_index
+        nxt = max(0, min(total - 1, current + delta))
+        state.go_to_index(nxt)
+        limit = min(total, self.effective_limit())
+        if nxt < self._scroll_top:
+            self._scroll_top = nxt
+        elif nxt >= self._scroll_top + limit:
+            self._scroll_top = nxt - limit + 1
+        self._invalidate()
+        return True
+
+    def preferred_height(
+        self,
+        width: int,
+        max_available_height: int,
+        wrap_lines: bool,
+        get_line_prefix: Any,
+    ) -> int:
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return 0
+        total = len(state.completions)
+        limit = min(total, self.effective_limit())
+        rows = limit + (1 if total > limit else 0)
+        return min(max_available_height, rows)
+
+    def create_content(self, width: int, height: int | None = None) -> UIContent:
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            self._last_state = None
+            self._scroll_top = 0
+            return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
+        self._sync_state(state)
+        selected = 0 if state.complete_index is None else state.complete_index
+        limit = self.effective_limit()
+        if height is not None and height > 0:
+            total = len(state.completions)
+            if total > height:
+                limit = min(limit, max(1, height - 1))
+            else:
+                limit = min(limit, height)
+        lines, self._scroll_top = format_completion_menu(
+            state.completions,
+            selected_index=selected,
+            scroll_top=self._scroll_top,
+            max_visible=limit,
+            width=width,
+        )
+        return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
+
+    def mouse_handler(self, mouse_event):  # type: ignore[no-untyped-def]
+        if self._on_select_outside is not None and self._on_select_outside(mouse_event):
+            return None
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return None
+        if mouse_event.event_type is MouseEventType.SCROLL_UP:
+            self.move(-1)
+            return None
+        if mouse_event.event_type is MouseEventType.SCROLL_DOWN:
+            self.move(1)
+            return None
+        if mouse_event.event_type is MouseEventType.MOUSE_DOWN and mouse_event.button is MouseButton.LEFT:
+            self._sync_state(state)
+            total = len(state.completions)
+            limit = min(total, self.effective_limit())
+            row = mouse_event.position.y
+            if 0 <= row < limit and self._scroll_top + row < total:
+                state.go_to_index(self._scroll_top + row)
+                self._on_accept()
+            elif row == limit and total > limit:
+                below = total - (self._scroll_top + limit)
+                self.move(1 if below > 0 else -1)
+            return None
+        return None
 
 
 class _TranscriptControl(UIControl):

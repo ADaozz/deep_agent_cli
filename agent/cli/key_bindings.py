@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 
+from prompt_toolkit.completion import CompleteEvent
 from prompt_toolkit.filters import Condition, Filter
 from prompt_toolkit.key_binding import ConditionalKeyBindings, KeyBindings, merge_key_bindings
 from prompt_toolkit.key_binding.key_bindings import KeyBindingsBase
@@ -61,7 +62,18 @@ def create_bindings(
             return
         self.run_dispatch.submit_enter(clock())
 
-    completion_active = Condition(lambda: self.dialogs.current is None and self.buffer.complete_state is not None)
+    completion_active = Condition(
+        lambda: self.dialogs.current is None
+        and self._attached_execution is None
+        and self.buffer.complete_state is not None
+        and bool(self.buffer.complete_state.completions)
+    )
+    slash_line_active = Condition(
+        lambda: self.dialogs.current is None
+        and self._attached_execution is None
+        and self.buffer.text.startswith("/")
+        and "\n" not in self.buffer.text
+    )
 
     turn_navigation = Condition(lambda: not self.buffer.text and not self.state.attachments)
 
@@ -77,17 +89,27 @@ def create_bindings(
         self.dialogs.current is None or self.dialogs.current.accepts_text
     ))
 
-    @kb.add("up", filter=editing)
+    @kb.add("up", filter=completion_active)
+    def completion_up(event) -> None:  # type: ignore[no-untyped-def]
+        self.completion_control.move(-1)
+
+    @kb.add("down", filter=completion_active)
+    def completion_down(event) -> None:  # type: ignore[no-untyped-def]
+        self.completion_control.move(1)
+
+    @kb.add("up", filter=editing & ~completion_active)
     def editor_up(event) -> None:  # type: ignore[no-untyped-def]
         self.editor_control.move_vertical(-1, self._editor_width())
 
-    @kb.add("down", filter=editing)
+    @kb.add("down", filter=editing & ~completion_active)
     def editor_down(event) -> None:  # type: ignore[no-untyped-def]
         self.editor_control.move_vertical(1, self._editor_width())
 
-    @kb.add("tab", filter=completion_active)
+    @kb.add("tab", filter=completion_active | slash_line_active)
     def completion_tab(event) -> None:  # type: ignore[no-untyped-def]
-        self.run_dispatch._accept_command_completion(event.current_buffer)
+        if self.run_dispatch._accept_command_completion(event.current_buffer):
+            return
+        self.run_dispatch._trigger_subcommand_completion(event.current_buffer)
 
     @bind("newline")
     def newline(event) -> None:  # type: ignore[no-untyped-def]
@@ -115,15 +137,20 @@ def create_bindings(
         self.attachments_controller._handle_pasted_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
     @kb.add("backspace", filter=Condition(
-        lambda: self.dialogs.current is None and self.buffer.text.startswith("/")
-        and "\n" not in self.buffer.text
+        lambda: self.dialogs.current is None and self._attached_execution is None
+        and self.buffer.text.startswith("/") and "\n" not in self.buffer.text
     ))
     def command_backspace(event) -> None:  # type: ignore[no-untyped-def]
         """退格修改命令后重新补全，同时解除已确认候选的抑制状态。"""
         get_by_name("backward-delete-char").handler(event)
         self.slash_completer.accepted_text = None
-        if event.current_buffer.text.startswith("/"):
-            event.current_buffer.start_completion()
+        text = event.current_buffer.text
+        if " " not in text:
+            self.slash_completer.subcommand_command = None
+        if text.startswith("/"):
+            event.current_buffer.start_completion(
+                complete_event=CompleteEvent(text_inserted=True),
+            )
 
     @kb.add("backspace", filter=Condition(
         lambda: self.dialogs.current is None and not self.buffer.text and bool(self.state.attachments)

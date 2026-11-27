@@ -89,8 +89,48 @@ class RunDispatch:
         completion = state.current_completion or state.completions[0]
         buffer.apply_completion(completion)
         self.slash_completer.accepted_text = buffer.document.text_before_cursor
+        self.slash_completer.subcommand_command = None
         self.invalidate()
         return True
+
+    def _trigger_subcommand_completion(self, buffer: Buffer) -> bool:
+        """Explicitly open Stage 2 subcommand completions (or reopen Stage 1) on Tab."""
+        if self.dialogs.current is not None or self._is_process_attached():
+            return False
+        if buffer.complete_state is not None and buffer.complete_state.completions:
+            return False
+        doc = buffer.document
+        if doc.text_after_cursor:
+            return False
+        before = doc.text_before_cursor
+        if not before.startswith("/") or "\n" in before:
+            return False
+        if " " not in before:
+            name = before[1:]
+            if name and self.slash_completer.has_subcommands(name):
+                self.slash_completer.accepted_text = None
+                self.slash_completer.subcommand_command = name
+                buffer.insert_text(" ", fire_event=False)
+                buffer.start_completion(select_first=False)
+                self.invalidate()
+                return True
+            if not name or name not in self.command_by_name:
+                self.slash_completer.accepted_text = None
+                self.slash_completer.subcommand_command = None
+                buffer.start_completion(select_first=False)
+                self.invalidate()
+                return True
+            return False
+        name, arg = before[1:].split(" ", 1)
+        if " " in arg:
+            return False
+        if self.slash_completer.has_subcommands(name, arg):
+            self.slash_completer.accepted_text = None
+            self.slash_completer.subcommand_command = name
+            buffer.start_completion(select_first=False)
+            self.invalidate()
+            return True
+        return False
 
     def submit_enter(self, now: float) -> None:
         previous = self.run_view.last_queue_enter
@@ -118,6 +158,7 @@ class RunDispatch:
 
     def _submit_buffer(self, queue_mode: str) -> None:
         self.slash_completer.accepted_text = None
+        self.slash_completer.subcommand_command = None
         if self.sessions().waiting:
             self.set_status(self.sessions().wait_status(), transient=False)
             return

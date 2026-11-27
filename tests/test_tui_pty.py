@@ -792,3 +792,63 @@ def test_real_pty_rapid_resize_burst_stays_responsive(tmp_path):
         assert after['cols'] == 130
     finally:
         tui.close()
+
+
+def test_real_pty_two_stage_inline_slash_completion(tmp_path):
+    probe = _PROBE.replace(
+        "'completion':app.buffer.complete_state is not None,",
+        (
+            "'completion':app.buffer.complete_state is not None,"
+            " 'completions':[c.text for c in app.buffer.complete_state.completions] if app.buffer.complete_state else [],"
+            " 'complete_index':app.buffer.complete_state.complete_index if app.buffer.complete_state else None,"
+            " 'completion_rows':app.completion_window.render_info.window_height if app.completion_window.render_info else 0,"
+            " 'completion_lines':[''.join(t for _, t in app.completion_control.create_content(80, 30).get_line(i))"
+            " for i in range(app.completion_control.create_content(80, 30).line_count)],"
+        ),
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        tui.wait(lambda s: s['status'] == 'Ready')
+        # 1. Typing '/' opens Stage 1 inline (8 visible items + 1 overflow row = 9 rows).
+        tui.send('/')
+        s1 = tui.wait(lambda s: s['input'] == '/' and s['completion'] and s['completion_rows'] == 9)
+        assert s1['completion_lines'][0].startswith('> /new')
+        assert s1['completion_lines'][-1].startswith('  ↓ ') and s1['completion_lines'][-1].endswith(' more')
+
+        # 2. Up at top clamps at 0; Down navigates past the first page without mutating buffer text.
+        tui.send('\x1b[A')
+        s_top = tui.wait(lambda s: s['complete_index'] == 0)
+        assert s_top['input'] == '/'
+        tui.send('\x1b[B' * 10)
+        s_mid = tui.wait(lambda s: s['complete_index'] == 10)
+        assert s_mid['input'] == '/'
+
+        # 3. Filter to '/mcp' (1 candidate -> no overflow row), 1st Tab accepts without opening Stage 2.
+        tui.send('\x15/mc')
+        s_flt = tui.wait(lambda s: s['input'] == '/mc' and s['completions'] == ['/mcp'] and s['completion_rows'] == 1)
+        assert s_flt['completion_lines'] == [s_flt['completion_lines'][0]]
+        assert not any('more' in line for line in s_flt['completion_lines'])
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/mcp' and not s['completion'])
+
+        # 4. 2nd Tab explicitly opens Stage 2 subcommands; Down selects 'test'; Tab accepts it.
+        tui.send('\t')
+        s2 = tui.wait(
+            lambda s: s['input'] == '/mcp '
+            and s['completion']
+            and s['completions'] == ['add', 'test', 'tools', 'enable', 'remove', 'disable']
+        )
+        assert s2['completion_lines'][0].startswith('> add')
+        tui.send('\x1b[B')
+        tui.wait(lambda s: s['complete_index'] == 1 and s['input'] == '/mcp ')
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/mcp test' and not s['completion'])
+
+        # 5. Manually typing '/mcp ' does NOT auto-open Stage 2.
+        tui.send('\x15/mcp ')
+        tui.wait(lambda s: s['input'] == '/mcp ')
+        time.sleep(0.15)
+        final = tui.wait(lambda s: s['input'] == '/mcp ')
+        assert not final['completion']
+    finally:
+        tui.close()

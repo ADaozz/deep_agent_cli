@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 
 from prompt_toolkit.completion import Completer, Completion
+from prompt_toolkit.formatted_text import StyleAndTextTuples
+from prompt_toolkit.utils import get_cwidth
 
 from agent.cli.commands import Command
+from agent.cli.formatting import _truncate_cells
 from agent.models.profile import ModelProfile
 from agent.runtime.permissions import permission_completion_description
 
@@ -32,6 +35,9 @@ class SlashCompleter(Completer):
         self.sandbox_modes = sandbox_modes or (lambda: [])
         self.active_executions = active_executions or (lambda: [])
         self.accepted_text: str | None = None
+        # Subcommand completions are not opened automatically while typing;
+        # they activate only when explicitly requested via Tab for this command.
+        self.subcommand_command: str | None = None
 
     @staticmethod
     def _rank(name: str, query: str) -> tuple[int, int, int] | None:
@@ -42,18 +48,34 @@ class SlashCompleter(Completer):
         offset = name.find(query)
         return (2, offset, len(name)) if offset >= 0 else None
 
+    def has_subcommands(self, name: str, arg: str = "") -> bool:
+        """Return True if ``/<name> <arg>`` has at least one subcommand candidate."""
+        if " " in arg:
+            return False
+        return any(True for _ in self._argument_completions(name, arg))
+
     def get_completions(self, document, complete_event):  # type: ignore[no-untyped-def]
         before = document.text_before_cursor
         if "\n" in before or not before.startswith("/"):
+            self.subcommand_command = None
             return
         if before == self.accepted_text:
             return
         if " " in before:
             name, arg = before[1:].split(" ", 1)
             if " " in arg:
+                self.subcommand_command = None
+                return
+            if (
+                complete_event is not None
+                and complete_event.text_inserted
+                and not complete_event.completion_requested
+                and self.subcommand_command != name
+            ):
                 return
             yield from self._argument_completions(name, arg)
             return
+        self.subcommand_command = None
         prefix = before[1:].lower()
         candidates = []
         for index, command in enumerate(self.commands):
@@ -84,8 +106,9 @@ class SlashCompleter(Completer):
             descriptions = {
                 "restricted": "Workspace, skills, and declared mounts; system directories stay read-only",
                 "full-access": "Write the real filesystem except the agent install and configuration (HIGH RISK)",
+                "mounts": "Show effective sandbox mount policy",
             }
-            candidates.extend((mode, descriptions[mode]) for mode in self.sandbox_modes())
+            candidates.extend((mode, descriptions[mode]) for mode in self.sandbox_modes() if mode in descriptions)
         elif name == "mcp":
             candidates.extend((
                 ("enable", "Enable MCP and connect configured servers"),
@@ -110,6 +133,17 @@ class SlashCompleter(Completer):
                 cmd = str(item.get("command") or "")[:40]
                 if exec_id:
                     candidates.append((exec_id, f"{mode} · {cmd}" if cmd else mode))
+        elif name == "status":
+            candidates.append(("details", "Show runtime, tools, and per-model TPS metrics"))
+        elif name == "lain":
+            candidates.append(("stats", "Show last turn tool metrics without calling the model"))
+        elif name == "image":
+            candidates.extend((
+                ("clipboard", "Attach an image from the clipboard"),
+                ("clear", "Clear all pending image attachments"),
+            ))
+        elif name == "attachments":
+            candidates.append(("cleanup", "Delete image files no longer referenced by any session"))
         ranked = []
         for index, (value, description) in enumerate(candidates):
             rank = self._rank(value.lower(), arg.lower())
@@ -117,3 +151,76 @@ class SlashCompleter(Completer):
                 ranked.append((rank, index, value, description))
         for _, _, value, description in sorted(ranked):
             yield Completion(value, start_position=-len(arg), display_meta=description)
+
+
+def format_completion_menu(
+    completions: Sequence[Completion],
+    *,
+    selected_index: int,
+    scroll_top: int,
+    max_visible: int,
+    width: int,
+) -> tuple[list[StyleAndTextTuples], int]:
+    """Format a borderless, two-column inline completion list with no row background fill.
+
+    All completable root commands and subcommands share this single formatter.
+    """
+    total = len(completions)
+    if total == 0 or width <= 0:
+        return [], 0
+
+    visible_count = min(total, max(1, max_visible))
+    active = max(0, min(selected_index, total - 1))
+    max_top = max(0, total - visible_count)
+    top = max(0, min(scroll_top, max_top))
+    if active < top:
+        top = active
+    elif active >= top + visible_count:
+        top = active - visible_count + 1
+
+    # Measure the left column across ALL candidates so right-column descriptions
+    # stay stably aligned while scrolling up and down.
+    labels = [item.display_text for item in completions]
+    raw_left = max((get_cwidth(label) for label in labels), default=0)
+    prefix_width = 2  # "> " or "  "
+    gap_width = 2     # "  "
+    if width <= prefix_width + 4:
+        left_width = max(1, width - prefix_width)
+        desc_budget = 0
+    else:
+        max_left = max(8, width // 2 - prefix_width)
+        left_width = min(raw_left, max_left, max(1, width - prefix_width))
+        desc_budget = max(0, width - prefix_width - left_width - gap_width)
+
+    lines: list[StyleAndTextTuples] = []
+    for index in range(top, top + visible_count):
+        item = completions[index]
+        selected = index == active
+        label = _truncate_cells(labels[index], left_width)
+        pad = " " * max(0, left_width - get_cwidth(label))
+        meta = " ".join(item.display_meta_text.split())
+        row: StyleAndTextTuples = []
+        if selected:
+            row.append(("class:completion-selected-marker", "> "))
+            row.append(("class:completion-selected-name", label))
+            if pad:
+                row.append(("", pad))
+            if desc_budget > 0 and meta:
+                row.append(("", "  "))
+                row.append(("class:completion-selected-meta", _truncate_cells(meta, desc_budget)))
+        else:
+            row.append(("", "  "))
+            row.append(("class:completion-name", label))
+            if pad:
+                row.append(("", pad))
+            if desc_budget > 0 and meta:
+                row.append(("", "  "))
+                row.append(("class:completion-meta", _truncate_cells(meta, desc_budget)))
+        lines.append(row)
+
+    if total > visible_count:
+        below = total - (top + visible_count)
+        notice = f"  ↓ {below} more" if below > 0 else f"  ↑ {top} more"
+        lines.append([("class:completion-more", _truncate_cells(notice, width))])
+
+    return lines, top

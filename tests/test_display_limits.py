@@ -177,8 +177,21 @@ def test_app_uses_configured_renderer_editor_and_menu() -> None:
         app.buffer.text = "一\n二\n三\n四"
         editor = next(w for w in app.application.layout.find_all_windows() if w.content is app.editor_control)
         assert editor.height().max == 2
-        menu = app.application.layout.container.children[-1].children[0].floats[0].content
-        assert menu.content.height.max == 4
+        assert app.application.layout.container.children[-1].children[0].floats == []
+        assert app.completion_control.max_visible == 4
+        from prompt_toolkit.buffer import CompletionState
+        from prompt_toolkit.completion import CompleteEvent
+        app.buffer.text = "/"
+        app.buffer.cursor_position = 1
+        completions = list(app.slash_completer.get_completions(app.buffer.document, CompleteEvent(completion_requested=True)))
+        app.buffer.complete_state = CompletionState(app.buffer.document, completions=completions)
+        total = len(completions)
+        assert total > 4
+        assert app.completion_control.preferred_height(80, 30, False, None) == 5
+        content = app.completion_control.create_content(80, 30)
+        assert content.line_count == 5
+        last_line = "".join(text for _, text in content.get_line(4))
+        assert last_line == f"  ↓ {total - 4} more"
 
 
 @pytest.mark.parametrize("rows,configured_max,expected", [(6, 10, 2), (2, 10, 1), (30, 10, 5), (60, 10, 5), (30, 2, 2)])

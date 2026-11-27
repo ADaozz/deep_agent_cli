@@ -40,7 +40,6 @@ from prompt_toolkit.layout import (
 from prompt_toolkit.layout.containers import WindowAlign
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
-from prompt_toolkit.layout.menus import CompletionsMenu
 from prompt_toolkit.layout.processors import PasswordProcessor
 from prompt_toolkit.styles import Style
 from prompt_toolkit.utils import get_cwidth
@@ -63,6 +62,7 @@ from agent.cli.widgets import (
     _ScrollableTextControl,
     _InteractionControl,
     _BackToBottomControl,
+    _InlineCompletionControl,
     _TranscriptControl,
     _EditorScrollControl,
     _PastedContentProcessor,
@@ -248,7 +248,7 @@ class CliApplication:
             self.commands,
             model_profiles=self.runner.list_models,
             permission_modes=lambda: ["ask"] + (["auto"] if self.runner.auto_available() else []) + (["allow"] if self.access_selection._allow_available() else []),
-            sandbox_modes=lambda: ["restricted", "full-access"],
+            sandbox_modes=lambda: ["restricted", "full-access", "mounts"],
             active_executions=self.runner.list_active_executions,
         )
         self.buffer = Buffer(
@@ -454,6 +454,21 @@ class CliApplication:
             on_select_outside=self.transcript._select_below_transcript,
             input_processors=[PasswordProcessor(char="•")],
         )
+        self.completion_control = _InlineCompletionControl(
+            buffer=self.buffer,
+            max_visible=display_limits.completion_menu_lines,
+            on_accept=lambda: self.run_dispatch._accept_command_completion(self.buffer),
+            invalidate=lambda: self.application.invalidate(),
+            terminal_rows=lambda: self.application.output.get_size().rows,
+            on_select_outside=self.transcript._select_below_transcript,
+        )
+        self.completion_window = Window(
+            self.completion_control,
+            wrap_lines=False,
+            always_hide_cursor=True,
+            dont_extend_height=True,
+            style="class:completion-inline",
+        )
 
         interaction_visible = Condition(lambda: self.dialogs.current is not None)
         secret_input_active = Condition(
@@ -463,6 +478,7 @@ class CliApplication:
             lambda: self.dialogs.current is None and self._attached_execution is not None
         )
         editor_visible = Condition(lambda: self.dialogs.current is None or self.dialogs.current.accepts_text)
+        completion_visible = Condition(self._completion_visible)
         attachments_visible = Condition(lambda: bool(self.state.attachments) and self.dialogs.current is None)
         back_to_bottom_visible = Condition(self.transcript.transcript_away_from_bottom)
 
@@ -599,6 +615,10 @@ class CliApplication:
                 filter=editor_visible,
             ),
             ConditionalContainer(
+                self.completion_window,
+                filter=completion_visible,
+            ),
+            ConditionalContainer(
                 build_input_editor(
                     self.secret_editor,
                     height=1,
@@ -616,10 +636,7 @@ class CliApplication:
                 dont_extend_height=True,
             ),
         ])
-        left = FloatContainer(body, [
-            Float(xcursor=True, ycursor=True, content=CompletionsMenu(
-                max_height=display_limits.completion_menu_lines, scroll_offset=1)),
-        ])
+        left = FloatContainer(body, [])
         visible = Condition(lambda: bool(self._companion_geometry()[0]))
         self.lain_buffer = Buffer(multiline=False)
         self.lain_editor = BufferControl(buffer=self.lain_buffer, focus_on_click=True)
@@ -706,9 +723,13 @@ class CliApplication:
                 "back-to-bottom": "bg:#163a5f #d7edff",
                 "process-input-banner": "bg:#183a2c #b8ffda bold",
                 "interaction-divider": "#3b82f6",
-                "completion-menu": "bg:#15191d #d0d0d0",
-                "completion-menu.completion.current": "bg:#3b5c73 #ffffff",
-                "completion-menu.meta.completion.current": "bg:#3b5c73 #ffffff",
+                "completion-inline": "",
+                "completion-selected-marker": "#00d7e6 bold",
+                "completion-selected-name": "#00d7e6 bold",
+                "completion-selected-meta": "#d0d0d0",
+                "completion-name": "#d0d0d0",
+                "completion-meta": "#777777",
+                "completion-more": "#777777",
             }),
             input=input,
             output=output,
@@ -1352,6 +1373,8 @@ class CliApplication:
         self.dialogs.current = None
         self.dialogs.deferred = None
         self._interaction_height_cache = None
+        self.slash_completer.accepted_text = None
+        self.slash_completer.subcommand_command = None
         self.transcript.jump_message_id = None
         self.transcript.transcript_anchor = None
         self.transcript._unit_anchor = None
@@ -1385,13 +1408,22 @@ class CliApplication:
         """Double-press clock. Owned by InputActionRouter; exposed for existing checks."""
         return self._input_actions.last_ctrl_c
 
+    def _completion_visible(self) -> bool:
+        state = self.buffer.complete_state
+        return (
+            self.dialogs.current is None
+            and self._attached_execution is None
+            and state is not None
+            and bool(state.completions)
+        )
+
     def _input_view(self, buffer: Buffer) -> InputView:
         text = buffer.text
         interaction = self.dialogs.current
         return InputView(
             has_interaction=interaction is not None,
             custom_entry=bool(interaction is not None and interaction.custom_entry),
-            completion_open=buffer.complete_state is not None,
+            completion_open=bool(buffer.complete_state is not None and buffer.complete_state.completions),
             slash_line=text.startswith("/") and "\n" not in text,
             transcript_away=self.transcript.transcript_away_from_bottom(),
             session_waiting=self.sessions.waiting,
@@ -1411,10 +1443,12 @@ class CliApplication:
         if action is InputAction.DISMISS_COMPLETION:
             # Dismiss the menu without cancel_completion restoring its pre-selection document.
             buffer.complete_state = None
+            self.slash_completer.subcommand_command = None
             self.application.invalidate()
             return
         if action is InputAction.CLEAR_SLASH_LINE:
             self.slash_completer.accepted_text = None
+            self.slash_completer.subcommand_command = None
             buffer.reset()
             self.drafts.pasted.clear()
             self.drafts.skill.clear()
@@ -1424,6 +1458,7 @@ class CliApplication:
             self.transcript.follow_transcript()
             return
         if action is InputAction.CANCEL_COMPLETION:
+            self.slash_completer.subcommand_command = None
             buffer.cancel_completion()
             return
         if action is InputAction.CANCEL_SESSION_WAIT:
@@ -1475,6 +1510,8 @@ class CliApplication:
             else:
                 buffer.reset()
                 if buffer is not self.lain_buffer:
+                    self.slash_completer.accepted_text = None
+                    self.slash_completer.subcommand_command = None
                     self.drafts.pasted.clear()
                     self.drafts.skill.clear()
                     self.state.attachments.clear()

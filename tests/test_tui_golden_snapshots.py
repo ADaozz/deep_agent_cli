@@ -1547,3 +1547,123 @@ def test_golden_interaction_behaviors_mode_switch_draft_restore_scroll_and_statu
     asyncio.run(driver())
 
 
+def test_golden_borderless_inline_slash_completion_menu() -> None:
+    """Lock Spec §5.8 & §5.9: borderless inline 2-column menu under editor, no bg fill, ↓/↑ N more."""
+    import asyncio
+    from prompt_toolkit.application.current import set_app
+    from prompt_toolkit.buffer import CompletionState
+    from prompt_toolkit.completion import CompleteEvent
+    from agent.bootstrap.config import Settings
+
+    async def driver() -> None:
+        settings = Settings.from_mapping({"ui": {"completion_menu_lines": 4}})
+        runner = AgentRunner(
+            model=scripted_model([AIMessage(content="unused")]),
+            backend=StateBackend(),
+            settings=settings,
+            thread_id="completion-golden",
+        )
+        size = Size(rows=28, columns=80)
+        with create_pipe_input() as pipe:
+            output = DummyOutput()
+            output.get_size = lambda: size  # type: ignore[method-assign]
+            app = CliApplication(runner, input=pipe, output=output)
+
+            def screen_rows() -> tuple[list[str], object]:
+                _paint(app)
+                screen = app.application.renderer._last_screen
+                rows = [
+                    "".join(screen.data_buffer[y][x].char for x in range(size.columns)).rstrip()
+                    for y in range(size.rows)
+                ]
+                return rows, screen
+
+            # Stage 1: open on '/' with 4 visible items + constant bottom overflow row.
+            app.buffer.text = "/"
+            app.buffer.cursor_position = 1
+            stage1 = list(app.slash_completer.get_completions(app.buffer.document, CompleteEvent(completion_requested=True)))
+            app.buffer.complete_state = CompletionState(app.buffer.document, completions=stage1)
+            total = len(stage1)
+            assert total > 4
+
+            rows, screen = screen_rows()
+            editor_y = next(y for y, line in enumerate(rows) if line.startswith("› /"))
+            # Directly below editor bottom padding row (editor_y + 1), directly above Footer.
+            menu_start = editor_y + 2
+            menu_rows = rows[menu_start:menu_start + 5]
+            assert menu_rows[0].startswith("> /new")
+            assert menu_rows[1].startswith("  /mcp")
+            assert menu_rows[2].startswith("  /help")
+            assert menu_rows[3].startswith("  /lain")
+            assert menu_rows[4] == f"  ↓ {total - 4} more"
+            # Footer sits immediately below the completion menu (line 1 = path/model, line 2 = status/permissions).
+            assert "permission:restricted/ask" in rows[menu_start + 6]
+
+            # All visible rows share exact description column alignment.
+            desc_col_top = {
+                menu_rows[0].index("Start a new"),
+                menu_rows[1].index("MCP servers"),
+                menu_rows[2].index("Show commands"),
+                menu_rows[3].index("Ask Lain"),
+            }
+            assert len(desc_col_top) == 1
+
+            # Zero full-row background fill: every completion cell inherits the plain app canvas background,
+            # and none of the completion-* style rules define a bg: override.
+            style = app.application.style
+            for rule_name, rule_style in style.style_rules:
+                if rule_name.startswith("completion-"):
+                    assert "bg:" not in rule_style, (rule_name, rule_style)
+            canvas_bg = style.get_attrs_for_style_str(screen.data_buffer[0][0].style).bgcolor
+            for y in range(menu_start, menu_start + 5):
+                for x in range(size.columns):
+                    cell = screen.data_buffer[y][x]
+                    attrs = style.get_attrs_for_style_str(cell.style)
+                    assert attrs.bgcolor == canvas_bg, (y, x, cell.style, attrs)
+            marker_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start][0].style)
+            assert marker_attrs.color == "00d7e6" and marker_attrs.bold is True
+            name_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start][2].style)
+            assert name_attrs.color == "00d7e6" and name_attrs.bold is True
+            unselected_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start + 1][2].style)
+            assert unselected_attrs.color == "d0d0d0" and not unselected_attrs.bold
+
+            # Scroll to bottom: constant height, same description column, bottom indicator becomes ↑ A more.
+            app.completion_control.move(total + 5)
+            rows_bottom, _ = screen_rows()
+            bottom_menu = rows_bottom[menu_start:menu_start + 5]
+            assert bottom_menu[3].startswith("> /attachments")
+            assert bottom_menu[4] == f"  ↑ {total - 4} more"
+            assert bottom_menu[3].index("Attachment maintenance") == next(iter(desc_col_top))
+
+            # Stage 2: explicit Tab on '/mcp' shares the exact same borderless inline two-column style.
+            app.buffer.cancel_completion()
+            app.buffer.text = "/mcp"
+            app.buffer.cursor_position = 4
+            with set_app(app.application):
+                assert app.run_dispatch._trigger_subcommand_completion(app.buffer) is True
+                await asyncio.sleep(0.05)
+            assert app.buffer.complete_state is not None
+            rows_stage2, screen_stage2 = screen_rows()
+            stage2_menu = rows_stage2[menu_start:menu_start + 5]
+            assert stage2_menu[0].startswith("> add")
+            assert stage2_menu[1].startswith("  test")
+            assert stage2_menu[2].startswith("  tools")
+            assert stage2_menu[3].startswith("  enable")
+            assert stage2_menu[4] == "  ↓ 2 more"
+            stage2_cols = {
+                stage2_menu[0].index("Add a host"),
+                stage2_menu[1].index("Connect and list"),
+                stage2_menu[2].index("Show one server"),
+                stage2_menu[3].index("Enable MCP"),
+            }
+            assert len(stage2_cols) == 1
+            for y in range(menu_start, menu_start + 5):
+                for x in range(size.columns):
+                    attrs = style.get_attrs_for_style_str(screen_stage2.data_buffer[y][x].style)
+                    assert attrs.bgcolor == canvas_bg
+
+            runner.close()
+
+    asyncio.run(driver())
+
+
