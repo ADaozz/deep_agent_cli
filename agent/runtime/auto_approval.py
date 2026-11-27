@@ -278,6 +278,26 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
         with ThreadPoolExecutor(max_workers=1) as pool:
             return pool.submit(copy_context().run, asyncio.run, self.aafter_model(state, runtime)).result()
 
+    def is_call_approved_for_batch(self, message: AIMessage, call: dict[str, Any]) -> bool:
+        """Read-only check mirroring `_before_tool` so merged edit plans never include denied calls."""
+        if self.controller.cancel_requested:
+            return False
+        try:
+            thread = get_config()["configurable"]["thread_id"]
+        except (RuntimeError, KeyError, TypeError):
+            return False
+        key = _call_key(thread, self.spec.role, message, call)
+        decision = self.journal.lookup(key)
+        if decision is None:
+            return bool(self.ask_only)
+        if decision.decision == "deny":
+            return False
+        if decision.decision == "ask" and self.spec.role == "subagent":
+            return False
+        if self.ask_only and decision.decision == "allow":
+            return False
+        return True
+
     def _before_tool(self, request):
         call = request.tool_call
         thread = request.runtime.config["configurable"]["thread_id"]

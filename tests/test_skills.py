@@ -287,7 +287,7 @@ def test_sent_skill_stays_a_colored_block_with_markdown_instructions(pending):
     assert "使用技能" not in plain and "/skills/" not in plain
     assert "检查登录" in plain and "**检查登录**" not in plain
     assert "• 记录截图" in plain and "• 验证按钮" in plain
-    assert "48;2;37;75;112" in rendered
+    assert "48;2;58;35;82" in rendered
     assert block.content == payload
 
 
@@ -318,6 +318,6 @@ def test_skill_block_style_survives_wrapping_and_ordinary_text_is_unchanged():
     rendered = _capture(_message(MessageBlock(kind="user", content=payload), True)[0], 20)
     plain = re.sub(r"\x1b\[[0-9;]*m", "", rendered)
     assert "[Skill:playwright-cli]" in "".join(plain.split())
-    assert rendered.count("48;2;37;75;112") >= 2
+    assert rendered.count("48;2;58;35;82") >= 2
     ordinary = _capture(_message(MessageBlock(kind="user", content="普通文字和 `代码`"), True)[0], 100)
-    assert "48;2;37;75;112" not in ordinary
+    assert "48;2;58;35;82" not in ordinary

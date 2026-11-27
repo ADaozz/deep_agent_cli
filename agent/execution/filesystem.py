@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 import logging
@@ -34,7 +35,14 @@ from deepagents.backends.protocol import (
 
 from agent.execution.policy import sandbox_workspace_root
 from agent.execution.types import SANDBOX_ROOT, SKILLS_ROOT
-from agent.execution.mutations import record_edit_position
+from agent.execution.mutations import (
+    BatchEditResult,
+    EditOp,
+    apply_edit_batch,
+    match_start_lines,
+    path_mutation_lock,
+    record_edit_position,
+)
 from agent.execution.policy import SandboxConfig, SandboxMode
 from agent.execution.layout import (
     CONFIG_DENIED,
@@ -65,21 +73,46 @@ _PATH_ESCAPE = "Permission denied: path escapes its authorized mount"
 _MOUNT_DELETE = "Permission denied: cannot delete a sandbox mount point"
 
 
-def _match_start_lines(content: str, old_string: str) -> list[int]:
-    """Start line of every non-overlapping match, in `str.replace` order."""
-    if not old_string:
-        return []
-    lines: list[int] = []
-    step = len(old_string)
-    cursor = 0
-    line_number = 1
-    index = content.find(old_string)
-    while index != -1:
-        line_number += content.count("\n", cursor, index)
-        lines.append(line_number)
-        cursor = index
-        index = content.find(old_string, index + step)
-    return lines
+_match_start_lines = match_start_lines
+
+
+def filesystem_edit_batch(
+    backend: FilesystemBackend,
+    file_path: str,
+    ops: Sequence[EditOp],
+) -> BatchEditResult:
+    """Single atomic read -> in-memory apply -> single write for any FilesystemBackend."""
+    try:
+        resolved_path = backend._resolve_path(file_path)
+    except (OSError, RuntimeError) as e:
+        return BatchEditResult(error=f"Error editing file '{file_path}': {e}")
+
+    lock_key = f"host:{os.path.realpath(resolved_path)}"
+    with path_mutation_lock(lock_key):
+        try:
+            if not resolved_path.exists() or not resolved_path.is_file():
+                return BatchEditResult(error=f"Error: File '{file_path}' not found")
+
+            fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                content = f.read()
+
+            merged = apply_edit_batch(content, ops)
+            if isinstance(merged[0], int):
+                failed_index, error = merged
+                return BatchEditResult(error=error, failed_index=failed_index)
+
+            new_content, outcomes = merged
+            flags = os.O_WRONLY | os.O_TRUNC
+            if hasattr(os, "O_NOFOLLOW"):
+                flags |= os.O_NOFOLLOW
+            fd = os.open(resolved_path, flags)
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(new_content)
+
+            return BatchEditResult(path=file_path, outcomes=outcomes)
+        except (OSError, UnicodeDecodeError, UnicodeEncodeError) as e:
+            return BatchEditResult(error=f"Error editing file '{file_path}': {e}")
 
 
 class LineNumberedFilesystemBackend(FilesystemBackend):
@@ -104,37 +137,46 @@ class LineNumberedFilesystemBackend(FilesystemBackend):
         except (OSError, RuntimeError) as e:
             return EditResult(error=f"Error editing file '{file_path}': {e}")
 
-        try:
-            if not resolved_path.exists() or not resolved_path.is_file():
-                return EditResult(error=f"Error: File '{file_path}' not found")
+        lock_key = f"host:{os.path.realpath(resolved_path)}"
+        with path_mutation_lock(lock_key):
+            try:
+                if not resolved_path.exists() or not resolved_path.is_file():
+                    return EditResult(error=f"Error: File '{file_path}' not found")
 
-            # Same secure read as FilesystemBackend.edit; the content is reused
-            # for both replacement and the actual match positions.
-            fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                content = f.read()
+                # Same secure read as FilesystemBackend.edit; the content is reused
+                # for both replacement and the actual match positions.
+                fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                with os.fdopen(fd, "r", encoding="utf-8") as f:
+                    content = f.read()
 
-            old_string = old_string.replace("\r\n", "\n").replace("\r", "\n")
-            new_string = new_string.replace("\r\n", "\n").replace("\r", "\n")
+                old_string = old_string.replace("\r\n", "\n").replace("\r", "\n")
+                new_string = new_string.replace("\r\n", "\n").replace("\r", "\n")
 
-            result = perform_string_replacement(content, old_string, new_string, replace_all)
-            if isinstance(result, str):
-                return EditResult(error=result)
+                result = perform_string_replacement(content, old_string, new_string, replace_all)
+                if isinstance(result, str):
+                    return EditResult(error=result)
 
-            new_content, occurrences = result
-            start_lines = tuple(_match_start_lines(content, old_string))
+                new_content, occurrences = result
+                start_lines = tuple(match_start_lines(content, old_string))
 
-            flags = os.O_WRONLY | os.O_TRUNC
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(resolved_path, flags)
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(new_content)
+                flags = os.O_WRONLY | os.O_TRUNC
+                if hasattr(os, "O_NOFOLLOW"):
+                    flags |= os.O_NOFOLLOW
+                fd = os.open(resolved_path, flags)
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                    f.write(new_content)
 
-            record_edit_position(start_lines=start_lines, occurrences=int(occurrences))
-            return EditResult(path=file_path, occurrences=int(occurrences))
-        except (OSError, UnicodeDecodeError, UnicodeEncodeError) as e:
-            return EditResult(error=f"Error editing file '{file_path}': {e}")
+                record_edit_position(start_lines=start_lines, occurrences=int(occurrences))
+                return EditResult(path=file_path, occurrences=int(occurrences))
+            except (OSError, UnicodeDecodeError, UnicodeEncodeError) as e:
+                return EditResult(error=f"Error editing file '{file_path}': {e}")
+
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        """Apply multiple edits to ``file_path`` atomically (one read, one write, all-or-nothing)."""
+        return filesystem_edit_batch(self, file_path, ops)
+
+    async def aedit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        return await asyncio.to_thread(self.edit_batch, file_path, ops)
 
 
 def _permission_denied(directories: tuple[str, ...], files: tuple[str, ...] = ()) -> str:
@@ -254,6 +296,10 @@ class _OutsideWorkspaceBackend(BackendProtocol):
     ) -> EditResult:
         return EditResult(error=self.denied)
 
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        del file_path, ops
+        return BatchEditResult(error=self.denied)
+
     def delete(self, file_path: str) -> DeleteResult:
         return DeleteResult(error=self.denied)
 
@@ -279,6 +325,10 @@ class _ReadOnlyFilesystemBackend(FilesystemBackend):
     def edit(self, file_path: str, old_string: str, new_string: str,
              replace_all: bool = False) -> EditResult:
         return EditResult(error=self.mutation_error)
+
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        del file_path, ops
+        return BatchEditResult(error=self.mutation_error)
 
     def delete(self, file_path: str) -> DeleteResult:
         return DeleteResult(error=self.mutation_error)
@@ -347,6 +397,13 @@ class _ExactFileBackend(BackendProtocol):
             return EditResult(error=self._outside(file_path))
         return self._files.edit(self._virtual, old_string, new_string, replace_all=replace_all)
 
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        if self.denies_mutation:
+            return BatchEditResult(error=self.mutation_error)
+        if not self._exact(file_path):
+            return BatchEditResult(error=self._outside(file_path))
+        return self._files.edit_batch(self._virtual, ops)
+
     def delete(self, file_path: str) -> DeleteResult:
         if not self._exact(file_path):
             return DeleteResult(error=self._outside(file_path))
@@ -411,6 +468,10 @@ class _DeniedBackend(BackendProtocol):
 
     def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
         return EditResult(error=CONFIG_DENIED)
+
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        del file_path, ops
+        return BatchEditResult(error=CONFIG_DENIED)
 
     def delete(self, file_path: str) -> DeleteResult:
         return DeleteResult(error=CONFIG_DENIED)
@@ -869,6 +930,28 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
 
     async def aedit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
         return await asyncio.to_thread(self.edit, file_path, old_string, new_string, replace_all)
+
+    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        plan = self._mutation_plan(file_path)
+        if isinstance(plan, str):
+            return BatchEditResult(error=plan)
+        backend, stripped = plan
+        batch_fn = getattr(backend, "edit_batch", None)
+        try:
+            if callable(batch_fn):
+                result = batch_fn(stripped, ops)
+            elif isinstance(backend, FilesystemBackend):
+                result = filesystem_edit_batch(backend, stripped, ops)
+            else:
+                return BatchEditResult(error=f"Error editing file '{file_path}': backend does not support atomic batch edits")
+        except ValueError:
+            return BatchEditResult(error=_PATH_ESCAPE)
+        if result.path is not None:
+            result = replace(result, path=file_path)
+        return result
+
+    async def aedit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        return await asyncio.to_thread(self.edit_batch, file_path, ops)
 
     def delete(self, file_path: str) -> DeleteResult:
         """Delete a file without removing a mount point or following a symlink.

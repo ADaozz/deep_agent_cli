@@ -87,15 +87,18 @@ def test_golden_generic_statuses_and_ansi_markers() -> None:
     assert "• Running npm run build — interrupted (completion unconfirmed)" in lines
 
     colored = _ansi(state, 100)
-    # Green spinner for running, green dot for success, yellow dot for waiting, #888888 dot for error/interrupted.
-    assert "\x1b[32m⠼ \x1b[0m" in colored
-    assert "\x1b[32m• \x1b[0m" in colored
-    assert "\x1b[33m• \x1b[0m" in colored
-    assert "\x1b[38;2;136;136;136m• \x1b[0m" in colored
-    # Bold white title and dim status suffix.
-    assert "\x1b[1mRan npm run build\x1b[0m" in colored
-    assert "\x1b[2m — waiting for input\x1b[0m" in colored
-    assert "\x1b[2m — interrupted (completion unconfirmed)\x1b[0m" in colored
+    # Default Lain Violet status markers: mint (#7ee2b8) running/completed, peach (#f6c177) waiting, muted (#96829b) error/interrupted.
+    assert "\x1b[38;2;126;226;184m⠼ \x1b[0m" in colored
+    assert "\x1b[38;2;126;226;184m• \x1b[0m" in colored
+    assert "\x1b[38;2;246;193;119m• \x1b[0m" in colored
+    assert "\x1b[38;2;150;130;155m• \x1b[0m" in colored
+    # Colored bold action verb + bold #fff6fb operand + muted #96829b status suffix (Spec §2 & §8.2).
+    assert "\x1b[1;38;2;246;193;119mRan\x1b[0m\x1b[1;38;2;255;246;251m npm run build\x1b[0m" in colored
+    assert "\x1b[1;38;2;241;138;182mEditing\x1b[0m\x1b[1;38;2;255;246;251m /workspace/app.py\x1b[0m" in colored
+    assert "\x1b[1;38;2;255;85;133mFailed Editing\x1b[0m\x1b[1;38;2;255;246;251m /workspace/app.py\x1b[0m" in colored
+    assert "\x1b[1;38;2;255;85;133mFailed (exit 1)\x1b[0m\x1b[1;38;2;255;246;251m npm run build\x1b[0m" in colored
+    assert "\x1b[38;2;150;130;155m — waiting for input\x1b[0m" in colored
+    assert "\x1b[38;2;150;130;155m — interrupted (completion unconfirmed)\x1b[0m" in colored
 
 
 def test_golden_native_and_management_tool_titles() -> None:
@@ -246,8 +249,8 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
         "  … 4 changed lines hidden · Ctrl+R to review",
     ]
     running_ansi = _ansi(running, 80)
-    assert "\x1b[32m⠼ \x1b[0m" in running_ansi
-    assert "48;2;0;95;0" in running_ansi
+    assert "\x1b[38;2;126;226;184m⠼ \x1b[0m" in running_ansi
+    assert "48;2;6;71;36" in running_ansi
 
     running.diffs_expanded = True
     assert _snapshot(running, 80) == [
@@ -274,7 +277,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
         "     ⋮",
         "  … 4 changed lines hidden · Ctrl+R to review",
     ]
-    assert "\x1b[33m• \x1b[0m" in _ansi(waiting, 80)
+    assert "\x1b[38;2;246;193;119m• \x1b[0m" in _ansi(waiting, 80)
 
     created = CliState(blocks=[
         ToolBlock("w-create", "write", args, artifact={"operation": "create"}, status="completed"),
@@ -490,19 +493,19 @@ def test_golden_diff_ansi_colors_and_tree_isolation() -> None:
         ),
     ])
     colored = _ansi(state, 90)
-    # Stat colors (+2 in #13a10e, -2 in #c50f1f).
-    assert "\x1b[38;2;19;161;14m+2\x1b[0m" in colored
-    assert "\x1b[38;2;197;15;31m-2\x1b[0m" in colored
-    # Diff add/delete backgrounds (#005f00 / #5f0000).
-    assert "48;2;0;95;0" in colored
-    assert "48;2;95;0;0" in colored
-    # Syntax foreground (Dark+ keyword #569CD6) overlaid onto diff bg.
-    assert re.search(r"\x1b\[[0-9;]*38;2;86;156;214[0-9;]*48;2;(?:0;95;0|95;0;0)mreturn", colored)
-    # Gray (dim) tree connectors NEVER receive diff add/delete background.
-    assert "\x1b[2m  │\x1b[0m" in colored
-    assert "\x1b[2m  ├ \x1b[0m" in colored
-    assert "\x1b[2m  └ \x1b[0m" in colored
-    assert not re.search(r"48;2;(?:0;95;0|95;0;0)m[^\x1b]*[├│└]", colored)
+    # Stat colors (+2 in #7ee2b8, -2 in #ff6b9d under default Lain Violet theme).
+    assert "\x1b[38;2;126;226;184m+2\x1b[0m" in colored
+    assert "\x1b[38;2;255;107;157m-2\x1b[0m" in colored
+    # Diff add/delete backgrounds (#064724 / #4e1422).
+    assert "48;2;6;71;36" in colored
+    assert "48;2;78;20;34" in colored
+    # Syntax foreground (Lain Violet keyword #f18ab6) overlaid onto diff bg.
+    assert re.search(r"\x1b\[[0-9;]*38;2;241;138;182[0-9;]*48;2;(?:6;71;36|78;20;34)mreturn", colored)
+    # Muted (#786382) tree connectors NEVER receive diff add/delete background.
+    assert "\x1b[38;2;120;99;130m  │\x1b[0m" in colored
+    assert "\x1b[38;2;120;99;130m  ├ \x1b[0m" in colored
+    assert "\x1b[38;2;120;99;130m  └ \x1b[0m" in colored
+    assert not re.search(r"48;2;(?:6;71;36|78;20;34)m[^\x1b]*[├│└]", colored)
 
 
 # ---------------------------------------------------------------------------
@@ -1017,8 +1020,8 @@ def test_golden_interaction_human_input_modes_dedup_recommendation_and_cjk() -> 
         "↑↓ select · Enter confirm · Esc close",
     ]
     single_ansi = render_interaction(single, 80)
-    assert "\x1b[1;96mChoose a database\x1b[0m" in single_ansi
-    assert "\x1b[1;36m→ PostgreSQL (recommended)\x1b[0m" in single_ansi
+    assert "\x1b[1;38;2;241;138;182mChoose a database\x1b[0m" in single_ansi
+    assert "\x1b[1;38;2;241;138;182m→ PostgreSQL (recommended)\x1b[0m" in single_ansi
     assert "Recommended:" not in _plain(single_ansi)
 
     # Selecting Other: opens custom entry with Esc back.
@@ -1134,8 +1137,8 @@ def test_golden_interaction_tool_approval_all_categories_batch_and_colors() -> N
         "↑↓ select · Enter confirm · Esc close · F2 reopen",
     ]
     exec_ansi = render_interaction(exec_ctrl, 80)
-    assert "\x1b[1;33mApproval required\x1b[0m" in exec_ansi
-    assert "\x1b[1;33m→ Reject\x1b[0m" in exec_ansi
+    assert "\x1b[1;38;2;246;193;119mApproval required\x1b[0m" in exec_ansi
+    assert "\x1b[1;38;2;246;193;119m→ Reject\x1b[0m" in exec_ansi
     assert "Decision" not in _plain(exec_ansi)
     assert "Deny this tool call" not in _plain(exec_ansi)
     assert "Approve and execute" not in _plain(exec_ansi)
@@ -1205,7 +1208,7 @@ def test_golden_interaction_tool_approval_all_categories_batch_and_colors() -> N
         "",
         "↑↓ select · Enter confirm · Esc close · F2 reopen",
     ]
-    assert "\x1b[31mExecution: Host (outside sandbox)\x1b[0m" in render_interaction(mcp_ctrl, 80)
+    assert "\x1b[38;2;255;85;133mExecution: Host (outside sandbox)\x1b[0m" in render_interaction(mcp_ctrl, 80)
 
     # 5) MCP add (stdio) & remove
     mcp_add_ctrl = InteractionController.approval([{
@@ -1214,7 +1217,7 @@ def test_golden_interaction_tool_approval_all_categories_batch_and_colors() -> N
     }])
     mcp_add_ansi = render_interaction(mcp_add_ctrl, 100)
     assert "Add MCP server: localdb" in _plain(mcp_add_ansi)
-    assert "\x1b[31mHost command (runs outside the sandbox): python3 srv.py\x1b[0m" in mcp_add_ansi
+    assert "\x1b[38;2;255;85;133mHost command (runs outside the sandbox): python3 srv.py\x1b[0m" in mcp_add_ansi
 
     # 6) Write stdin (write / close / cancel)
     stdin_write = InteractionController.approval([{
@@ -1261,6 +1264,61 @@ def test_golden_interaction_tool_approval_all_categories_batch_and_colors() -> N
         "↑↓ select · Enter confirm · Esc close · F2 reopen",
     ]
 
+    # 8) Same-file edit batch merges into ONE approval action (single or mixed with other tools);
+    #    mixed write+edit on the same file stays unmerged.
+    merged_only = InteractionController.approval([
+        {"toolCallId": "me1", "name": "edit", "args": {"file_path": "/workspace/app.py", "old_string": "a = 1", "new_string": "a = 1\na2 = 2"}},
+        {"toolCallId": "me2", "name": "edit", "args": {"file_path": "/workspace/./app.py", "old_string": "b = 3", "new_string": "b = 4", "replace_all": True}},
+    ])
+    assert merged_only.tool_call_ids == ["me1", "me2"]
+    assert _interaction_lines(merged_only, 80) == [
+        "Approval required",
+        "",
+        "Edit file: /workspace/app.py",
+        "Changes: 2 merged edits (replace 2 lines with 3 lines total)",
+        "  1. replace 1 line with 2 lines",
+        "  2. replace 1 line with 1 line (all occurrences)",
+        "",
+        "→ Reject",
+        "  Run",
+        "",
+        "↑↓ select · Enter confirm · Esc close · F2 reopen",
+    ]
+
+    merged_mixed = InteractionController.approval(
+        [
+            {"toolCallId": "mm1", "name": "edit", "args": {"file_path": "/workspace/app.py", "old_string": "a = 1", "new_string": "a = 2"}},
+            {"toolCallId": "mm2", "name": "execute", "args": {"command": "pytest -q"}},
+            {"toolCallId": "mm3", "name": "edit", "args": {"file_path": "/workspace/app.py", "old_string": "b = 3", "new_string": "b = 4"}},
+        ],
+        execution_scope="Sandbox (restricted)",
+    )
+    assert merged_mixed.tool_call_ids == ["mm1", "mm2", "mm3"]
+    assert _interaction_lines(merged_mixed, 80) == [
+        "Approval required (2 actions)",
+        "",
+        "1. Edit file: /workspace/app.py",
+        "   Changes: 2 merged edits (replace 2 lines with 2 lines total)",
+        "     1. replace 1 line with 1 line",
+        "     2. replace 1 line with 1 line",
+        "",
+        "2. Command:",
+        "   pytest -q",
+        "   Network access: off (default)",
+        "   Execution scope: Sandbox (restricted)",
+        "",
+        "→ Reject",
+        "  Run",
+        "",
+        "↑↓ select · Enter confirm · Esc close · F2 reopen",
+    ]
+
+    conflicting_same_path = InteractionController.approval([
+        {"toolCallId": "cf1", "name": "write", "args": {"file_path": "/workspace/app.py", "content": "x = 1\n"}},
+        {"toolCallId": "cf2", "name": "edit", "args": {"file_path": "/workspace/app.py", "old_string": "x = 1", "new_string": "x = 2"}},
+    ])
+    assert _interaction_lines(conflicting_same_path, 80)[0] == "Approval required (2 actions)"
+
 
 def test_golden_interaction_secure_credential_session_persistent_runtime_auth_and_overwrite() -> None:
     from agent.cli.interactions import InteractionController
@@ -1294,16 +1352,16 @@ def test_golden_interaction_secure_credential_session_persistent_runtime_auth_an
         "Enter submit · Esc close · F2 reopen",
     ]
     sess_ansi = render_interaction(sess_ctrl, 80)
-    assert "\x1b[1;33mCredential required\x1b[0m" in sess_ansi
+    assert "\x1b[1;38;2;246;193;119mCredential required\x1b[0m" in sess_ansi
     assert "Other:" not in _plain(sess_ansi)
     assert "Secure Input" not in _plain(sess_ansi)
     assert "Reference:" not in _plain(sess_ansi)
     assert "Scope:" not in _plain(sess_ansi)
     assert "Storage:" not in _plain(sess_ansi)
 
-    # Required validation error in red.
+    # Required validation error in error color (#ff5585).
     assert sess_ctrl.accept_secret("") is False
-    assert "\x1b[31mThis field is required.\x1b[0m" in render_interaction(sess_ctrl, 80)
+    assert "\x1b[38;2;255;85;133mThis field is required.\x1b[0m" in render_interaction(sess_ctrl, 80)
 
     # 2) Persistent credential (host scope + trusted MCP consumer match) + separate confirmation step.
     pers_ctrl = InteractionController.human(
@@ -1389,9 +1447,9 @@ def test_golden_interaction_secure_credential_session_persistent_runtime_auth_an
         "",
         "Enter submit · Esc cancel",
     ]
-    assert "\x1b[1;33mAuthentication required\x1b[0m" in render_interaction(auth_ctrl, 80)
+    assert "\x1b[1;38;2;246;193;119mAuthentication required\x1b[0m" in render_interaction(auth_ctrl, 80)
 
-    # 5) Overwrite existing credential warning in red, yellow heading & selection, default Cancel.
+    # 5) Overwrite existing credential warning in error color, peach heading & selection, default Cancel.
     sess_ctrl.accept_secret("new-val")
     sess_ctrl.prompt_overwrite_confirmation([
         SecretMetadata(name="TEST_API_TOKEN", scope="sandbox", storage="session"),
@@ -1407,8 +1465,8 @@ def test_golden_interaction_secure_credential_session_persistent_runtime_auth_an
         "↑↓ select · Enter confirm · Shift+Tab back · Esc close · F2 reopen",
     ]
     ow_ansi = render_interaction(sess_ctrl, 90)
-    assert "\x1b[1;33mOverwrite existing credential?\x1b[0m" in ow_ansi
-    assert "\x1b[31mWarning: TEST_API_TOKEN (session) already exists and will be replaced.\x1b[0m" in ow_ansi
+    assert "\x1b[1;38;2;246;193;119mOverwrite existing credential?\x1b[0m" in ow_ansi
+    assert "\x1b[38;2;255;85;133mWarning: TEST_API_TOKEN (session) already exists and will be replaced.\x1b[0m" in ow_ansi
 
 
 def test_golden_interaction_behaviors_mode_switch_draft_restore_scroll_and_status_dedup() -> None:
@@ -1621,11 +1679,11 @@ def test_golden_borderless_inline_slash_completion_menu() -> None:
                     attrs = style.get_attrs_for_style_str(cell.style)
                     assert attrs.bgcolor == canvas_bg, (y, x, cell.style, attrs)
             marker_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start][0].style)
-            assert marker_attrs.color == "00d7e6" and marker_attrs.bold is True
+            assert marker_attrs.color == "f18ab6" and marker_attrs.bold is True
             name_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start][2].style)
-            assert name_attrs.color == "00d7e6" and name_attrs.bold is True
+            assert name_attrs.color == "f18ab6" and name_attrs.bold is True
             unselected_attrs = style.get_attrs_for_style_str(screen.data_buffer[menu_start + 1][2].style)
-            assert unselected_attrs.color == "d0d0d0" and not unselected_attrs.bold
+            assert unselected_attrs.color == "ede2ec" and not unselected_attrs.bold
 
             # Scroll to bottom: constant height, same description column, bottom indicator becomes ↑ A more.
             app.completion_control.move(total + 5)
@@ -1662,6 +1720,107 @@ def test_golden_borderless_inline_slash_completion_menu() -> None:
                     attrs = style.get_attrs_for_style_str(screen_stage2.data_buffer[y][x].style)
                     assert attrs.bgcolor == canvas_bg
 
+            runner.close()
+
+    asyncio.run(driver())
+
+
+def test_golden_theme_switching_lain_violet_tokyo_night_and_terminal() -> None:
+    """Lock Spec §8: live theme switching across Chrome, completion menu, action verbs, and Companion."""
+    import asyncio
+    from prompt_toolkit.buffer import CompletionState
+    from prompt_toolkit.completion import CompleteEvent
+    from agent.bootstrap.config import Settings
+
+    async def driver() -> None:
+        settings = Settings.from_mapping({"ui": {"completion_menu_lines": 4}})
+        runner = AgentRunner(
+            model=scripted_model([AIMessage(content="unused")]),
+            backend=StateBackend(),
+            settings=settings,
+            thread_id="theme-golden",
+        )
+        size = Size(rows=36, columns=130)
+        with create_pipe_input() as pipe:
+            output = DummyOutput()
+            output.get_size = lambda: size  # type: ignore[method-assign]
+            app = CliApplication(runner, input=pipe, output=output)
+            app.state.blocks.extend([
+                ToolBlock("t-run", "execute", {"command": "pytest -q"}, output="ok", artifact={"exit_code": 0, "running": False}, status="completed"),
+                ToolBlock(
+                    "t-edit", "edit",
+                    {"file_path": "/workspace/app.py", "old_string": "a", "new_string": "b"},
+                    artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
+                ),
+            ])
+            app.buffer.text = "/"
+            app.buffer.cursor_position = 1
+            stage1 = list(app.slash_completer.get_completions(app.buffer.document, CompleteEvent(completion_requested=True)))
+            app.buffer.complete_state = CompletionState(app.buffer.document, completions=stage1)
+
+            def paint_and_check(
+                theme_name: str,
+                *,
+                expected_canvas_bg: str,
+                expected_brand_color: str,
+                expected_companion_accent: str,
+            ) -> None:
+                app.apply_theme(theme_name)
+                _paint(app)
+                screen = app.application.renderer._last_screen
+                style = app.application.style
+                # Zero bg: on all completion-* rules regardless of theme.
+                for rule_name, rule_style in style.style_rules:
+                    if rule_name.startswith("completion-"):
+                        assert "bg:" not in rule_style, (theme_name, rule_name, rule_style)
+                # Brand title (row 0, col 0) and canvas bg (row 0, col 60) reflect active theme.
+                brand_attrs = style.get_attrs_for_style_str(screen.data_buffer[0][0].style)
+                canvas_attrs = style.get_attrs_for_style_str(screen.data_buffer[0][60].style)
+                assert canvas_attrs.bgcolor == expected_canvas_bg, (theme_name, canvas_attrs)
+                assert brand_attrs.color == expected_brand_color, (theme_name, brand_attrs)
+                # Borderless inline completion menu keeps plain canvas bg on selected row.
+                rows = [
+                    "".join(screen.data_buffer[y][x].char for x in range(85)).rstrip()
+                    for y in range(size.rows)
+                ]
+                sel_y = next(y for y, line in enumerate(rows) if line.startswith("> /"))
+                sel_attrs = style.get_attrs_for_style_str(screen.data_buffer[sel_y][0].style)
+                assert sel_attrs.bgcolor == expected_canvas_bg
+                assert sel_attrs.color == expected_brand_color and sel_attrs.bold is True
+                # Companion pane (right side) adopts active companion accent.
+                right_styles = [
+                    screen.data_buffer[y][x].style
+                    for y in range(2, size.rows)
+                    for x in range(95, size.columns)
+                ]
+                assert any(expected_companion_accent.lower() in s.lower() for s in right_styles), (
+                    theme_name, expected_companion_accent,
+                )
+
+            paint_and_check(
+                "lain-violet",
+                expected_canvas_bg="0d0a12",
+                expected_brand_color="f18ab6",
+                expected_companion_accent="#F18AB6",
+            )
+            paint_and_check(
+                "classic",
+                expected_canvas_bg="08090b",
+                expected_brand_color="00d7e6",
+                expected_companion_accent="#F18AB6",
+            )
+            paint_and_check(
+                "tokyo-night",
+                expected_canvas_bg="1a1b26",
+                expected_brand_color="7dcfff",
+                expected_companion_accent="#7dcfff",
+            )
+            paint_and_check(
+                "terminal",
+                expected_canvas_bg="",
+                expected_brand_color="ansicyan",
+                expected_companion_accent="ansicyan",
+            )
             runner.close()
 
     asyncio.run(driver())

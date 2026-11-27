@@ -102,11 +102,11 @@ def test_user_bubble_has_prefix_and_colored_blank_rows(monkeypatch) -> None:
     assert len(lines) == 5
     assert _plain(lines[0]).strip() == ""
     assert _plain(lines[-1]).strip() == ""
-    assert "48;2;48;48;48" not in lines[0] + lines[-1]
+    assert "48;2;35;25;48" not in lines[0] + lines[-1]
     assert _plain(lines[1]).strip() == ""
     assert _plain(lines[2]).lstrip().startswith("› hello")
     assert _plain(lines[3]).strip() == ""
-    assert all("48;2;48;48;48" in line for line in lines[1:-1])
+    assert all("48;2;35;25;48" in line for line in lines[1:-1])
 
 
 def test_user_bubbles_have_one_external_blank_row_between_messages() -> None:
@@ -116,7 +116,7 @@ def test_user_bubbles_have_one_external_blank_row_between_messages() -> None:
     state.add_user("second")
     state.blocks.append(MessageBlock(kind="assistant", content="after"))
     lines = render_transcript(state, 40).splitlines()
-    colored = [index for index, line in enumerate(lines) if "48;2;48;48;48" in line]
+    colored = [index for index, line in enumerate(lines) if "48;2;35;25;48" in line]
     before = next(index for index, line in enumerate(lines) if _plain(line).strip() == "before")
     after = next(index for index, line in enumerate(lines) if _plain(line).strip() == "after")
     assert len(colored) == 6
@@ -259,7 +259,7 @@ def test_running_tools_use_green_spinner_and_completed_tools_green_dot() -> None
     running = ToolBlock("call", "execute", {"command": "pwd"}, status="running")
     title = _tool(running, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    assert title.spans[0].style == "green"
+    assert title.spans[0].style == "#7ee2b8"
 
     for status in ("running", "completed"):
         explore = ToolBlock("list", "ls", {}, status=status)
@@ -267,7 +267,7 @@ def test_running_tools_use_green_spinner_and_completed_tools_green_dot() -> None
         expanded_title = _tool(explore, True).renderable.renderables[0]
         for item in (collapsed_title, expanded_title):
             assert item.plain.lstrip()[0] in ("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if status == "running" else "•")
-            assert item.spans[0].style == "green"
+            assert item.spans[0].style == "#7ee2b8"
 
 
 def test_cli_rejects_keybindings_inside_workspace(tmp_path) -> None:
@@ -290,13 +290,13 @@ def test_command_panel_keeps_title_color_spacing_and_wrapped_body_indentation() 
         heading = next(i for i, row in enumerate(rows) if "".join(value for _, value in row).rstrip() == "/mcp")
         title = rows[heading]
         assert "".join(value for _, value in title).rstrip() == "/mcp"
-        assert any("ansimagenta" in style and "/" in value for style, value in title)
+        assert any("c084fc" in style.lower() and "/" in value for style, value in title)
         assert not "".join(value for _, value in rows[heading + 1]).strip()
         body_rows = rows[heading + 2:]
         assert all(text.startswith("  ") for row in body_rows if (text := "".join(
             value for _, value in row
         )).strip())
-        assert "".join(value for row in body_rows for style, value in row if "ansigreen" in style) == "connected"
+        assert "".join(value for row in body_rows for style, value in row if "7ee2b8" in style.lower()) == "connected"
 
 
 def test_resume_menu_lists_sessions_with_content(tmp_path) -> None:
@@ -554,7 +554,7 @@ def test_explore_preview_shows_only_last_five_in_order(count: int) -> None:
         assert " more" not in rendered
     assert f"└ Read file-{count - 1}.py" in rendered
     assert lines[-1].strip() == "Ctrl+O to expand"
-    assert group.renderables[-1].style == "dim"
+    assert group.renderables[-1].style == "#96829b"
 
 
 def test_running_explore_group_does_not_fill_terminal_width() -> None:
@@ -821,7 +821,7 @@ def test_explore_group_keeps_last_five_and_surfaces_older_failures() -> None:
     assert "└ Read file-7.py" in rendered
     assert "Failed Reading file-0.py: Error: permission denied" in rendered
     assert "Failed Failed" not in rendered
-    assert group.renderables[1].spans[0].style == "#888888"
+    assert group.renderables[1].spans[0].style == "#96829b"
 
 
 def test_explore_group_caps_failure_preview_and_terminal_width() -> None:
@@ -853,7 +853,7 @@ def test_approval_pane_shows_command_and_network() -> None:
         arguments={"command": command, "network": True},
         status="waiting",
     )])
-    assert "Running python -m pytest tests/test_cli.py" in render_transcript(state, 120)
+    assert "Running python -m pytest tests/test_cli.py" in _plain(render_transcript(state, 120))
 
 
 def test_tool_render_is_compact_then_expandable() -> None:
@@ -864,7 +864,7 @@ def test_tool_render_is_compact_then_expandable() -> None:
         output="\n".join(f"line {index}" for index in range(30)),
         status="completed",
     )])
-    collapsed = render_transcript(state, 80)
+    collapsed = _plain(render_transcript(state, 80))
     assert "Ran pytest tests/" in collapsed
     assert "└ output" in collapsed
     assert "27 earlier output lines hidden" in collapsed
@@ -1078,13 +1078,13 @@ def test_execute_card_hides_known_completion_footer(status, artifact, output, sy
 
 
 @pytest.mark.parametrize(("status", "reason", "color"), [
-    ("completed", None, "green"),
-    ("waiting", None, "yellow"),
-    ("interrupted", None, "#888888"),
-    ("error", None, "#888888"),
-    ("error", "timeout", "#888888"),
-    ("error", "cancelled", "#888888"),
-    ("error", "spawn_error", "#888888"),
+    ("completed", None, "#7ee2b8"),
+    ("waiting", None, "#f6c177"),
+    ("interrupted", None, "#96829b"),
+    ("error", None, "#96829b"),
+    ("error", "timeout", "#96829b"),
+    ("error", "cancelled", "#96829b"),
+    ("error", "spawn_error", "#96829b"),
 ])
 def test_execute_status_marker_colors(status, reason, color) -> None:
     block = ToolBlock(
@@ -1157,8 +1157,8 @@ def test_edit_counts_are_colored_and_changed_lines_are_numbered(monkeypatch) -> 
     plain = _plain(rendered)
     assert "2- second" in plain
     assert "2+ changed" in plain
-    assert re.search(r"\x1b\[38;2;19;161;14m\+1\x1b\[0m", rendered)
-    assert re.search(r"\x1b\[38;2;197;15;31m-1\x1b\[0m", rendered)
+    assert re.search(r"\x1b\[38;2;126;226;184m\+1\x1b\[0m", rendered)
+    assert re.search(r"\x1b\[38;2;255;107;157m-1\x1b\[0m", rendered)
     expanded = _plain(render_transcript(CliState(blocks=[block], diffs_expanded=True), 100))
     assert "2- second" in expanded
     assert "2+ changed" in expanded
@@ -1396,13 +1396,13 @@ def test_diff_background_covers_line_number_through_content_and_leaves_trail(mon
         (render_transcript(CliState(blocks=[write]), 40), 39),
         (render_transcript(CliState(blocks=[write], tools_expanded=True), 40), 39),
     ):
-        green = _diff_background_rows(rendered, "0;95;0")
+        green = _diff_background_rows(rendered, "6;71;36")
         assert green
         # Line number shares the add/delete background; short rows stay under full width.
         assert any(row[:1].isdigit() for row in green)
         short = [row for row in green if len(row) < available]
         assert short
-        trail = _diff_background_rows(rendered, "12;12;12")
+        trail = _diff_background_rows(rendered, "18;14;24")
         assert trail
 
 
@@ -1419,10 +1419,10 @@ def test_large_write_preview_has_numbered_content_width_green_rows(monkeypatch) 
     assert re.search(r"(?m)^\s+1\+ #!/usr/bin/env node", plain)
     assert re.search(r"(?m)^\s+2\+ /\*\*", plain)
     assert "… 114 changed lines hidden · Ctrl+R to review" in plain
-    green_rows = _diff_background_rows(rendered, "0;95;0")
+    green_rows = _diff_background_rows(rendered, "6;71;36")
     assert green_rows and any(row.startswith("1+") for row in green_rows)
     assert all(len(row) < 59 for row in green_rows)
-    assert _diff_background_rows(rendered, "12;12;12")
+    assert _diff_background_rows(rendered, "18;14;24")
 
     expanded = _plain(render_transcript(CliState(blocks=[block], diffs_expanded=True), 60))
     assert "DeepAgentCLI" in expanded
@@ -1447,12 +1447,12 @@ def test_edit_changed_rows_use_content_width_without_context(monkeypatch) -> Non
     assert re.search(r"(?m)^\s+└\s+2\+ new", plain)
     assert "keep" not in plain
     assert "end" not in plain
-    red = _diff_background_rows(rendered, "95;0;0")
-    green = _diff_background_rows(rendered, "0;95;0")
+    red = _diff_background_rows(rendered, "78;20;34")
+    green = _diff_background_rows(rendered, "6;71;36")
     assert green == ["2+ new"]
     assert red == ["2- old"]
     assert plain.index("2+ new") < plain.index("2- old")
-    assert _diff_background_rows(rendered, "12;12;12")
+    assert _diff_background_rows(rendered, "18;14;24")
 
 
 def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatch) -> None:
@@ -1470,11 +1470,11 @@ def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatc
         render_transcript(CliState(blocks=[block]), 80),
         render_transcript(CliState(blocks=[block], tools_expanded=True), 80),
     ):
-        assert "48;2;95;0;0" in rendered
-        assert "48;2;0;95;0" in rendered
-        # Dark+ keyword #569CD6 (38;2;86;156;214) survives on the diff bg.
+        assert "48;2;78;20;34" in rendered
+        assert "48;2;6;71;36" in rendered
+        # Lain Violet keyword #f18ab6 (38;2;241;138;182) survives on the diff bg.
         assert re.search(
-            r"\x1b\[[0-9;]*38;2;86;156;214[0-9;]*48;2;(?:95;0;0|0;95;0)m",
+            r"\x1b\[[0-9;]*38;2;241;138;182[0-9;]*48;2;(?:78;20;34|6;71;36)m",
             rendered,
         )
 
@@ -1483,7 +1483,7 @@ def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatc
 @pytest.mark.parametrize("depth,green,red", [
     ("DEPTH_4_BIT", "42", "41"),
     ("DEPTH_8_BIT", "48;5;22", "48;5;52"),
-    ("DEPTH_24_BIT", "48;2;0;95;0", "48;2;95;0;0"),
+    ("DEPTH_24_BIT", "48;2;6;71;36", "48;2;78;20;34"),
 ])
 def test_edit_highlights_keep_red_and_green_in_terminal_output(view, depth, green, red) -> None:
     from io import StringIO
@@ -1497,7 +1497,7 @@ def test_edit_highlights_keep_red_and_green_in_terminal_output(view, depth, gree
     }, artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed")
     state = CliState(blocks=[block], diffs_expanded=view == "expanded")
     fragments, _ = TranscriptRenderer().render(state, 60)
-    for marker, color in (("+", "00af00"), ("-", "af0000")):
+    for marker, color in (("+", "5ce1a8"), ("-", "ff5585")):
         marked = "".join(text for style, text in fragments if color in style)
         assert marked == marker
     stream = StringIO()
@@ -1599,8 +1599,8 @@ def test_consecutive_creates_list_each_file_with_counts_and_preview() -> None:
     assert "└ /workspace/file-3.md (+1 -0)" in rendered
     assert "+ content 3" in rendered
     assert "⋮" not in rendered
-    assert re.search(r"\x1b\[38;2;19;161;14m\+1\x1b\[0m", colored)
-    assert re.search(r"\x1b\[38;2;197;15;31m-0\x1b\[0m", colored)
+    assert re.search(r"\x1b\[38;2;126;226;184m\+1\x1b\[0m", colored)
+    assert re.search(r"\x1b\[38;2;255;107;157m-0\x1b\[0m", colored)
     expanded = _plain(render_transcript(CliState(blocks=blocks, diffs_expanded=True), 100))
     assert "DeepAgentCLI" in expanded
     assert "Created 4 files" in expanded
@@ -2097,14 +2097,14 @@ def test_mcp_failure_reuses_the_failure_card() -> None:
         assert "Host (outside sandbox)" not in rendered
     title = next(item for item in _tool(block, False).renderables if getattr(item, "plain", "").strip())
     assert title.plain.lstrip()[0] == "•"
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
 
 
 def test_mcp_running_card_uses_the_green_spinner() -> None:
     running = ToolBlock("mcp-run", "mcp__local__echo", {"q": "hi"}, status="running")
     title = _tool(running, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    assert title.spans[0].style == "green"
+    assert title.spans[0].style == "#7ee2b8"
     assert "mcp__local__echo" in title.plain
     assert "MCP ·" not in title.plain
     assert "— running" not in title.plain
@@ -2144,7 +2144,7 @@ def test_mcp_waiting_and_interrupted_cards_keep_status_marks() -> None:
     waiting = ToolBlock("mcp-wait", "mcp__local__echo", {"q": "hi"}, status="waiting")
     title = _tool(waiting, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] == "•"
-    assert title.spans[0].style == "yellow"
+    assert title.spans[0].style == "#f6c177"
     assert "mcp__local__echo" in title.plain
     assert " — waiting for input" in title.plain
     assert "MCP ·" not in title.plain
@@ -2153,7 +2153,7 @@ def test_mcp_waiting_and_interrupted_cards_keep_status_marks() -> None:
         "mcp-stop", "mcp__local__echo", {"q": "hi"}, output="partial", status="interrupted",
     )
     title = _tool(interrupted, False).renderable.renderables[0]
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
     assert "mcp__local__echo" in title.plain
     assert " — interrupted (completion unconfirmed)" in title.plain
     rendered = _plain(_capture(_tool(interrupted, False), 100))
@@ -2368,15 +2368,16 @@ def test_write_and_delete_previews_use_real_schema() -> None:
         arguments={"file_path": "/workspace/out.txt", "content": "hello"},
         status="waiting",
     )]), 80)
-    assert "Writing workspace/out.txt" in write
-    assert "(+1 -0)" in write
-    assert "/dev/null" not in write
-    assert "+ hello" in _plain(write)
-    delete = render_transcript(CliState(blocks=[ToolBlock(
+    write_plain = _plain(write)
+    assert "Writing workspace/out.txt" in write_plain
+    assert "(+1 -0)" in write_plain
+    assert "/dev/null" not in write_plain
+    assert "+ hello" in write_plain
+    delete = _plain(render_transcript(CliState(blocks=[ToolBlock(
         tool_call_id="d1", name="delete",
         arguments={"file_path": "/workspace/out.txt"},
         status="waiting",
-    )]), 80)
+    )]), 80))
     assert "Deleting /workspace/out.txt" in delete
 
 
@@ -2844,7 +2845,7 @@ def test_restored_interrupted_write_has_static_gray_status() -> None:
     title = _tool(block, False).renderable.renderables[0]
     assert title.plain.startswith("• Writing workspace/report.md")
     assert "interrupted (completion unconfirmed)" in title.plain
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
 
 
 def test_transcript_header_avoids_duplicate_runtime_context() -> None:

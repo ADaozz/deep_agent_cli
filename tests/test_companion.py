@@ -99,7 +99,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     main_cell = screen.data_buffer[main_y][main_editor.xpos]
                     lain_cell = screen.data_buffer[lain_y][lain_editor.xpos]
                     for cell in (main_cell, lain_cell):
-                        assert app.application.style.get_attrs_for_style_str(cell.style).bgcolor == "303030"
+                        assert app.application.style.get_attrs_for_style_str(cell.style).bgcolor == "1c1526"
                 assert screen.data_buffer[lain_editor.ypos - 1][lain_editor.xpos].char == " "
                 assert screen.data_buffer[lain_editor.ypos + 1][lain_editor.xpos].char == " "
                 assert all(screen.data_buffer[y][width].char == "│" for y in range(2, rows))

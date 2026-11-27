@@ -15,6 +15,8 @@
 | `agent/tools/catalog.py` | 工具名称常量与基础分类（探索、文件变更、命令、网页、副作用等） |
 | `agent/cli/previews.py` | 展示语义、标题文案、Diff 行号/槽宽、聚合与折叠数据（`ToolPreview` / `FileMutationPreview` / `FileSection` / `DiffPreview`） |
 | `agent/cli/rendering.py` | Rich 渲染、状态点/Spinner、颜色、缩进、树形连接（`├` / `│` / `└`）、折行与渲染缓存 |
+| `agent/cli/theme.py` | 统一主题模板（`palette` / `tokens` / `syntax` / `companion`）、4 套内置预设、自定义模板加载/校验/导出与 `ui_state.json` 持久化 |
+| `agent/cli/theme_selection.py` | `/theme` 交互选择器、实时预览（Live Preview）、`Esc` 回滚、`reload` / `export` 工作流 |
 | `agent/cli/highlighting.py` | `CodeRenderer` 语法词法与 Diff 叠色高亮 |
 | `agent/cli/display.py` | `UiDisplayLimits` 展示预算 |
 | `agent/cli/state.py` | 实时运行事件投影到 `CliState` / `ToolBlock` |
@@ -27,20 +29,20 @@
 
 ## 2. 全局视觉规范
 
-| 元素 | 固定样式 | 实现位置 |
+| 元素 | 固定样式（默认 `lain-violet`，`classic` 保留原暗灰青配色） | 实现位置 |
 |---|---|---|
-| 运行中 | 绿色 Braille Spinner（`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`，`green`） | `_tool_status_marker` / `spinner_frame` |
-| 成功 | 绿色 `•`（`green`） | `_tool_status_marker` |
-| 等待审批或输入 | 黄色 `•`（`yellow`） | `_tool_status_marker` |
-| 失败、取消、中断、未确认 | 灰色 `•`（`#888888`） | `_tool_status_marker` |
-| 工具标题 | 白色粗体（`bold`） | `render_tool_preview` / `_command_card` / `_failure_card` / `_explore_group` |
-| 状态后缀 | 灰色（`dim`） | `_tool_status_suffix` |
-| 树形连接线 | 灰色 `├`、`│`、`└`（`TREE_BRANCH_STYLE = "dim"`） | `_tree_branch` / `_tree_frame` / `_frame_text` |
-| 普通输出与提示 | 灰色（`dim`）；错误正文为 `red` | `_output_tail` / `_subagent_result` |
-| Diff 新增背景 | `#005f00`（`DIFF_ADD_BG`），`+` 标记 `#00af00` | `_diff_row` |
-| Diff 删除背景 | `#5f0000`（`DIFF_DELETE_BG`），`-` 标记 `#af0000` | `_diff_row` |
-| 新增统计 | `#13a10e`（`DIFF_ADD_STAT`） | `render_tool_preview` / `_mutation_tree` |
-| 删除统计 | `#c50f1f`（`DIFF_DELETE_STAT`） | `render_tool_preview` / `_mutation_tree` |
+| 运行中 | 绿色 Braille Spinner（`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`，默认 `#7ee2b8`；`classic` 为 `green`） | `_tool_status_marker` / `spinner_frame` |
+| 成功 | 绿色 `•`（默认 `#7ee2b8`；`classic` 为 `green`） | `_tool_status_marker` |
+| 等待审批或输入 | 黄色 `•`（默认 `#f6c177`；`classic` 为 `yellow`） | `_tool_status_marker` |
+| 失败、取消、中断、未确认 | 弱灰 `•`（默认 `#96829b`；`classic` 为 `#888888`） | `_tool_status_marker` |
+| 工具标题 | 动作动词按 7 类语义主题色粗体（`action_command` / `action_mutation` / `action_delete` / `action_explore` / `action_web_mcp` / `action_agent` / `action_error`），后接高对比粗体目标操作数（`title_operand`）；Explore 子行动作词复用同一着色器且路径保持常规文本 | `_styled_action_heading` / `render_tool_preview` / `_command_card` / `_failure_card` / `_explore_group` / `_subagent_title` |
+| 状态后缀 | 弱灰（默认 `#96829b`；`classic` 为 `dim`） | `_tool_status_suffix` |
+| 树形连接线 | 弱灰 `├`、`│`、`└`（默认 `#786382`；`classic` 为 `dim`） | `_tree_branch` / `_tree_frame` / `_frame_text` |
+| 普通输出与提示 | 弱灰（默认 `#96829b`；`classic` 为 `dim`）；错误正文为错误色（默认 `#ff5585`；`classic` 为 `red`） | `_output_tail` / `_subagent_result` |
+| Diff 新增背景 | 默认 `#064724`（`classic` 为 `#005f00`），`+` 标记 `#5ce1a8`（`classic` 为 `#00af00`）；8-bit / 4-bit 终端量化保留绿色背景 | `_diff_row` |
+| Diff 删除背景 | 默认 `#4e1422`（`classic` 为 `#5f0000`），`-` 标记 `#ff5585`（`classic` 为 `#af0000`）；8-bit / 4-bit 终端量化保留红色背景 | `_diff_row` |
+| 新增统计 | 默认 `#7ee2b8`（`classic` 为 `#13a10e`） | `render_tool_preview` / `_mutation_tree` |
+| 删除统计 | 默认 `#ff6b9d`（`classic` 为 `#c50f1f`） | `render_tool_preview` / `_mutation_tree` |
 | 卡片之间 | 一个空行（紧接用户消息气泡时复用气泡底部空行，仍恰好一行） | `Padding(..., (0 if after_user else 1, 0, 0, 0))` |
 | 卡片标题与正文之间 | 无空行 | `Group(*body)` |
 | 文件路径 | 完整显示，宽度不足时按终端单元格折行并保持续行缩进/树干 | `_wrap_card_line` |
@@ -131,7 +133,7 @@
 - 单文件卡片路径仅在标题出现，正文首行从 `└` 开始，且 `└` 后不叠加额外重复空格；多文件卡片将各路径作为 `├` / `└` 子节点展示（非最后文件正文及折行延续 `│`，最后文件正文仅缩进、无 `│`）。
 - 行号槽宽由整张卡片所有实际变更行统一计算：默认宽度 `NUMBER_GUTTER = 4`，当最大行号达到 4 位及以上时扩展为 `max(4, max_digits + 1)`，保证与 `└` / `│` 之间始终保留至少 1 个无背景空格；单文件、多文件、折叠、展开与省略符 `⋮` 共用同一槽宽，渲染层不重新推算。
 - 行号右对齐，增删符号（`+` / `-`）与代码正文对齐；`⋮` 右对齐在行号槽内，且仅在该文件存在隐藏变更行时显示；整张卡片底部汇总 `… N changed lines hidden · Ctrl+R to review`。
-- Diff 背景色（`#005f00` / `#5f0000`）仅覆盖实际行号、增删符号及代码正文，不覆盖树干、空白缩进或整行终端宽度。
+- Diff 背景色（默认 `lain-violet` 为 `#064724` / `#4e1422`；`classic` 为 `#005f00` / `#5f0000`）仅覆盖实际行号、增删符号及代码正文，不覆盖树干、空白缩进或整行终端宽度。
 - 同文件连续 `Edit` 合并为一个按真实行号升序、同号新增（`+`）在删除（`-`）之前的 Diff 区域，不显示 `Edit N`，不重新计算文件级净 Diff。
 - `Edit` 仅使用当前格式的结构化位置元数据 `artifact.edit_start_lines` 与 `artifact.edit_occurrences`；缺少有效位置元数据（含等待审批或尚未执行的 `Edit`）时仅显示 `Edit` 摘要标题，不推测行号、不显示 `?`。
 - 每个文件独立按 `head_lines` 预算折叠；当预算 `>= 2` 且同时存在新增与删除时，至少保留一行 `+` 与一行 `-`。
@@ -235,11 +237,11 @@
   - 左列显示命令或子命令名，列宽按当前完整候选集的最大显示宽度统一对齐（窄终端下封顶不超过 `max(12, width // 2)`，并与右列保留 2 列间距），上下滚动时右列起始列不抖动。
   - 右列对齐显示单行命令描述，超出可用宽度时按显示宽度截断并追加 `…`。
 - **选中标记与配色**：
-  - 当前选中项前缀为 `> `，前缀与命令名使用主题强调色加粗（`#00d7e6 bold`），描述使用 `#d0d0d0`。
-  - 未选中项前缀为两个空格 `  `，命令名使用 `#d0d0d0`，描述使用弱灰（`#777777`）。
+  - 当前选中项前缀为 `> `，前缀与命令名使用主题强调色加粗（默认 `lain-violet` 为 `#f18ab6 bold`；`classic` 为 `#00d7e6 bold`），描述使用常规文本色（默认 `#ede2ec`；`classic` 为 `#d0d0d0`）。
+  - 未选中项前缀为两个空格 `  `，命令名使用常规文本色（默认 `#ede2ec`；`classic` 为 `#d0d0d0`），描述使用弱灰（默认 `#96829b`；`classic` 为 `#777777`）。
 - **固定可见高度与底部剩余计数**：
   - 最大可见候选条数由 `ui.completion_menu_lines` 控制（默认 `8`），短终端下按剩余视口安全收缩（至少保留 1 行）。
-  - 候选总数超过最大可见条数时，固定在列表底部渲染 1 行弱灰（`#777777`）计数提示以保持菜单高度恒定：下方仍有未显示项时显示 `  ↓ N more`（`N = total - (scroll_top + visible_count)`）；滚动至底部（`N == 0`）时切换为 `  ↑ A more`（`A = scroll_top`）。
+  - 候选总数超过最大可见条数时，固定在列表底部渲染 1 行弱灰（默认 `#96829b`；`classic` 为 `#777777`）计数提示以保持菜单高度恒定：下方仍有未显示项时显示 `  ↓ N more`（`N = total - (scroll_top + visible_count)`）；滚动至底部（`N == 0`）时切换为 `  ↑ A more`（`A = scroll_top`）。
   - 候选总数不超过最大可见条数时省略底部计数行，仅占用实际候选行数。
 - **两段式补全与键盘交互**：
   - 输入 `/` 后立即展开第一层（根命令）列表并默认选中首项（`> `）；此时可直接使用 `↑` / `↓` 在候选间移动（首尾止步，不循环），移动选中项不改写输入框草稿，继续输入或退格保持实时连续子串过滤。
@@ -270,13 +272,13 @@
 
 ### 7.1 三类交互面板与主题色
 
-| 交互类型 | 触发条件 | 标题与选中主题色 | 主要控件 |
+| 交互类型 | 触发条件 | 标题与选中主题色（默认 `lain-violet` / `classic`） | 主要控件 |
 |---|---|---|---|
-| 普通人工输入（`human`） | `kind == "human"` 且当前字段非 `secret` | 青色（标题 `bold bright_cyan`，选中 `bold cyan`） | 文本、单选、多选（附 `Other:`） |
-| 工具审批（`approval`） | `kind == "approval"` | 黄色（标题 `bold yellow`，选中 `bold yellow`） | `Reject`（默认） / `Run` |
-| 安全凭据输入（`secret`） | 当前字段为 `type == "secret"`，或独立的存储选择/确认、覆盖确认步骤 | 黄色警示（标题 `bold yellow`，选中 `bold yellow`，掩码输入区黄色边界 `class:secret-editor-border` 与黄色提示符 `class:secret-editor-prompt`） | 独立单行掩码输入（`PasswordProcessor(char="•")`），或独立简短选择步骤 |
+| 普通人工输入（`human`） | `kind == "human"` 且当前字段非 `secret` | 主强调色（默认标题与选中 `bold #f18ab6`；`classic` 标题 `bold bright_cyan`、选中 `bold cyan`） | 文本、单选、多选（附 `Other:`） |
+| 工具审批（`approval`） | `kind == "approval"` | 警示色（默认标题与选中 `bold #f6c177`；`classic` 为 `bold yellow`） | `Reject`（默认） / `Run` |
+| 安全凭据输入（`secret`） | 当前字段为 `type == "secret"`，或独立的存储选择/确认、覆盖确认步骤 | 警示色（默认标题与选中 `bold #f6c177`，掩码输入区边界 `class:secret-editor-border` 与提示符 `class:secret-editor-prompt` 为 `#f6c177`；`classic` 为 `bold yellow` / `ansiyellow`） | 独立单行掩码输入（`PasswordProcessor(char="•")`），或独立简短选择步骤 |
 
-- **红色（`red`）** 仅用于实际校验错误、覆盖已有凭据警告（`Warning: ... already exists and will be replaced.`）及宿主沙箱外执行风险（`Execution: Host (outside sandbox)`、`Host command (runs outside the sandbox): ...`）。
+- **错误与风险色（默认 `#ff5585`；`classic` 为 `red`）** 仅用于实际校验错误、覆盖已有凭据警告（`Warning: ... already exists and will be replaced.`）及宿主沙箱外执行风险（`Execution: Host (outside sandbox)`、`Host command (runs outside the sandbox): ...`）。
 - 多字段交互从普通字段切换至 `secret` 字段（或 `Shift+Tab` 返回普通字段）时，视觉模式、输入区与焦点同步切换，并擦除 `secret_buffer` 及回退字段的已输入密钥，不向普通输入框回填明文。
 
 ### 7.2 普通人工输入面板
@@ -309,7 +311,7 @@ Which database should the project use?
   - **外部 MCP**：`MCP tool: <server> · <tool>`（统一走 `format_mcp_display_name()`，无远端工具名时保留完整注册名）、红色风险提示 `Execution: Host (outside sandbox)` 与结构化 `Arguments:`（已知凭据脱敏）。
   - **MCP 管理**：添加/删除的服务名、传输类型、URL 或红色风险提示 `Host command (runs outside the sandbox): <cmd argv>`、鉴权/环境变量与 `Target: Host MCP configuration`。
   - **Write stdin**：目标进程 `execution_id` 与完整转义写入内容、关闭 EOF 或取消操作。
-- 批量审批按 `1. ...`、`2. ...` 分段列出全部真实操作，各调用参数严格隔离。
+- 批量审批按 `1. ...`、`2. ...` 分段列出全部真实操作，各调用参数严格隔离；当同批次存在指向同一规范路径的多条纯 `edit` 调用（且同路径无 `write` / `delete` 冲突）时，按首次出现位置合并为单条审批动作（标题仅计为 1 次操作，展示 `Edit file: <path>`、`Changes: N merged edits (...)` 及逐条变更行数明细），避免将同一文件的原子合并修改拆成多条重复审批项。
 
 ```text
 Approval required
@@ -348,3 +350,40 @@ Execution scope: Sandbox (restricted)
 - 状态栏去重由真实交互面板状态（`dialogs.current` 模式/类型与显式 `panel_hint`）驱动，不依赖匹配英文文案关键词；交互面板打开时，状态栏仅显示面板无法替代的运行态、瞬态通知或待处理提示；关闭待处理交互后，状态栏恢复 `<Approval|Input|Pause> still pending · F2 to decide`，原输入草稿、光标位置、附件与主输入框焦点完整恢复。
 - 短终端或窄终端下，`render_interaction_viewport` 优先裁减装饰空行并固定标题、选项/错误提示与底栏快捷键；当审批正文、批量操作、风险提示、MCP 参数、凭据说明或覆盖警告超出视口时，展示明确的滚动提示（`↓ N more lines · PgDn` / `↑ A above · ↓ B below · PgUp/PgDn` / `↑ A more lines above · PgUp`），支持 `PgUp`/`PgDn` 与鼠标滚轮完整浏览正文，不以不可展开的 `…` 隐藏关键信息。
 - **人称与语言规则**（由 `agent/tools/human_input.py` 工具与字段描述从源头约束，不做正则改写或额外模型改写）：模型生成文案简洁自然并跟随当前对话语言；系统固定文案保持一致术语；不在 `question` 中复述 `fields` 选项；选项使用客观的操作名、方案名或结果描述，**禁止**依赖说话者视角的第一、第二人称（如“我来…”、“你去…”、“I will…”、“You…”）。
+
+---
+
+## 8. 统一配色模板与实时热切换（Theme Templates）
+
+全部 4 套渲染管线（`prompt_toolkit` Chrome、Rich Transcript / Interaction、Pygments 代码高亮与 Lain Companion 侧栏）由唯一的不可变 `TuiTheme` 实例驱动（`agent/cli/theme.py`），通过 `DynamicStyle`、按 `theme.key` 失效的虚拟视口懒渲染与按 `theme` 键控的 `CodeRenderer` 缓存实现无卡顿实时切换。
+
+### 8.1 四层模板结构与 4 套内置预设
+
+- **四层结构**：`palette`（基础调色板，可自动推导缺省语义 Token 与 Companion 配色）→ `tokens`（细粒度语义 Token，含 7 类执行动作动词色、Diff、编辑器、无背景内联补全菜单与交互面板）→ `syntax`（动态合成并缓存 `PygmentsStyle`）→ `companion`（Lain 侧栏底色、边框、强调色、气泡与 4 阶热力图）。
+- **4 套内置预设**（默认启用 `lain-violet`）：
+  - `lain-violet`（默认）：粉紫暗夜主题（`#0d0a12` 深紫黑画布、`#f18ab6` 樱花粉主强调、`#c084fc` 薰衣草紫次强调，配套粉紫语法高亮、Diff 与 Lain 侧栏一体化配色）。
+  - `classic`：经典暗黑青色调（原默认方案：`#08090b` 画布、`#00d7e6` 主强调、`VSCodeDarkPlusStyle`、Lain 经典紫粉 `#F18AB6`）。
+  - `tokyo-night`：现代蓝紫冷调暗色主题（`#1a1b26` 画布、`#7dcfff`/`#7aa2f7`/`#bb9af7`）。
+  - `terminal`：终端原生透明主题（`canvas_bg` 与表面底色为空，透明继承宿主终端背景，语义色与动作动词映射为标准 ANSI 16 色）。
+- **无边框补全菜单不变量**：无论切换至何种内置或自定义主题，`completion-*` 样式规则严禁注入 `bg:`，所有补全行始终继承画布背景。
+
+### 8.2 执行动作动词语义着色
+
+`ToolPreview` 在预览层声明结构化 `action_label` 与 `action_category`，渲染层通过 `_styled_action_heading()` 统一渲染，纯文本快照保持不变：
+
+| 语义分类 | 覆盖动作动词 | `lain-violet`（默认） | `classic` | `tokyo-night` | `terminal` |
+|---|---|---|---|---|---|
+| `action_command` | `Running`、`Ran` | `bold #f6c177` | `bold #e5c07b` | `bold #e0af68` | `bold yellow` |
+| `action_mutation` | `Editing`、`Edited`、`Writing`、`Wrote`、`Created`、`write` | `bold #f18ab6` | `bold #00d7e6` | `bold #7dcfff` | `bold cyan` |
+| `action_delete` | `Deleting`、`Deleted`、`Removing MCP Server`、`Removed MCP Server` | `bold #ff5585` | `bold #f47067` | `bold #f7768e` | `bold red` |
+| `action_explore` | `Exploring`、`Explored`、`Explore`、`Reading`、`Read`、`Listing`、`Listed`、`Reading Task`、`Read Task`、`Listing MCP Servers`、`Listed MCP Servers` | `bold #c084fc` | `bold #79b8ff` | `bold #7aa2f7` | `bold blue` |
+| `action_web_mcp` | `Searching Web`、`Searched Web`、`Fetching`、`Fetched`、`MCP`、`Adding MCP Server`、`Added MCP Server` | `bold #e0aaff` | `bold #c792ea` | `bold #bb9af7` | `bold magenta` |
+| `action_agent` | `Running SubAgent`、`SubAgent`、`Asking`、`Asked`、`Compacting`、`Compacted`、`Cancelling Task`、`Requested Task Cancellation`、自定义工具 | `bold #7ee2b8` | `bold #4ec9b0` | `bold #73daca` | `bold green` |
+| `action_error` | `Failed`、`Failed (exit N)`、`Failed to start`、`Timed out`、`Cancelled` 及失败卡片前置短语 | `bold #ff5585` | `bold #f47067` | `bold #f7768e` | `bold red` |
+
+### 8.3 实时切换、Live Preview、持久化与自定义模板
+
+- `/theme` 打开交互式主题选择器（提示 `↑↓ preview · Enter apply · Esc revert`），按 `↑` / `↓` 实时预览全屏变色，`Esc` 无损回滚原主题，`Enter` 确认生效并原子持久化至 `~/.deep-agent/ui_state.json`（仅保存非默认项，绝不改写用户手写的 `config.yaml`）。
+- 支持 `/theme <name>`（含两段式 `Tab` 补全）直接切换、`/theme reload` 热重载自定义模板目录并刷新当前主题、`/theme export <name>` 导出可编辑 YAML 模板至 `~/.deep-agent/themes/<name>.yaml`。
+- 自定义模板支持 `~/.deep-agent/themes/*.yaml|yml|json` 与 `extends` 继承链（带环检测与色值校验）；损坏或非法模板文件安全跳过并输出告警，未知主题名安全回退至 `lain-violet`（`default` 别名自动解析至 `lain-violet`）。
+- Lain Companion 默认随主题联动；配置 `companion.follow_theme: false` 时锁定经典 Lain 紫粉配色。

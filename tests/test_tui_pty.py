@@ -852,3 +852,55 @@ def test_real_pty_two_stage_inline_slash_completion(tmp_path):
         assert not final['completion']
     finally:
         tui.close()
+
+
+def test_real_pty_live_theme_preview_revert_and_persist(tmp_path):
+    config_dir = tmp_path / 'config'
+    config_dir.mkdir()
+    probe = _PROBE.replace(
+        "app = CliApplication(runner)",
+        f"app = CliApplication(runner, config_dir=Path({str(config_dir)!r}))",
+    ).replace(
+        "'completion':app.buffer.complete_state is not None,",
+        (
+            "'completion':app.buffer.complete_state is not None,"
+            " 'theme':app.theme.name,"
+            " 'canvas_bg':app.theme.palette.canvas_bg,"
+            " 'completions':[c.text for c in app.buffer.complete_state.completions] if app.buffer.complete_state else [],"
+        ),
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        s0 = tui.wait(lambda s: s['status'] == 'Ready')
+        assert s0['theme'] == 'lain-violet'
+        assert s0['canvas_bg'] == '#0d0a12'
+
+        # 1. Open /theme picker, Down previews 'classic' live, Esc reverts to 'lain-violet'.
+        tui.send('/theme\r')
+        tui.wait(lambda s: s['interaction'] == 'theme')
+        tui.send('\x1b[B')
+        preview = tui.wait(lambda s: s['theme'] == 'classic' and s['canvas_bg'] == '#08090b')
+        assert preview['interaction'] == 'theme'
+        tui.send('\x1b')
+        reverted = tui.wait(lambda s: s['interaction'] is None and s['theme'] == 'lain-violet')
+        assert reverted['canvas_bg'] == '#0d0a12'
+        assert not (config_dir / 'ui_state.json').exists()
+
+        # 2. Two-stage Tab completion on /theme lists all presets + reload + export.
+        tui.send('/them')
+        tui.wait(lambda s: s['input'] == '/them' and s['completions'] == ['/theme'])
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/theme' and not s['completion'])
+        tui.send('\t')
+        s_tab = tui.wait(lambda s: s['input'] == '/theme ' and s['completion'])
+        for expected in ('lain-violet', 'classic', 'tokyo-night', 'terminal', 'reload', 'export'):
+            assert expected in s_tab['completions']
+
+        # 3. Direct /theme classic applies immediately and persists to ui_state.json.
+        tui.send('classic\r')
+        applied = tui.wait(lambda s: s['theme'] == 'classic' and s['input'] == '')
+        assert applied['canvas_bg'] == '#08090b'
+        saved = json.loads((config_dir / 'ui_state.json').read_text(encoding='utf-8'))
+        assert saved['theme'] == 'classic'
+    finally:
+        tui.close()

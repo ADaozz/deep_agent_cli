@@ -28,6 +28,7 @@ def command_table() -> tuple[Command, ...]:
         Command("new", "Start a new persistent session thread", _new),
         Command("resume", "List sessions with content (/resume or /resume <id-prefix>)", _resume),
         Command("model", "Select source, model, and reasoning effort (/model or /model <id-prefix>)", _model),
+        Command("theme", "Switch TUI color theme with live preview (/theme [name|reload|export <name>])", _theme),
         Command("skill", "Select a skill for the next message", _skill),
         Command("compact", "Summarize older conversation when context permits", _compact),
         Command("image", "Attach an image (/image <path|clipboard>, /image, /image clear)", _image),
@@ -111,6 +112,10 @@ async def _resume(app: "CliApplication", arg: str) -> None:
 
 async def _model(app: "CliApplication", arg: str) -> None:
     await app.model_selection.select_model(arg)
+
+
+async def _theme(app: "CliApplication", arg: str) -> None:
+    app.theme_selection.handle_command(arg)
 
 
 async def _skill(app: "CliApplication", arg: str) -> None:

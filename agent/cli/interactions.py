@@ -11,8 +11,10 @@ from rich.console import Group
 from rich.table import Table
 from rich.text import Text
 
-from agent.cli.highlighting import code_renderer
+from agent.cli.highlighting import CodeRenderer, code_renderer
 from agent.cli.previews import format_mcp_display_name
+from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_rich_style
+from agent.execution.mutations import group_same_file_edit_calls, normalize_edit_path
 from agent.mcp.names import is_external_mcp_tool
 from agent.redaction import SecretRef, replace_known_secrets, sanitize_display_text
 from agent.secrets.store import ManagedStorage, SecretMetadata, SecretSubmission
@@ -183,6 +185,54 @@ def _format_visible_stdin(value: str, *, secrets: _Secrets = ()) -> str:
     return sanitized.replace("\r", r"\r").replace("\n", r"\n").replace("\t", r"\t")
 
 
+def _edit_change_summary(args: Mapping[str, Any]) -> tuple[int, int, str] | None:
+    """Return ``(old_lines, new_lines, description)`` for one edit call."""
+    old_s = args.get("old_string")
+    new_s = args.get("new_string")
+    if not isinstance(old_s, str) or not isinstance(new_s, str):
+        return None
+    old_n = len(old_s.splitlines()) or (1 if old_s else 0)
+    new_n = len(new_s.splitlines()) or (1 if new_s else 0)
+    old_u = "line" if old_n == 1 else "lines"
+    new_u = "line" if new_n == 1 else "lines"
+    suffix = " (all occurrences)" if args.get("replace_all") else ""
+    return old_n, new_n, f"replace {old_n} {old_u} with {new_n} {new_u}{suffix}"
+
+
+def _format_merged_edit_approval(
+    group: Sequence[Mapping[str, Any]],
+    *,
+    secrets: _Secrets = (),
+) -> list[str]:
+    """Render multiple same-file edit calls in one batch as a single approval action."""
+    first_args = group[0].get("args") if isinstance(group[0].get("args"), Mapping) else {}
+    target = _approval_text(first_args.get("file_path"), secrets=secrets, preserve_newlines=False)
+    lines = [f"Edit file: {target}"]
+    total_old = 0
+    total_new = 0
+    per_edit: list[str] = []
+    for item in group:
+        item_args = item.get("args") if isinstance(item.get("args"), Mapping) else {}
+        summary = _edit_change_summary(item_args)
+        if summary is not None:
+            old_n, new_n, desc = summary
+            total_old += old_n
+            total_new += new_n
+            per_edit.append(desc)
+    if per_edit:
+        old_u = "line" if total_old == 1 else "lines"
+        new_u = "line" if total_new == 1 else "lines"
+        lines.append(
+            f"Changes: {len(group)} merged edits "
+            f"(replace {total_old} {old_u} with {total_new} {new_u} total)"
+        )
+        for idx, desc in enumerate(per_edit, 1):
+            lines.append(f"  {idx}. {desc}")
+    else:
+        lines.append(f"Changes: {len(group)} merged edits")
+    return lines
+
+
 def _format_approval_call(
     call: Mapping[str, Any],
     *,
@@ -232,15 +282,9 @@ def _format_approval_call(
                     lines.append(f"Content: {line_count} {unit} ({byte_count} bytes)")
         elif name == "edit":
             lines.append(f"Edit file: {target}")
-            old_s = args.get("old_string")
-            new_s = args.get("new_string")
-            if isinstance(old_s, str) and isinstance(new_s, str):
-                old_n = len(old_s.splitlines()) or (1 if old_s else 0)
-                new_n = len(new_s.splitlines()) or (1 if new_s else 0)
-                old_u = "line" if old_n == 1 else "lines"
-                new_u = "line" if new_n == 1 else "lines"
-                suffix = " (all occurrences)" if args.get("replace_all") else ""
-                lines.append(f"Change: replace {old_n} {old_u} with {new_n} {new_u}{suffix}")
+            summary = _edit_change_summary(args)
+            if summary is not None:
+                lines.append(f"Change: {summary[2]}")
         else:
             lines.append(f"Delete file: {target}")
         return lines
@@ -335,13 +379,14 @@ def _format_approval_call(
     return lines
 
 
-def _render_approval_body(question: str) -> list[Text]:
-    """Render approval details, highlighting host-execution risk lines in red."""
+def _render_approval_body(question: str, *, theme: TuiTheme = DEFAULT_THEME) -> list[Text]:
+    """Render approval details, highlighting host-execution risk lines in the error color."""
+    error_style = to_rich_style(theme.tokens.interaction_error)
     rendered: list[Text] = []
     for line in question.splitlines():
         lowered = line.lower()
         if "outside sandbox" in lowered or "outside the sandbox" in lowered:
-            rendered.append(Text(line, style="red"))
+            rendered.append(Text(line, style=error_style))
         else:
             rendered.append(Text(line))
     return rendered
@@ -380,6 +425,7 @@ class InteractionController:
     _body_max_scroll: int = 0
     _body_page_size: int = 5
     auth_callback: Any = field(default=None, repr=False)
+    on_option_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
 
     @classmethod
     def human(
@@ -442,16 +488,34 @@ class InteractionController:
         execution_scope: str | None = None,
         mcp_tool_lookup: Callable[[str], tuple[str, str] | None] | None = None,
     ) -> "InteractionController":
-        single = len(calls) == 1
+        edits_by_path, conflicting_paths = group_same_file_edit_calls(calls)
+        entries: list[tuple[str, Any]] = []
+        emitted_merged_paths: set[str] = set()
+        for call in calls:
+            if str(call.get("name") or "") == "edit":
+                args = call.get("args") if isinstance(call.get("args"), Mapping) else {}
+                norm = normalize_edit_path(args.get("file_path"))
+                if norm is not None and norm not in conflicting_paths and len(edits_by_path.get(norm, ())) >= 2:
+                    if norm in emitted_merged_paths:
+                        continue
+                    emitted_merged_paths.add(norm)
+                    entries.append(("merged_edit", edits_by_path[norm]))
+                    continue
+            entries.append(("call", call))
+
+        single = len(entries) == 1
         blocks: list[str] = []
-        for idx, call in enumerate(calls, 1):
-            call_lines = _format_approval_call(
-                call,
-                secrets=secrets,
-                execution_scope=execution_scope,
-                mcp_tool_lookup=mcp_tool_lookup,
-                single_call=single,
-            )
+        for idx, (entry_kind, payload) in enumerate(entries, 1):
+            if entry_kind == "merged_edit":
+                call_lines = _format_merged_edit_approval(payload, secrets=secrets)
+            else:
+                call_lines = _format_approval_call(
+                    payload,
+                    secrets=secrets,
+                    execution_scope=execution_scope,
+                    mcp_tool_lookup=mcp_tool_lookup,
+                    single_call=single,
+                )
             if single:
                 blocks.append("\n".join(call_lines))
             else:
@@ -466,7 +530,7 @@ class InteractionController:
                         else:
                             indented.append("")
                 blocks.append("\n".join(indented))
-        title = "Approval required" if single else f"Approval required ({len(calls)} actions)"
+        title = "Approval required" if single else f"Approval required ({len(entries)} actions)"
         return cls(
             kind="approval",
             title=title,
@@ -705,6 +769,8 @@ class InteractionController:
         options = self.current.get("options") or []
         if options:
             self.option_index = (self.option_index + delta) % len(options)
+            if callable(self.on_option_change):
+                self.on_option_change(options[self.option_index])
 
     def exit_custom_entry(self) -> bool:
         if not self.custom_entry:
@@ -1012,19 +1078,38 @@ class InteractionController:
         opt_label = str(option.get("label") or "").strip()
         return rec_val == opt_val or rec_val == opt_label or rec_val.lower() in {opt_val.lower(), opt_label.lower()}
 
-    def _theme_styles(self, mode: PanelMode) -> tuple[str, str]:
-        if mode in {"approval", "secret"}:
-            return "bold yellow", "bold yellow"
-        return "bold bright_cyan", "bold cyan"
+    def _theme_styles(self, mode: PanelMode, theme: TuiTheme = DEFAULT_THEME) -> tuple[str, str]:
+        tokens = theme.tokens
+        if mode == "secret":
+            return (
+                to_rich_style(tokens.interaction_secret_title),
+                to_rich_style(tokens.interaction_secret_selected),
+            )
+        if mode == "approval":
+            return (
+                to_rich_style(tokens.interaction_approval_title),
+                to_rich_style(tokens.interaction_approval_selected),
+            )
+        return (
+            to_rich_style(tokens.interaction_human_title),
+            to_rich_style(tokens.interaction_human_selected),
+        )
 
-    def _render_secret_header(self, title_style: str) -> list[Any]:
+    @staticmethod
+    def _markdown(text: str, theme: TuiTheme) -> Any:
+        renderer = code_renderer if theme.pygments_style() is code_renderer.theme else CodeRenderer(theme=theme.pygments_style())
+        return renderer.markdown(text)
+
+    def _render_secret_header(self, title_style: str, theme: TuiTheme = DEFAULT_THEME) -> list[Any]:
         field = self.current
+        error_style = to_rich_style(theme.tokens.interaction_error)
+        muted = to_rich_style(theme.tokens.muted_text)
         if _is_system_step(field, "confirm_overwrite"):
             warning = str(field.get("warning") or "Warning: existing credential will be replaced.")
             return [
                 Text("Overwrite existing credential?", style=title_style),
                 Text(""),
-                Text(warning, style="red"),
+                Text(warning, style=error_style),
                 Text(""),
             ]
         if _is_system_step(field, "secret_storage"):
@@ -1055,19 +1140,22 @@ class InteractionController:
         for candidate in context_candidates:
             text = candidate.strip()
             if text and not _is_duplicate_copy(text, seen):
-                parts.append(Text(text, style="dim" if len(seen) >= 2 else ""))
+                parts.append(Text(text, style=muted if len(seen) >= 2 else ""))
                 seen.append(text)
         return parts
 
-    def _render_header(self, mode: PanelMode, title_style: str, has_options: bool) -> list[Any]:
+    def _render_header(
+        self, mode: PanelMode, title_style: str, has_options: bool, theme: TuiTheme = DEFAULT_THEME,
+    ) -> list[Any]:
+        muted = to_rich_style(theme.tokens.muted_text)
         if mode == "secret":
-            return self._render_secret_header(title_style)
+            return self._render_secret_header(title_style, theme=theme)
 
         if mode == "approval":
             parts: list[Any] = [Text(self.title, style=title_style)]
             if self.question:
                 parts.append(Text(""))
-                parts.extend(_render_approval_body(self.question))
+                parts.extend(_render_approval_body(self.question, theme=theme))
             if has_options:
                 parts.append(Text(""))
             return parts
@@ -1077,16 +1165,16 @@ class InteractionController:
             parts = [Text(self.title, style=title_style)]
             seen: list[str] = [self.title]
             if self.question and not _is_duplicate_copy(self.question, seen):
-                parts.append(code_renderer.markdown(self.question))
+                parts.append(self._markdown(self.question, theme))
                 seen.append(self.question)
             if pos == 1 and self.reason and not _is_duplicate_copy(self.reason, seen):
-                parts.append(Text(self.reason, style="dim"))
+                parts.append(Text(self.reason, style=muted))
                 seen.append(self.reason)
             if pos == 1 and self.impact:
                 if len(self.impact) == 1:
-                    parts.append(Text(f"Impact: {self.impact[0]}", style="dim"))
+                    parts.append(Text(f"Impact: {self.impact[0]}", style=muted))
                 else:
-                    parts.append(Text("Impact:\n" + "\n".join(f"• {item}" for item in self.impact), style="dim"))
+                    parts.append(Text("Impact:\n" + "\n".join(f"• {item}" for item in self.impact), style=muted))
             label_name = str(self.current.get("label") or self.current.get("id") or "").strip()
             if total > 1:
                 if label_name and not _is_duplicate_copy(label_name, seen):
@@ -1109,31 +1197,31 @@ class InteractionController:
                 rec_why = str(self.recommendation.get("reason") or "").strip()
                 if rec_val:
                     note = f"Suggested: {rec_val}" + (f" — {rec_why}" if rec_why and not _is_duplicate_copy(rec_why, seen) else "")
-                    parts.append(Text(note, style="dim"))
+                    parts.append(Text(note, style=muted))
             if has_options:
                 parts.append(Text(""))
             return parts
 
-        # Picker mode (model, resume, permission, sandbox, skill, process_attach, mcp_*, pause, /secrets menus)
+        # Picker mode (model, resume, permission, sandbox, skill, theme, process_attach, mcp_*, pause, /secrets menus)
         parts = [Text(self.title, style=title_style)]
         if self.reason:
-            parts.append(Text(self.reason, style="dim"))
+            parts.append(Text(self.reason, style=muted))
         if self.question:
             parts.append(
-                Text(self.question) if self.kind == "mcp_confirm" else code_renderer.markdown(self.question)
+                Text(self.question) if self.kind == "mcp_confirm" else self._markdown(self.question, theme)
             )
         if self.recommendation:
             value = self.recommendation.get("value") or ""
             why = self.recommendation.get("reason") or ""
-            parts.append(Text(f"Recommended: {value} {why}".strip(), style="cyan"))
+            parts.append(Text(f"Recommended: {value} {why}".strip(), style=to_rich_style(theme.tokens.interaction_recommend)))
         if self.impact:
-            parts.append(Text("Impact:\n" + "\n".join(f"• {item}" for item in self.impact), style="yellow"))
+            parts.append(Text("Impact:\n" + "\n".join(f"• {item}" for item in self.impact), style=to_rich_style(theme.tokens.interaction_impact)))
         label_name = str(self.current.get("label") or self.current.get("id") or "")
         if len(self.fields) > 1:
             parts.append(Text(f"{self.index + 1}/{len(self.fields)}  {label_name}", style="bold"))
         return parts
 
-    def _render_options(self, mode: PanelMode, selected_style: str) -> list[Any]:
+    def _render_options(self, mode: PanelMode, selected_style: str, theme: TuiTheme = DEFAULT_THEME) -> list[Any]:
         field = self.current
         if self.custom_entry or self.accepts_secret:
             return []
@@ -1144,6 +1232,8 @@ class InteractionController:
         selected = self.values.get(field_id) or []
         rec_reason = str(self.recommendation.get("reason") or "").strip()
         seen_context = [self.title, self.question, self.reason]
+        muted = to_rich_style(theme.tokens.muted_text)
+        current_badge = to_rich_style(theme.tokens.interaction_current_badge)
         rendered: list[Any] = []
 
         for idx, option in enumerate(options):
@@ -1163,7 +1253,7 @@ class InteractionController:
                 label_text = Text(label, style=style)
                 if option_label.endswith(" · current"):
                     marker_start = len(prefix) + len(option_label) - len("· current")
-                    label_text.stylize("bold bright_cyan", marker_start, marker_start + len("· current"))
+                    label_text.stylize(current_badge, marker_start, marker_start + len("· current"))
                 if right_label := option.get("right_label"):
                     row = Table.grid(expand=True, padding=(0, 1))
                     row.add_column(ratio=1, no_wrap=True, overflow="ellipsis")
@@ -1181,19 +1271,20 @@ class InteractionController:
                 description = ""
             line = Text(f"{prefix}{display_label}", style=style)
             if description:
-                line.append(f"  {description}", style=style or "dim")
+                line.append(f"  {description}", style=style or muted)
             if is_recommended and rec_reason and not _is_duplicate_copy(rec_reason, [*seen_context, option_label, description]):
-                line.append(f"\n{' ' * len(prefix)}  {rec_reason}", style="dim")
+                line.append(f"\n{' ' * len(prefix)}  {rec_reason}", style=muted)
             rendered.append(line)
         return rendered
 
-    def _render_secret_notice(self) -> list[Text]:
+    def _render_secret_notice(self, theme: TuiTheme = DEFAULT_THEME) -> list[Text]:
         if not self.accepts_secret:
             return []
+        muted = to_rich_style(theme.tokens.muted_text)
         if self.source == "runtime_auth":
             return [
                 Text(""),
-                Text("Used for this authentication only. Not stored.", style="dim"),
+                Text("Used for this authentication only. Not stored.", style=muted),
             ]
         field = self.current
         field_id = str(field.get("id") or f"field_{self.index}")
@@ -1220,9 +1311,9 @@ class InteractionController:
             storage_line = f"Confirm encrypted storage on this device in the next step{ref_suffix}."
         else:
             storage_line = f"Choose storage in the next step{ref_suffix}."
-        lines = [Text(""), Text(storage_line, style="dim")]
+        lines = [Text(""), Text(storage_line, style=muted)]
         if self.source == "agent_input":
-            lines.append(Text("The agent receives only the credential name.", style="dim"))
+            lines.append(Text("The agent receives only the credential name.", style=muted))
         return lines
 
     def _footer_hint(self, mode: PanelMode, has_options: bool) -> str:
@@ -1252,6 +1343,8 @@ class InteractionController:
                 return f"↑↓ select · Enter confirm{back} · Esc close"
             return f"Enter submit · Ctrl+J newline{back} · Esc close"
         # Picker mode (keep exact existing hints)
+        if self.kind == "theme":
+            return "↑↓ preview · Enter apply · Esc revert"
         if self.kind == "model_reasoning" or (self.kind == "model" and self.values.get("source")):
             return "↑↓ select  Enter confirm  Esc back"
         if self.kind == "pause" and has_options:
@@ -1260,34 +1353,35 @@ class InteractionController:
             return "↑↓ select  Enter confirm  Esc cancel"
         return "Enter submit  Ctrl+J newline  Esc cancel"
 
-    def _render_footer(self, mode: PanelMode, has_options: bool) -> list[Any]:
+    def _render_footer(self, mode: PanelMode, has_options: bool, theme: TuiTheme = DEFAULT_THEME) -> list[Any]:
         parts: list[Any] = []
+        muted = to_rich_style(theme.tokens.muted_text)
         if mode == "secret":
-            parts.extend(self._render_secret_notice())
+            parts.extend(self._render_secret_notice(theme=theme))
         if self.error:
             if mode in {"human", "approval", "secret"} and not parts:
                 parts.append(Text(""))
-            parts.append(Text(self.error, style="red"))
+            parts.append(Text(self.error, style=to_rich_style(theme.tokens.interaction_error)))
         if self.custom_entry:
             if mode == "human" and not parts:
                 parts.append(Text(""))
-            parts.append(Text("Other: enter your answer", style="cyan"))
+            parts.append(Text("Other: enter your answer", style=to_rich_style(theme.tokens.interaction_custom_hint)))
         hint = self._footer_hint(mode, has_options)
         if mode in {"human", "approval", "secret"}:
             parts.append(Text(""))
-        parts.append(Text(hint, style="dim"))
+        parts.append(Text(hint, style=muted))
         return parts
 
-    def render(self) -> Group:
-        header, options, footer = self.render_sections()
+    def render(self, *, theme: TuiTheme = DEFAULT_THEME) -> Group:
+        header, options, footer = self.render_sections(theme=theme)
         return Group(*header, *options, *footer)
 
-    def render_sections(self) -> tuple[list[Any], list[Any], list[Any]]:
+    def render_sections(self, *, theme: TuiTheme = DEFAULT_THEME) -> tuple[list[Any], list[Any], list[Any]]:
         """Keep the heading and hints separate from the selectable list."""
         mode = self.panel_mode
-        title_style, selected_style = self._theme_styles(mode)
-        options = self._render_options(mode, selected_style)
+        title_style, selected_style = self._theme_styles(mode, theme=theme)
+        options = self._render_options(mode, selected_style, theme=theme)
         has_options = bool(options)
-        header = self._render_header(mode, title_style, has_options)
-        footer = self._render_footer(mode, has_options)
+        header = self._render_header(mode, title_style, has_options, theme=theme)
+        footer = self._render_footer(mode, has_options, theme=theme)
         return header, options, footer

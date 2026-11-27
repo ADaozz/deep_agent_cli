@@ -61,6 +61,7 @@ class Settings:
     agent_instructions: str | None = None
     ui_timezone: str = DEFAULT_UI_TIMEZONE
     ui_display_limits: UiDisplayLimits = field(default_factory=UiDisplayLimits)
+    ui_theme: str | None = None
     hidden_tools: tuple[str, ...] = ()
     resolved_deepseek_api_key: str | None = field(default=None, repr=False)
     trust_env: bool = False
@@ -202,6 +203,13 @@ class Settings:
             raise ValueError("agent.instructions must be a string or null")
         timezone_name = ui.get("timezone", DEFAULT_UI_TIMEZONE)
         display_limits = UiDisplayLimits.from_mapping(ui)
+        raw_theme = ui.get("theme")
+        if raw_theme is not None:
+            if not isinstance(raw_theme, str) or not raw_theme.strip():
+                raise ValueError("ui.theme must be a non-empty theme name or null")
+            ui_theme: str | None = raw_theme.strip()
+        else:
+            ui_theme = None
         if not isinstance(timezone_name, str) or not timezone_name.strip():
             raise ValueError("ui.timezone must be a valid IANA time zone name")
         try:
@@ -222,6 +230,7 @@ class Settings:
             compaction_threshold=agent.get("compaction_threshold", DEFAULT_COMPACTION_THRESHOLD),
             ui_timezone=timezone_name,
             ui_display_limits=display_limits,
+            ui_theme=ui_theme,
             companion=_companion_from_mapping(_section(raw, "companion"), base_dir=root),
             resolved_deepseek_api_key=next((p.api_key or None for p in profiles if p.source == "deepseek"), None),
             request_timeout=request_timeout,
@@ -327,6 +336,7 @@ def _companion_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> Compa
         rpc_timeout_seconds=data.get("rpc_timeout_seconds", defaults.rpc_timeout_seconds),
         question_timeout_seconds=data.get("question_timeout_seconds", defaults.question_timeout_seconds),
         source_read_lines=data.get("source_read_lines", defaults.source_read_lines),
+        follow_theme=_as_bool(data.get("follow_theme", defaults.follow_theme), field_name="companion.follow_theme"),
     )
 
 

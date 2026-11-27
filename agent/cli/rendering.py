@@ -35,14 +35,17 @@ from agent.cli.previews import (
     build_tool_preview,
     file_tool_preview,
     normalize_file_mutation,
+    split_action_heading,
     tool_group,
 )
 from agent.cli.highlighting import (
+    CodeRenderer,
     HighlightMarkdown,
     code_renderer,
     parse_numbered_change,
 )
 from agent.cli.state import CliState, MessageBlock, SubtaskView, ToolBlock, TurnSummaryBlock
+from agent.cli.theme import ActionCategory, DEFAULT_THEME, TuiTheme, to_rich_color, to_rich_style
 from agent.subagents.notifications import is_background_launch
 from agent.cli.skills import skill_message_display
 from agent.cli.display import DEFAULT_UI_DISPLAY_LIMITS, DEFAULT_UI_TIMEZONE, UiDisplayLimits
@@ -62,37 +65,76 @@ from agent.cli.viewport import (
 from agent.version import package_version
 
 
-# Diff palette: exact hex so truecolor terminals keep the intended shades.
-DIFF_ADD_BG = "#005f00"
-DIFF_DELETE_BG = "#5f0000"
-DIFF_ADD_MARKER = "#00af00"
-DIFF_DELETE_MARKER = "#af0000"
-DIFF_ADD_STAT = "#13a10e"
-DIFF_DELETE_STAT = "#c50f1f"
-DIFF_TRAIL_BG = "#0c0c0c"
+# Diff palette defaults (mirrored from DEFAULT_THEME for backwards-compatible imports).
+DIFF_ADD_BG = DEFAULT_THEME.tokens.diff_add_bg
+DIFF_DELETE_BG = DEFAULT_THEME.tokens.diff_delete_bg
+DIFF_ADD_MARKER = DEFAULT_THEME.tokens.diff_add_marker
+DIFF_DELETE_MARKER = DEFAULT_THEME.tokens.diff_delete_marker
+DIFF_ADD_STAT = DEFAULT_THEME.tokens.diff_add_stat
+DIFF_DELETE_STAT = DEFAULT_THEME.tokens.diff_delete_stat
+DIFF_TRAIL_BG = DEFAULT_THEME.tokens.diff_trail_bg
 # Shared style for tree leaders (Ran └ output, explore and SubAgent ├ / │ / └).
-TREE_BRANCH_STYLE = "dim"
+TREE_BRANCH_STYLE = DEFAULT_THEME.tokens.tree_branch
 
-# PreviewLine style -> Rich style mapping for line-oriented mutation bodies.
-_PREVIEW_LINE_STYLES: dict[str, str] = {
-    "plain": "",
-    "dim": "dim",
-    "hunk": "bold cyan",
-    "add": f"white on {DIFF_ADD_BG}",
-    "delete": f"white on {DIFF_DELETE_BG}",
-    "error": "red",
-    "url": "bright_cyan",
-}
+
+def _preview_line_styles(theme: TuiTheme = DEFAULT_THEME) -> dict[str, str]:
+    t = theme.tokens
+    return {
+        "plain": "",
+        "dim": to_rich_style(t.muted_text),
+        "hunk": to_rich_style(t.hunk_header),
+        "add": to_rich_style("", fg=t.diff_line_fg, bg=t.diff_add_bg),
+        "delete": to_rich_style("", fg=t.diff_line_fg, bg=t.diff_delete_bg),
+        "error": to_rich_style(t.error_text),
+        "url": to_rich_style(t.url_text),
+    }
+
+
+# PreviewLine style -> Rich style mapping for line-oriented mutation bodies (default theme).
+_PREVIEW_LINE_STYLES: dict[str, str] = _preview_line_styles(DEFAULT_THEME)
+
+
+def _code_renderer_for(theme: TuiTheme = DEFAULT_THEME) -> CodeRenderer:
+    if theme.pygments_style() is code_renderer.theme:
+        return code_renderer
+    return CodeRenderer(theme=theme.pygments_style())
+
+
+def _styled_action_heading(
+    heading: str,
+    *,
+    action_label: str = "",
+    category: ActionCategory = "agent",
+    theme: TuiTheme = DEFAULT_THEME,
+    operand_style: str | None = None,
+) -> Text:
+    """Color the leading execution action verb by semantic category and keep the operand crisp."""
+    verb, rest = split_action_heading(heading, action_label)
+    op_style = to_rich_style(theme.tokens.title_operand) if operand_style is None else operand_style
+    parts: list[tuple[str, str]] = []
+    if verb:
+        parts.append((verb, theme.action_style(category)))
+    if rest:
+        parts.append((rest, op_style))
+    return Text.assemble(*parts)
 
 
 def _tree_branch(
-    label: str, *, glyph: str = "└", indent: str = "  ", label_style: str | None = None,
+    label: str | Text,
+    *,
+    glyph: str = "└",
+    indent: str = "  ",
+    label_style: str | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> Text:
     """Shared `└` / `├` row. Default matches Ran: whole line dim; pass label_style to keep label undimmed."""
+    branch_style = to_rich_style(theme.tokens.tree_branch)
     leader = f"{indent}{glyph} "
+    if isinstance(label, Text):
+        return Text.assemble((leader, branch_style), label)
     if label_style is None:
-        return Text(f"{leader}{label}", style=TREE_BRANCH_STYLE)
-    return Text.assemble((leader, TREE_BRANCH_STYLE), (label, label_style))
+        return Text(f"{leader}{label}", style=branch_style)
+    return Text.assemble((leader, branch_style), (label, label_style))
 
 
 def _tree_frame(*, last: bool, pad: str = "") -> tuple[str, str, int]:
@@ -110,11 +152,12 @@ def _tree_child_pad(pad: str, *, last: bool) -> str:
     return pad + ("  " if last else "│ ")
 
 
-def _frame_text(text: Text, *, spine: str, column: int) -> Text:
+def _frame_text(text: Text, *, spine: str, column: int, theme: TuiTheme = DEFAULT_THEME) -> Text:
     """Put ``text`` at ``column``, keeping ``spine`` dim and out of the text style."""
     gap = " " * max(0, column - len(spine))
+    branch_style = to_rich_style(theme.tokens.tree_branch)
     return Text.assemble(
-        Text(spine, style=TREE_BRANCH_STYLE) if spine else Text(""),
+        Text(spine, style=branch_style) if spine else Text(""),
         Text(gap),
         text,
     )
@@ -122,10 +165,11 @@ def _frame_text(text: Text, *, spine: str, column: int) -> Text:
 
 def _framed(
     text: Text, *, spine: str, column: int, console: Console, width: int,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     return _wrap_card_line(
-        _frame_text(text, spine=spine, column=column),
-        console, width, indent=column, spine=spine,
+        _frame_text(text, spine=spine, column=column, theme=theme),
+        console, width, indent=column, spine=spine, theme=theme,
     )
 
 
@@ -135,10 +179,11 @@ def render_transcript(
     timezone: ZoneInfo | None = None,
     *,
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> str:
     return "\n".join(
         _capture(unit.layout(unit.prepare(), width), width) for unit in transcript_units(
-            state, timezone, width, limits=limits,
+            state, timezone, width, limits=limits, theme=theme,
         )
     )
 
@@ -378,11 +423,11 @@ class TranscriptUnitMemo:
         return limit
 
 
-def _header_unit() -> TranscriptUnit[Any]:
+def _header_unit(theme: TuiTheme = DEFAULT_THEME) -> TranscriptUnit[Any]:
     return RenderUnit(
         key="header",
-        fingerprint=(),
-        prepare=lambda: Group(*_header()),
+        fingerprint=(theme.key,),
+        prepare=lambda: Group(*_header(theme=theme)),
         layout=lambda model, _width: model,
         estimated_lines=2,
     )
@@ -392,6 +437,7 @@ def transcript_units(
     state: CliState, timezone: ZoneInfo | None = None, width: int = 80,
     *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     memo: TranscriptUnitMemo | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[TranscriptUnit[Any]]:
     """Structural pass over the timeline. Width-independent and cheap: builds no Rich renderables."""
     del width  # Width is passed at layout time so resizing reuses 100% of unit descriptors.
@@ -407,11 +453,11 @@ def transcript_units(
         )
     ]
     if memo is None:
-        units, _ends = _units_from(blocks, 0, state, timezone, limits)
-        return [_header_unit(), *units]
+        units, _ends = _units_from(blocks, 0, state, timezone, limits, theme=theme)
+        return [_header_unit(theme), *units]
     settings = (
         timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
-        state.tools_expanded, state.tasks_expanded, state.diffs_expanded,
+        state.tools_expanded, state.tasks_expanded, state.diffs_expanded, theme.key,
     )
     kept = 0
     if memo.settings == settings:
@@ -422,10 +468,11 @@ def transcript_units(
         kept = bisect_left(memo.ends, changed) if changed < len(blocks) else bisect_right(memo.ends, changed)
     else:
         memo.settings = settings
+        memo.header = None
     if memo.header is None:
-        memo.header = _header_unit()
+        memo.header = _header_unit(theme)
     start = memo.ends[kept - 1] if kept else 0
-    units, ends = _units_from(blocks, start, state, timezone, limits)
+    units, ends = _units_from(blocks, start, state, timezone, limits, theme=theme)
     del memo.units[kept:], memo.ends[kept:]
     memo.units.extend(units)
     memo.ends.extend(ends)
@@ -436,6 +483,7 @@ def transcript_units(
 
 def _units_from(
     blocks: list[Any], index: int, state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
+    *, theme: TuiTheme = DEFAULT_THEME,
 ) -> tuple[list[TranscriptUnit[Any]], list[int]]:
     units: list[TranscriptUnit[Any]] = []
     ends: list[int] = []
@@ -445,7 +493,7 @@ def _units_from(
         # The user bubble already carries one blank row below it; the next unit
         # drops its own top margin so exactly one blank line separates them.
         after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
-        unit, index = _next_unit(blocks, index, block, after_user, state, timezone, limits)
+        unit, index = _next_unit(blocks, index, block, after_user, state, timezone, limits, theme=theme)
         units.append(unit)
         ends.append(index)
     return units, ends
@@ -454,17 +502,18 @@ def _units_from(
 def _next_unit(
     blocks: list[Any], index: int, block: Any, after_user: bool,
     state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
+    *, theme: TuiTheme = DEFAULT_THEME,
 ) -> tuple[TranscriptUnit[Any], int]:
     """The unit starting at ``index`` and the index just past it."""
     if isinstance(block, MessageBlock):
         return _message_unit(
-            block, state.thinking_collapsed, limits, state.messages_expanded, after_user=after_user,
+            block, state.thinking_collapsed, limits, state.messages_expanded, after_user=after_user, theme=theme,
         ), index + 1
     if isinstance(block, TurnSummaryBlock):
         return RenderUnit(
             key=("turn_summary", id(block)),
-            fingerprint=timezone.key,
-            prepare=lambda block=block: _turn_summary(block, timezone),
+            fingerprint=(timezone.key, theme.key),
+            prepare=lambda block=block: _turn_summary(block, timezone, theme=theme),
             layout=lambda model, _width: model,
             owner=block,
             estimated_lines=1,
@@ -479,7 +528,7 @@ def _next_unit(
         if len(group) > 1:
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
-                files_full=_files_expanded(state),
+                files_full=_files_expanded(state), theme=theme,
             ), index + len(group)
     if not state.tools_expanded and _is_explore(block):
         group = [block]
@@ -490,7 +539,7 @@ def _next_unit(
                 break
             group.append(next_block)
             index += 1
-        return _explore_unit(group, limits=limits, after_user=after_user), index
+        return _explore_unit(group, limits=limits, after_user=after_user, theme=theme), index
     if _is_mergeable_modify(block):
         group = [block]
         while index + len(group) < len(blocks):
@@ -501,7 +550,7 @@ def _next_unit(
         if len(group) > 1:
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
-                files_full=_files_expanded(state),
+                files_full=_files_expanded(state), theme=theme,
             ), index + len(group)
     if _is_mergeable_overwrite(block):
         group = [block]
@@ -513,11 +562,11 @@ def _next_unit(
         if len(group) > 1:
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
-                files_full=_files_expanded(state),
+                files_full=_files_expanded(state), theme=theme,
             ), index + len(group)
     return _tool_unit(
         block, state.tools_expanded, limits=limits, after_user=after_user,
-        tasks_expanded=state.tasks_expanded, files_full=_files_expanded(state),
+        tasks_expanded=state.tasks_expanded, files_full=_files_expanded(state), theme=theme,
     ), index + 1
 
 
@@ -539,16 +588,20 @@ def _estimate_message_lines(block: MessageBlock, *, thinking_collapsed: bool, me
 
 def _message_unit(
     block: MessageBlock, thinking_collapsed: bool, limits: UiDisplayLimits, messages_expanded: bool = False,
-    *, after_user: bool = False,
+    *, after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> TranscriptUnit[Any]:
     meta = None
     if block.kind == "user" and not block.pending:
         meta = (block.id, _user_preview_text(block), after_user)
     return RenderUnit(
         key=("message", id(block)),
-        fingerprint=(block.revision, thinking_collapsed, limits, messages_expanded if block.kind == "user" else False, after_user),
+        fingerprint=(
+            block.revision, thinking_collapsed, limits,
+            messages_expanded if block.kind == "user" else False, after_user, theme.key,
+        ),
         prepare=lambda: Group(*_message(
-            block, thinking_collapsed, limits=limits, messages_expanded=messages_expanded, after_user=after_user,
+            block, thinking_collapsed, limits=limits, messages_expanded=messages_expanded,
+            after_user=after_user, theme=theme,
         )),
         layout=lambda model, _width: model,
         owner=block,
@@ -560,15 +613,16 @@ def _message_unit(
 
 
 def _prepare_tool_model(
-    block: ToolBlock, *, limits: UiDisplayLimits, full: bool,
+    block: ToolBlock, *, limits: UiDisplayLimits, full: bool, theme: TuiTheme = DEFAULT_THEME,
 ) -> tuple[ToolPreview, Any, dict[str, Any] | None]:
     preview = build_tool_preview(block, limits=limits, full=full)
-    primary = _mutation_highlighter(preview) if preview.group == "mutation" else None
+    primary = _mutation_highlighter(preview, theme=theme) if preview.group == "mutation" else None
     section_highlighters: dict[str, Any] | None = None
     mutation = preview.file_mutation
     if mutation is not None and len(mutation.sections) > 1:
+        active_code = _code_renderer_for(theme)
         section_highlighters = {
-            section.path: code_renderer.diff_for_path(section.path)
+            section.path: active_code.diff_for_path(section.path)
             for section in mutation.sections
         }
     return preview, primary, section_highlighters
@@ -577,17 +631,19 @@ def _prepare_tool_model(
 def _tool_unit(
     block: ToolBlock, expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, tasks_expanded: bool = False, files_full: bool = False,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> TranscriptUnit[Any]:
     del width
     full = expanded or files_full
     return RenderUnit(
         key=("tool", id(block), expanded, tasks_expanded, files_full),
-        fingerprint=(block.revision, expanded, tasks_expanded, files_full, _live_tick(block), limits, after_user),
-        prepare=lambda: _prepare_tool_model(block, limits=limits, full=full),
+        fingerprint=(block.revision, expanded, tasks_expanded, files_full, _live_tick(block), limits, after_user, theme.key),
+        prepare=lambda: _prepare_tool_model(block, limits=limits, full=full, theme=theme),
         layout=lambda prepared, w: render_tool_preview(
             block, prepared[0], expanded=expanded, width=w, limits=limits,
             after_user=after_user, tasks_expanded=tasks_expanded,
             mutation_highlighter=prepared[1], section_highlighters=prepared[2],
+            theme=theme,
         ),
         owner=block,
         estimated_lines=4 if not expanded else max(4, min(40, block.output.count("\n") + 3)),
@@ -595,17 +651,18 @@ def _tool_unit(
 
 
 def _explore_unit(
-    blocks: list[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
+    blocks: list[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
+    after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
     tick = next((item for item in (_live_tick(block) for block in members) if item is not None), None)
     return RenderUnit(
         key=("explore", id(members[0])),
-        fingerprint=(tuple(item.revision for item in members), tick, limits, after_user),
+        fingerprint=(tuple(item.revision for item in members), tick, limits, after_user, theme.key),
         prepare=lambda: [build_tool_preview(block, limits=limits) for block in members],
         layout=lambda previews, w: _explore_group(
-            members, w, limits=limits, after_user=after_user, previews=previews,
+            members, w, limits=limits, after_user=after_user, previews=previews, theme=theme,
         ),
         owner=members,
         estimated_lines=min(len(members), limits.explore_preview_items) + 4,
@@ -652,14 +709,16 @@ def _created_file_path(block: Any) -> str | None:
 
 def _prepare_file_mutation_group(
     blocks: Sequence[ToolBlock], expanded: bool, *, limits: UiDisplayLimits, files_full: bool,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> tuple[ToolPreview, Any, dict[str, Any] | None]:
     full = expanded or files_full
     mutations = [item for block in blocks if (item := normalize_file_mutation(block, limits=limits, full=full)) is not None]
     mutation = aggregate_file_mutations(mutations, expanded=full, limits=limits)
     preview = file_tool_preview(mutation)
-    primary = _mutation_highlighter(preview)
+    primary = _mutation_highlighter(preview, theme=theme)
+    active_code = _code_renderer_for(theme)
     section_highlighters = (
-        {section.path: code_renderer.diff_for_path(section.path) for section in mutation.sections}
+        {section.path: active_code.diff_for_path(section.path) for section in mutation.sections}
         if len(mutation.sections) > 1 else None
     )
     return preview, primary, section_highlighters
@@ -667,21 +726,21 @@ def _prepare_file_mutation_group(
 
 def _file_mutation_group_unit(
     blocks: list[ToolBlock], expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
-    after_user: bool = False, files_full: bool = False,
+    after_user: bool = False, files_full: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
     return RenderUnit(
         key=("file_mutation_group", id(members[0]), expanded, files_full),
         fingerprint=tuple(block.revision for block in members) + (
-            tuple(id(block) for block in members), expanded, files_full, limits, after_user,
+            tuple(id(block) for block in members), expanded, files_full, limits, after_user, theme.key,
         ),
         prepare=lambda: _prepare_file_mutation_group(
-            members, expanded, limits=limits, files_full=files_full,
+            members, expanded, limits=limits, files_full=files_full, theme=theme,
         ),
         layout=lambda prepared, w: render_tool_preview(
             members[-1], prepared[0], expanded=False, width=w, limits=limits, after_user=after_user,
-            mutation_highlighter=prepared[1], section_highlighters=prepared[2],
+            mutation_highlighter=prepared[1], section_highlighters=prepared[2], theme=theme,
         ),
         owner=members,
         estimated_lines=min(len(members) * (limits.head_lines + 2) + 3, 24),
@@ -690,14 +749,14 @@ def _file_mutation_group_unit(
 
 def _file_mutation_group(
     blocks: Sequence[ToolBlock], expanded: bool, width: int, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
-    after_user: bool = False, files_full: bool = False,
+    after_user: bool = False, files_full: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> Any:
     preview, primary, section_highlighters = _prepare_file_mutation_group(
-        blocks, expanded, limits=limits, files_full=files_full,
+        blocks, expanded, limits=limits, files_full=files_full, theme=theme,
     )
     return render_tool_preview(
         blocks[-1], preview, expanded=False, width=width, limits=limits, after_user=after_user,
-        mutation_highlighter=primary, section_highlighters=section_highlighters,
+        mutation_highlighter=primary, section_highlighters=section_highlighters, theme=theme,
     )
 
 
@@ -709,7 +768,14 @@ def _live_tick(block: ToolBlock) -> int | None:
 class TranscriptRenderer:
     """Per-unit two-stage virtual renderer: frozen history is reused across width changes."""
 
-    def __init__(self, timezone: ZoneInfo | None = None, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, show_header: bool = True) -> None:
+    def __init__(
+        self,
+        timezone: ZoneInfo | None = None,
+        *,
+        limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
+        show_header: bool = True,
+        theme: TuiTheme = DEFAULT_THEME,
+    ) -> None:
         self._show_header = show_header
         self._virtual = VirtualRenderer(
             render_fn=lambda renderable, width: _render_unit(renderable, width),
@@ -720,6 +786,20 @@ class TranscriptRenderer:
         self._width = 0
         self._timezone = timezone or ZoneInfo(DEFAULT_UI_TIMEZONE)
         self._limits = limits
+        self._theme = theme
+
+    @property
+    def theme(self) -> TuiTheme:
+        return self._theme
+
+    def set_theme(self, theme: TuiTheme) -> None:
+        """Switch active theme and drop raster caches so only visible viewport units redraw."""
+        if theme.key == self._theme.key:
+            return
+        self._theme = theme
+        self._virtual.clear()
+        self._units.clear()
+        self._documents.clear()
 
     @staticmethod
     def _attach_user_preview(unit: RenderUnit[Any], rendered: RenderedUnit) -> None:
@@ -735,7 +815,7 @@ class TranscriptRenderer:
             self._width = width
         mode = (state.tools_expanded, state.tasks_expanded, state.diffs_expanded)
         memo = self._units.setdefault(mode, TranscriptUnitMemo())
-        units = transcript_units(state, self._timezone, width, limits=self._limits, memo=memo)
+        units = transcript_units(state, self._timezone, width, limits=self._limits, memo=memo, theme=self._theme)
         if not self._show_header:
             units = units[1:]
         # Units before the first changed block are the same objects as last frame.
@@ -780,10 +860,14 @@ class TranscriptRenderer:
         self._width = 0
 
 
-def render_interaction(controller: Any, width: int) -> str:
+def render_interaction(controller: Any, width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
     if controller is None:
         return ""
-    return _capture(controller.render(), width)
+    try:
+        renderable = controller.render(theme=theme)
+    except TypeError:
+        renderable = controller.render()
+    return _capture(renderable, width)
 
 
 def _capture_renderables(items: Sequence[Any], width: int) -> list[str]:
@@ -805,7 +889,7 @@ def _strip_outer_blank_lines(lines: list[str]) -> list[str]:
     return lines[start:end]
 
 
-def _body_scroll_indicator(above: int, below: int, width: int) -> str:
+def _body_scroll_indicator(above: int, below: int, width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
     if above > 0 and below > 0:
         label = f"↑ {above} above · ↓ {below} below · PgUp/PgDn"
     elif below > 0:
@@ -814,7 +898,7 @@ def _body_scroll_indicator(above: int, below: int, width: int) -> str:
     else:
         unit = "line" if above == 1 else "lines"
         label = f"↑ {above} more {unit} above · PgUp"
-    return _capture(Text(label, style="dim"), width)
+    return _capture(Text(label, style=to_rich_style(theme.tokens.muted_text)), width)
 
 
 def _update_body_scroll_state(controller: Any, scroll: int, max_scroll: int, page_size: int) -> None:
@@ -831,6 +915,8 @@ def _slice_scrollable_body(
     body_lines: list[str],
     room: int,
     width: int,
+    *,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[str]:
     if room <= 0 or not body_lines:
         _update_body_scroll_state(controller, 0, 0, max(1, room))
@@ -844,7 +930,7 @@ def _slice_scrollable_body(
         max_scroll = max(0, len(body_lines) - visible_rows)
         scroll = max(0, min(current_scroll, max_scroll))
         _update_body_scroll_state(controller, scroll, max_scroll, visible_rows)
-        indicator = _body_scroll_indicator(scroll, max_scroll - scroll, width)
+        indicator = _body_scroll_indicator(scroll, max_scroll - scroll, width, theme=theme)
         return [*body_lines[scroll : scroll + visible_rows], indicator]
     max_scroll = max(0, len(body_lines) - 1)
     scroll = max(0, min(current_scroll, max_scroll))
@@ -852,17 +938,22 @@ def _slice_scrollable_body(
     return body_lines[scroll : scroll + 1]
 
 
-def render_interaction_viewport(controller: Any, width: int, height: int, offset: int) -> tuple[str, int]:
+def render_interaction_viewport(
+    controller: Any, width: int, height: int, offset: int, *, theme: TuiTheme = DEFAULT_THEME,
+) -> tuple[str, int]:
     """Keep title, options, and hints visible; scroll overflowing bodies via controller.body_scroll."""
     if controller is None or height <= 0:
         return "", 0
-    header, options, footer = controller.render_sections()
+    try:
+        header, options, footer = controller.render_sections(theme=theme)
+    except TypeError:
+        header, options, footer = controller.render_sections()
     title_lines = _capture_renderables(header[:1], width) if header else []
     body_lines = _capture_renderables(header[1:], width) if len(header) > 1 else []
     heading = [*title_lines, *body_lines]
     hints = _capture_renderables(footer, width)
     if not options:
-        full = render_interaction(controller, width)
+        full = render_interaction(controller, width, theme=theme)
         full_lines = full.splitlines()
         if len(full_lines) <= height:
             _update_body_scroll_state(controller, 0, 0, height)
@@ -896,7 +987,7 @@ def render_interaction_viewport(controller: Any, width: int, height: int, offset
             else:
                 scroll_body = notice_lines
         body_room = max(0, height - len(title_take) - len(pinned_hints))
-        shown_body = _slice_scrollable_body(controller, scroll_body, body_room, width)
+        shown_body = _slice_scrollable_body(controller, scroll_body, body_room, width, theme=theme)
         visible = [*title_take, *shown_body, *pinned_hints]
         return "\n".join(visible[:height]), 0
 
@@ -935,7 +1026,7 @@ def render_interaction_viewport(controller: Any, width: int, height: int, offset
     else:
         title_take = title_lines[:heading_height]
         body_room = max(0, heading_height - len(title_take))
-        shown_body = _slice_scrollable_body(controller, body_lines, body_room, width)
+        shown_body = _slice_scrollable_body(controller, body_lines, body_room, width, theme=theme)
         visible_heading = [*title_take, *shown_body]
 
     shown_hints = hints[-hint_height:] if hint_height else []
@@ -949,44 +1040,57 @@ def _diff_row(
     width: int,
     *,
     highlighter=None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     """Wrap a diff line; add/delete highlight from line number through last visible char."""
 
     available = max(1, width - 1)  # Spare terminal column avoids auto-wrap.
     console = console_for_width(width)
+    line_styles = _preview_line_styles(theme)
     if kind not in {"add", "delete"}:
-        return list(Text(content, style=_PREVIEW_LINE_STYLES[kind]).wrap(console, available, overflow="fold"))
+        return list(Text(content, style=line_styles[kind]).wrap(console, available, overflow="fold"))
 
-    bg = DIFF_ADD_BG if kind == "add" else DIFF_DELETE_BG
-    marker_fg = DIFF_ADD_MARKER if kind == "add" else DIFF_DELETE_MARKER
+    t = theme.tokens
+    bg = to_rich_color(t.diff_add_bg if kind == "add" else t.diff_delete_bg)
+    marker_fg = to_rich_color(t.diff_add_marker if kind == "add" else t.diff_delete_marker)
+    line_fg = to_rich_color(t.diff_line_fg)
+    trail_bg = to_rich_color(t.diff_trail_bg)
+    body_style_str = to_rich_style("", fg=line_fg, bg=bg)
+    marker_style_str = to_rich_style("", fg=marker_fg, bg=bg)
     parsed = parse_numbered_change(content) if highlighter is not None else None
     if parsed is None or highlighter is None:
         text = Text(content)
         end = len(content.rstrip())
         matched = re.match(r"^ *([0-9]+)([-+])", content)
         if matched and matched.start(1) < end:
-            text.stylize(f"white on {bg}", matched.start(1), end)
-            text.stylize(f"{marker_fg} on {bg}", matched.start(2), matched.end(2))
-        elif end:
-            text.stylize(f"white on {bg}", 0, end)
+            if body_style_str:
+                text.stylize(body_style_str, matched.start(1), end)
+            if marker_style_str:
+                text.stylize(marker_style_str, matched.start(2), matched.end(2))
+        elif end and body_style_str:
+            text.stylize(body_style_str, 0, end)
     else:
         indent, number, diff_kind, body = parsed
         mark = "-" if diff_kind == "delete" else "+"
+        num_style = Style(color=line_fg or None, bgcolor=bg or None)
+        mk_style = Style(color=marker_fg or None, bgcolor=bg or None)
         text = Text()
         text.append(indent)
-        text.append(str(number), Style(color="white", bgcolor=bg))
-        text.append(mark, Style(color=marker_fg, bgcolor=bg))
+        text.append(str(number), num_style)
+        text.append(mark, mk_style)
         # format_numbered_change: space before body only when body is non-empty.
         if body:
-            text.append(" ", Style(color="white", bgcolor=bg))
+            text.append(" ", num_style)
             styled = highlighter.style_body(diff_kind, number, body)
-            styled.stylize(Style(bgcolor=bg), 0, len(styled))
+            if bg:
+                styled.stylize(Style(bgcolor=bg), 0, len(styled))
             text.append_text(styled)
     rows = list(text.wrap(console, available, overflow="fold"))
-    for row in rows:
-        pad = max(0, available - row.cell_len)
-        if pad:
-            row.append(" " * pad, f"on {DIFF_TRAIL_BG}")
+    if trail_bg:
+        for row in rows:
+            pad = max(0, available - row.cell_len)
+            if pad:
+                row.append(" " * pad, f"on {trail_bg}")
     return rows
 
 
@@ -997,23 +1101,25 @@ class _ThinkingDetails:
     content: str
     collapsed: bool
     tail_lines: int
+    body_style: str = "italic #888888"
+    hint_style: str = "#888888"
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         lines = self.content.splitlines() or [self.content]
         if not self.collapsed:
             for line in lines:
-                yield Text(line, style="italic #888888")
+                yield Text(line, style=self.body_style)
             return
         rows = []
         for line in lines:
-            rows.extend(Text(line, style="italic #888888").wrap(
+            rows.extend(Text(line, style=self.body_style).wrap(
                 console, max(1, options.max_width), overflow="fold",
             ))
         hidden = max(0, len(rows) - self.tail_lines)
         if hidden:
             yield Text(
                 f"… {hidden} earlier thinking lines hidden · Ctrl+T to expand",
-                style="#888888", no_wrap=True, overflow="ellipsis",
+                style=self.hint_style, no_wrap=True, overflow="ellipsis",
             )
         for row in rows[-self.tail_lines:]:
             row.no_wrap = True
@@ -1024,8 +1130,16 @@ class _ThinkingDetails:
 class _SkillMessageMarkdown(HighlightMarkdown):
     """保留用户正文的 Markdown 格式，在折行前为技能引用添加块样式。"""
 
-    def __init__(self, text: str, labels: tuple[str, ...]) -> None:
-        super().__init__(text, renderer=code_renderer)
+    def __init__(
+        self,
+        text: str,
+        labels: tuple[str, ...],
+        *,
+        renderer: CodeRenderer = code_renderer,
+        skill_style: str = "bold #e8f4ff on #254b70",
+    ) -> None:
+        super().__init__(text, renderer=renderer)
+        self._skill_style = skill_style
         self.inlines = self.inlines | {"skill"}
         pattern = re.compile("(" + "|".join(re.escape(label) for label in labels) + ")")
 
@@ -1050,19 +1164,24 @@ class _SkillMessageMarkdown(HighlightMarkdown):
         self.parsed = style_tokens(self.parsed)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        with console.use_theme(Theme({"markdown.skill": "bold #e8f4ff on #254b70"})):
+        with console.use_theme(Theme({"markdown.skill": self._skill_style})):
             yield from super().__rich_console__(console, options)
 
 
-def _user_message_content(text: str) -> Markdown:
+def _user_message_content(text: str, *, theme: TuiTheme = DEFAULT_THEME) -> Markdown:
     displayed, labels = skill_message_display(text)
-    return _SkillMessageMarkdown(displayed, labels) if labels else code_renderer.markdown(text)
+    active_code = _code_renderer_for(theme)
+    if labels:
+        skill_style = to_rich_style("", fg=theme.tokens.skill_fg, bg=theme.tokens.skill_bg, bold=True)
+        return _SkillMessageMarkdown(displayed, labels, renderer=active_code, skill_style=skill_style)
+    return active_code.markdown(text)
 
 
 @dataclass(frozen=True)
 class _UserMessagePreview:
     content: Any
     expanded: bool
+    muted_style: str = "dim"
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         rows = console.render_lines(self.content, options.update(overflow="fold", no_wrap=False), pad=False)
@@ -1072,13 +1191,16 @@ class _UserMessagePreview:
             yield Segment.line()
         if hidden:
             hint = "Ctrl+B to collapse" if self.expanded else f"… Ctrl+B to expand · {hidden} more lines"
-            yield Text(hint, style="dim", no_wrap=True, overflow="ellipsis")
+            yield Text(hint, style=self.muted_style, no_wrap=True, overflow="ellipsis")
 
 
-def render_queued_messages(messages: list[str], width: int) -> str:
+def render_queued_messages(messages: list[str], width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
     if not messages:
         return ""
-    heading = Text("Messages to be submitted after next tool call (press esc to restore to input, enter twice to interrupt and send immediately)", style="dim")
+    heading = Text(
+        "Messages to be submitted after next tool call (press esc to restore to input, enter twice to interrupt and send immediately)",
+        style=to_rich_style(theme.tokens.muted_text),
+    )
     rows = [heading]
     for message in messages:
         lines = message.splitlines() or [""]
@@ -1087,57 +1209,87 @@ def render_queued_messages(messages: list[str], width: int) -> str:
     return _capture(Padding(Group(*rows), (0, 1)), width)
 
 
+def _resolve_span_style(span_style: str, theme: TuiTheme) -> str:
+    if span_style == "green":
+        return to_rich_style(theme.tokens.mcp_connected)
+    if span_style == "red":
+        return to_rich_style(theme.tokens.mcp_error)
+    return span_style
+
+
 def _message(
     block: MessageBlock, thinking_collapsed: bool, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
-    *, messages_expanded: bool = False, after_user: bool = False,
+    *, messages_expanded: bool = False, after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Any]:
     items: list[Any] = []
     top = 0 if after_user else 1
+    t = theme.tokens
     if block.kind == "user":
-        style = "white on #404040" if block.pending else "white on #303030"
+        bubble_bg = t.user_bubble_pending_bg if block.pending else t.user_bubble_bg
+        style = to_rich_style("", fg=t.user_bubble_fg, bg=bubble_bg)
         label = f"⟳ {block.content}" if block.pending else block.content
         message = Table.grid(expand=True, padding=0)
         message.add_column(width=2, no_wrap=True)
         message.add_column(ratio=1)
-        message.add_row(Text("› "), _UserMessagePreview(_user_message_content(label), messages_expanded))
+        message.add_row(
+            Text("› "),
+            _UserMessagePreview(
+                _user_message_content(label, theme=theme),
+                messages_expanded,
+                muted_style=to_rich_style(t.muted_text),
+            ),
+        )
         content: list[Any] = [message]
+        att_style = to_rich_style(t.user_attachment_fg)
         for index, ref in enumerate(block.attachments, 1):
             content.append(Text(
                 f"▣ Image #{index}  {ref.filename} · {_format_bytes(ref.size)}",
-                style="bright_cyan",
+                style=att_style,
             ))
         box = Padding(Group(*content), (1, 1, 1, 1), style=style)
         items.append(Padding(box, (top, 0, 1, 0)))
     elif block.kind == "assistant":
         if block.thinking:
-            body: list[Any] = [Text("Thinking", style="bold #888888")]
-            details = _ThinkingDetails(block.thinking, thinking_collapsed, limits.tail_lines)
+            body: list[Any] = [Text("Thinking", style=to_rich_style(t.thinking_title))]
+            details = _ThinkingDetails(
+                block.thinking,
+                thinking_collapsed,
+                limits.tail_lines,
+                body_style=to_rich_style(t.thinking_body),
+                hint_style=to_rich_style(t.thinking_hint),
+            )
             body.append(Padding(details, (0, 0, 0, 2)))
             items.append(Padding(Group(*body), (top, 1, 0, 1)))
         if block.content:
             items.append(Padding(
-                code_renderer.markdown(block.content),
+                _code_renderer_for(theme).markdown(block.content),
                 (1 if block.thinking else top, 1, 0, 1),
             ))
     elif block.kind == "error":
-        items.append(Padding(Text(f"Error: {block.content}", style="red"), (top, 1, 0, 1)))
+        items.append(Padding(Text(f"Error: {block.content}", style=to_rich_style(t.error_text)), (top, 1, 0, 1)))
     else:
-        style = "white" if block.command_title or block.styled_spans or block.status_marker else "yellow"
-        text = Text(block.content, style=style)
-        for start, end, style in block.styled_spans:
-            text.stylize(style, start, end)
+        body_style = to_rich_style(
+            t.system_body if (block.command_title or block.styled_spans or block.status_marker) else t.system_notice
+        )
+        text = Text(block.content, style=body_style)
+        for start, end, span_style in block.styled_spans:
+            text.stylize(_resolve_span_style(span_style, theme), start, end)
         if block.status_marker:
-            symbol, color = _tool_status_marker(block.status_marker)
+            symbol, color = _tool_status_marker(block.status_marker, theme=theme)
             text = Text.assemble((f"{symbol} ", color), text)
         if block.command_title:
-            panel = Group(Text(block.command_title, style="magenta"), Text(""), Padding(text, (0, 0, 0, 2)))
+            panel = Group(
+                Text(block.command_title, style=to_rich_style(t.command_panel_title)),
+                Text(""),
+                Padding(text, (0, 0, 0, 2)),
+            )
             items.append(Padding(panel, (top, 1, 0, 0)))
         else:
             items.append(Padding(text, (top, 1, 0, block.left_padding)))
     return items
 
 
-def _turn_summary(block: TurnSummaryBlock, timezone: ZoneInfo) -> Any:
+def _turn_summary(block: TurnSummaryBlock, timezone: ZoneInfo, *, theme: TuiTheme = DEFAULT_THEME) -> Any:
     elapsed = max(0, int(block.elapsed_seconds))
     hours, remaining = divmod(elapsed, 3600)
     minutes, seconds = divmod(remaining, 60)
@@ -1148,17 +1300,22 @@ def _turn_summary(block: TurnSummaryBlock, timezone: ZoneInfo) -> Any:
     else:
         duration = f"{seconds}s"
     finished = block.finished_at.astimezone(timezone).strftime("%H:%M")
-    return Padding(Text(f"Worked for {duration} · {finished}", style="dim"), (0, 1, 0, 1))
+    return Padding(
+        Text(f"Worked for {duration} · {finished}", style=to_rich_style(theme.tokens.muted_text)),
+        (0, 1, 0, 1),
+    )
 
 
-def _header() -> list[Any]:
+def _header(*, theme: TuiTheme = DEFAULT_THEME) -> list[Any]:
+    t = theme.tokens
+    muted = to_rich_style(t.muted_text)
     title = Text.assemble(
-        ("DeepAgentCLI", "bold bright_cyan"),
-        (f" v{package_version()}", "dim"),
-        ("  terminal coding agent", "dim"),
+        ("DeepAgentCLI", to_rich_style(t.header_brand)),
+        (f" v{package_version()}", muted),
+        ("  terminal coding agent", muted),
     )
     items: list[Any] = [title]
-    items.extend([Rule(style="#303030"), Text("")])
+    items.extend([Rule(style=to_rich_style(t.transcript_rule)), Text("")])
     return items
 
 
@@ -1172,7 +1329,7 @@ def _preview_label(preview: ToolPreview) -> str:
 
 def _explore_group(
     blocks: Sequence[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
-    previews: Sequence[ToolPreview] | None = None,
+    previews: Sequence[ToolPreview] | None = None, theme: TuiTheme = DEFAULT_THEME,
 ) -> Any:
     previews = list(previews) if previews is not None else [build_tool_preview(block, limits=limits) for block in blocks]
     running = any(block.status == "running" for block in blocks)
@@ -1185,45 +1342,60 @@ def _explore_group(
         if block.is_error
     ]
     marker_status = "error" if failed or interrupted else "running" if running else "waiting" if waiting else "completed"
-    symbol, color = _tool_status_marker(marker_status)
+    symbol, color = _tool_status_marker(marker_status, theme=theme)
+    muted = to_rich_style(theme.tokens.muted_text)
+    branch_style = to_rich_style(theme.tokens.tree_branch)
     count = len(blocks)
     verb = "Exploring" if running else "Explore" if waiting or interrupted or failed else "Explored"
+    heading = _styled_action_heading(
+        f"{verb} {count} {'item' if count == 1 else 'items'}",
+        action_label=verb,
+        category="explore",
+        theme=theme,
+    )
     title = Text.assemble(
         (f"{symbol} ", color),
-        (f"{verb} {count} {'item' if count == 1 else 'items'}", "bold"),
-        (f" · {len(failed)} failed", "dim") if failed else ("", ""),
-        (f" · {interrupted} interrupted", "dim") if interrupted else ("", ""),
-        (suffix, "dim"),
+        heading,
+        (f" · {len(failed)} failed", muted) if failed else ("", ""),
+        (f" · {interrupted} interrupted", muted) if interrupted else ("", ""),
+        (suffix, muted),
     )
     title.truncate(max(1, width - 1), overflow="ellipsis")
     rows: list[Text] = []
     hidden = count - limits.explore_preview_items
     if hidden > 0:
-        row = _tree_branch(f"… {hidden} more", glyph="├")
+        row = _tree_branch(f"… {hidden} more", glyph="├", theme=theme)
         row.truncate(max(1, width - 1), overflow="ellipsis")
         rows.append(row)
     shown = previews[-limits.explore_preview_items:]
     for index, preview in enumerate(shown):
         glyph = "└" if index == len(shown) - 1 else "├"
-        row = _tree_branch(_preview_label(preview), glyph=glyph, label_style="")
+        item_label = _styled_action_heading(
+            _preview_label(preview),
+            action_label=preview.action_label,
+            category=preview.action_category,
+            theme=theme,
+            operand_style="",
+        )
+        row = _tree_branch(item_label, glyph=glyph, theme=theme)
         row.truncate(max(1, width - 1), overflow="ellipsis")
         rows.append(row)
     if failed:
         omitted = max(0, len(failed) - limits.explore_failure_items)
         if omitted:
-            row = _tree_branch(f"… {omitted} more failed", glyph="├")
+            row = _tree_branch(f"… {omitted} more failed", glyph="├", theme=theme)
             row.truncate(max(1, width - 1), overflow="ellipsis")
             rows.append(row)
         for _block, preview in failed[-limits.explore_failure_items:]:
             reason = preview.detail
-            heading = preview.title or _preview_label(preview)
+            heading_text = preview.title or _preview_label(preview)
             row = Text.assemble(
-                (f"  ├ {heading}", TREE_BRANCH_STYLE),
-                (f": {reason}" if reason else "", TREE_BRANCH_STYLE),
+                (f"  ├ {heading_text}", branch_style),
+                (f": {reason}" if reason else "", branch_style),
             )
             row.truncate(max(1, width - 1), overflow="ellipsis")
             rows.append(row)
-    hint = Text(f"  {EXPAND_HINT}", style="dim")
+    hint = Text(f"  {EXPAND_HINT}", style=muted)
     hint.truncate(max(1, width - 1), overflow="ellipsis")
     rows.append(hint)
     # Avoid full-width Padding here: a terminal auto-wrap can leave stale text
@@ -1241,11 +1413,12 @@ def _card_output(block: ToolBlock, preview: ToolPreview) -> str:
 def _tool(
     block: ToolBlock, expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, tasks_expanded: bool = False, files_full: bool = False,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> Any:
     return render_tool_preview(
         block, build_tool_preview(block, limits=limits, full=expanded or files_full),
         expanded=expanded, width=width, limits=limits,
-        after_user=after_user, tasks_expanded=tasks_expanded,
+        after_user=after_user, tasks_expanded=tasks_expanded, theme=theme,
     )
 
 
@@ -1255,71 +1428,85 @@ def render_tool_preview(
     tasks_expanded: bool = False,
     mutation_highlighter: Any = None,
     section_highlighters: dict[str, Any] | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> Any:
     """Generic tool card: status, spinner, colors, folding — no tool semantics."""
     if preview.command_execution is not None:
         return _command_card(
             block.output, preview.command_execution, expanded, width,
             limits=limits, after_user=after_user, heading=preview.title,
+            action_label=preview.action_label, action_category=preview.action_category,
+            theme=theme,
         )
     if preview.kind == "failure":
-        return _failure_card(block, preview, expanded, width, after_user=after_user)
+        return _failure_card(block, preview, expanded, width, after_user=after_user, theme=theme)
     console = console_for_width(width)
+    t = theme.tokens
+    muted = to_rich_style(t.muted_text)
+    error_style = to_rich_style(t.error_text)
     if preview.kind == "task":
         # Same title a nested row uses. Depth only adds the tree prefix.
         title = _subagent_title(
             block.status, preview.target, is_error=block.is_error,
             background=is_background_launch(block.name, block.arguments),
             max_width=max(1, width - 2),
+            theme=theme,
         )
     else:
-        symbol, color = _tool_status_marker(block.status, block.is_error)
+        symbol, color = _tool_status_marker(block.status, block.is_error, theme=theme)
         suffix = "" if preview.omit_status_suffix else _tool_status_suffix(block.status)
         summary = preview.title or f"{preview.verb} {preview.target}".strip()
-        title = Text.assemble((f"{symbol} ", color), (summary, "bold"))
+        styled_summary = _styled_action_heading(
+            summary,
+            action_label=preview.action_label,
+            category=preview.action_category,
+            theme=theme,
+        )
+        title = Text.assemble((f"{symbol} ", color), styled_summary)
         mutation = preview.file_mutation
         counts = preview.detail if preview.detail.startswith("(+") and preview.detail.endswith(")") else ""
         if mutation is not None and mutation.diff is not None and counts:
             title.append(" (")
-            title.append(f"+{mutation.diff.added or 0}", style=DIFF_ADD_STAT)
+            title.append(f"+{mutation.diff.added or 0}", style=to_rich_style(t.diff_add_stat))
             title.append(" ")
-            title.append(f"-{mutation.diff.deleted or 0}", style=DIFF_DELETE_STAT)
+            title.append(f"-{mutation.diff.deleted or 0}", style=to_rich_style(t.diff_delete_stat))
             title.append(")")
         elif preview.group == "mutation" and preview.detail:
-            title.append(f" {preview.detail}", style="bold")
-        title.append(suffix, style="dim")
+            title.append(f" {preview.detail}", style=to_rich_style(t.title_operand))
+        title.append(suffix, style=muted)
     # Same wrap/indent as execute and failure cards: first visual row keeps the
     # status marker; wrapped rows indent under the title text.
-    body: list[Any] = list(_wrap_card_line(title, console, width))
+    body: list[Any] = list(_wrap_card_line(title, console, width, theme=theme))
     if preview.kind == "task":
         output = block.output.strip()
         if output:
             body.extend(_subagent_result(
                 output, console, width, expanded=tasks_expanded, limit=limits.tail_lines,
-                error=block.is_error, text_at=2, spine="",
+                error=block.is_error, text_at=2, spine="", theme=theme,
             ))
         body.extend(_subagent_tree(
             block.subtasks, console=console, width=width,
-            expanded=tasks_expanded, limit=limits.tail_lines,
+            expanded=tasks_expanded, limit=limits.tail_lines, theme=theme,
         ))
     elif preview.group == "mutation":
         body.extend(_mutation_body(
             preview, width,
             mutation_highlighter=mutation_highlighter,
             section_highlighters=section_highlighters,
+            theme=theme,
         ))
     elif preview.lines:
-        style = "dim" if not block.is_error else "red"
+        style = muted if not block.is_error else error_style
         for line in preview.lines:
-            body.extend(_wrap_card_line(Text(f"  {line.text}", style=style), console, width))
+            body.extend(_wrap_card_line(Text(f"  {line.text}", style=style), console, width, theme=theme))
     elif preview.group == "web" and not expanded and preview.detail:
         body.extend(_wrap_card_line(
-            Text(f"  … {preview.detail} · {EXPAND_HINT}", style="dim"), console, width,
+            Text(f"  … {preview.detail} · {EXPAND_HINT}", style=muted), console, width, theme=theme,
         ))
     else:
         context = preview.expanded_lines if expanded else preview.collapsed_lines
         for line in context:
-            body.extend(_wrap_card_line(Text(f"  {line.text}", style="dim"), console, width))
+            body.extend(_wrap_card_line(Text(f"  {line.text}", style=muted), console, width, theme=theme))
         output = _card_output(block, preview).strip()
         if output:
             error = block.is_error
@@ -1327,9 +1514,11 @@ def render_tool_preview(
             body.extend(_output_tail(
                 output.splitlines(), console, width,
                 expanded=expanded, limit=limits.tail_lines, indent=2,
-                style="dim" if not error else "red", earlier=False,
+                style=muted if not error else error_style, earlier=False,
                 filename=preview.target if syntax else None,
                 language=syntax,
+                theme=theme,
+                is_error=error,
             ))
     return Padding(Group(*body), (0 if after_user else 1, 0, 0, 0), expand=False)
 
@@ -1341,13 +1530,14 @@ def _subagent_title(
     is_error: bool = False,
     background: bool = False,
     max_width: int | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> Text:
     """The one SubAgent title. Every depth uses it; only the tree prefix changes."""
     description = " ".join(str(description or "").split()) or "Delegated task"
     failed = status not in {"cancelled", "interrupted", "waiting", "unconfirmed"} and (
         is_error or status in {"failed", "error"}
     )
-    symbol, color = _tool_status_marker("error" if failed else status, failed)
+    symbol, color = _tool_status_marker("error" if failed else status, failed, theme=theme)
     marker = f"{symbol} "
     label = "Running SubAgent" if status == "running" else "SubAgent"
     prefix = f"{label} · "
@@ -1369,58 +1559,68 @@ def _subagent_title(
             summary = _truncate_cells(f"{label}{bg_suffix}", summary_budget)
     else:
         summary = f"{prefix}{description}{bg_suffix}"
-    title = Text.assemble((marker, color), (summary, "bold"))
+    styled_summary = _styled_action_heading(
+        summary,
+        action_label=label,
+        category="error" if failed else "agent",
+        theme=theme,
+    )
+    title = Text.assemble((marker, color), styled_summary)
     if max_width is not None and get_cwidth(title.plain) + get_cwidth(status_suffix) > max_width:
         status_suffix = _truncate_cells(status_suffix, max(0, max_width - get_cwidth(title.plain)))
-    title.append(status_suffix, style="dim")
+    title.append(status_suffix, style=to_rich_style(theme.tokens.muted_text))
     return title
 
 
 def _subagent_result(
     text: str, console: Console, width: int, *, expanded: bool, limit: int,
-    error: bool, text_at: int, spine: str,
+    error: bool, text_at: int, spine: str, theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     """Fold one task's own result the way other tool output folds, under its title."""
-    style = "red" if error else "dim"
+    muted = to_rich_style(theme.tokens.muted_text)
+    style = to_rich_style(theme.tokens.error_text) if error else muted
     rows: list[Text] = []
     for line in text.splitlines() or [""]:
-        rows.extend(_framed(Text(line, style=style), spine=spine, column=text_at, console=console, width=width))
+        rows.extend(_framed(Text(line, style=style), spine=spine, column=text_at, console=console, width=width, theme=theme))
     hidden = max(0, len(rows) - limit)
     notice = _framed(
-        Text(hidden_output_notice(hidden, hint=TASK_EXPAND_HINT), style="dim"),
-        spine=spine, column=text_at, console=console, width=width,
+        Text(hidden_output_notice(hidden, hint=TASK_EXPAND_HINT), style=muted),
+        spine=spine, column=text_at, console=console, width=width, theme=theme,
     )
     return _fold_output_rows(rows, notice, expanded=expanded, limit=limit)
 
 
 def _subagent_tree(
     nodes: Sequence[SubtaskView], *, console: Console, width: int, expanded: bool, limit: int, pad: str = "",
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     """Nest the same SubAgent title and result. `pad` is only the ancestor spine."""
     lines: list[Text] = []
     last = len(nodes) - 1
+    branch_style = to_rich_style(theme.tokens.tree_branch)
     for index, node in enumerate(nodes):
         last_sibling = index == last
         branch, spine, text_at = _tree_frame(last=last_sibling, pad=pad)
         failed = node.status in {"failed", "error"}
         title = Text.assemble(
-            (branch, TREE_BRANCH_STYLE),
+            (branch, branch_style),
             _subagent_title(
                 node.status, node.description, is_error=failed,
                 max_width=max(1, width - 2 - get_cwidth(branch)),
+                theme=theme,
             ),
         )
-        lines.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine))
+        lines.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine, theme=theme))
         body = (node.result or node.reason).strip()
         if body:
             lines.extend(_subagent_result(
                 body, console, width, expanded=expanded, limit=limit,
-                error=failed, text_at=text_at, spine=spine,
+                error=failed, text_at=text_at, spine=spine, theme=theme,
             ))
         if node.children:
             lines.extend(_subagent_tree(
                 node.children, console=console, width=width, expanded=expanded, limit=limit,
-                pad=_tree_child_pad(pad, last=last_sibling),
+                pad=_tree_child_pad(pad, last=last_sibling), theme=theme,
             ))
     return lines
 
@@ -1428,7 +1628,8 @@ def _subagent_tree(
 def _command_card(
     output: str, preview: CommandExecutionPreview, expanded: bool, width: int, *,
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
-    heading: str = "",
+    heading: str = "", action_label: str = "", action_category: ActionCategory = "command",
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> Any:
     """Render the current output snapshot; every delta rebuilds this card."""
     status = preview.status
@@ -1436,19 +1637,26 @@ def _command_card(
     marker_status = {
         "running": "running", "waiting": "waiting", "succeeded": "completed",
     }.get(status, "error")
-    symbol, color = _tool_status_marker(marker_status)
+    symbol, color = _tool_status_marker(marker_status, theme=theme)
+    muted = to_rich_style(theme.tokens.muted_text)
     heading = heading or preview.command
+    styled_heading = _styled_action_heading(
+        heading,
+        action_label=action_label,
+        category=action_category,
+        theme=theme,
+    )
     title = Text.assemble(
-        (f"{symbol} ", color), (heading, "bold"), (suffix, "dim"),
+        (f"{symbol} ", color), styled_heading, (suffix, muted),
     )
     console = console_for_width(width)
     body: list[Any] = []
-    command_lines = _wrap_card_line(title, console, width)
+    command_lines = _wrap_card_line(title, console, width, theme=theme)
     if not expanded and len(command_lines) > limits.head_lines:
         hidden = len(command_lines) - limits.head_lines
         body.extend(command_lines[:limits.head_lines])
-        notice = Text(f"  … {hidden} more command lines hidden · {EXPAND_HINT}{suffix}", style="dim")
-        body.extend(_wrap_card_line(notice, console, width))
+        notice = Text(f"  … {hidden} more command lines hidden · {EXPAND_HINT}{suffix}", style=muted)
+        body.extend(_wrap_card_line(notice, console, width, theme=theme))
     else:
         body.extend(command_lines)
 
@@ -1477,8 +1685,8 @@ def _command_card(
     if not lines and status not in {"running", "waiting", "interrupted"}:
         lines = ["(no output)"]
     if lines:
-        body.extend(_wrap_card_line(_tree_branch("output"), console, width))
-    body.extend(_output_tail(lines, console, width, expanded=expanded, limit=limits.tail_lines))
+        body.extend(_wrap_card_line(_tree_branch("output", theme=theme), console, width, theme=theme))
+    body.extend(_output_tail(lines, console, width, expanded=expanded, limit=limits.tail_lines, style=muted, theme=theme))
 
     if preview.truncated:
         if preview.log_error:
@@ -1487,19 +1695,20 @@ def _command_card(
             notice = f"Output truncated · full output: {preview.log_path}"
         else:
             notice = "Output truncated"
-        body.extend(_wrap_card_line(Text(f"  {notice}", style="dim"), console, width))
+        body.extend(_wrap_card_line(Text(f"  {notice}", style=muted), console, width, theme=theme))
     return Padding(Group(*body), (0 if after_user else 1, 0, 0, 0), expand=False)
 
 
-def _mutation_highlighter(preview: ToolPreview):
+def _mutation_highlighter(preview: ToolPreview, *, theme: TuiTheme = DEFAULT_THEME):
     """Body highlighter: the parsed snippet when present, otherwise the path rules."""
+    active_code = _code_renderer_for(theme)
     mutation = preview.file_mutation
     if mutation is not None and mutation.diff is not None and mutation.diff.full_diff:
-        return code_renderer.diff_from_unified(
+        return active_code.diff_from_unified(
             mutation.diff.full_diff, path=mutation.diff.path, language=preview.syntax,
         )
     path = mutation.path if mutation is not None else preview.target
-    return code_renderer.diff_for_path(path, language=preview.syntax)
+    return active_code.diff_for_path(path, language=preview.syntax)
 
 
 def _section_has_counts(operation: str, section: Any) -> bool:
@@ -1526,6 +1735,7 @@ def _mutation_tree(
     preview: ToolPreview, width: int, *,
     mutation_highlighter: Any = None,
     section_highlighters: dict[str, Any] | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Any]:
     """Create/Edit/Overwrite tree. One path starts at └; more use ├ / │ / └."""
     mutation = preview.file_mutation
@@ -1535,7 +1745,12 @@ def _mutation_tree(
     body: list[Any] = []
     sections = mutation.sections
     single = len(sections) == 1
-    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview)
+    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview, theme=theme)
+    active_code = _code_renderer_for(theme)
+    line_styles = _preview_line_styles(theme)
+    branch_style = to_rich_style(theme.tokens.tree_branch)
+    add_stat_style = to_rich_style(theme.tokens.diff_add_stat)
+    del_stat_style = to_rich_style(theme.tokens.diff_delete_stat)
     last = len(sections) - 1
 
     for index, section in enumerate(sections):
@@ -1546,35 +1761,35 @@ def _mutation_tree(
             label = Text(section.path)
             if _section_has_counts(mutation.operation, section):
                 label.append(" (")
-                label.append(f"+{section.added}", style=DIFF_ADD_STAT)
+                label.append(f"+{section.added}", style=add_stat_style)
                 label.append(" ")
-                label.append(f"-{section.deleted}", style=DIFF_DELETE_STAT)
+                label.append(f"-{section.deleted}", style=del_stat_style)
                 label.append(")")
-            title = Text.assemble((branch, TREE_BRANCH_STYLE), label)
-            body.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine))
+            title = Text.assemble((branch, branch_style), label)
+            body.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine, theme=theme))
         if single:
             highlighter = primary
         elif section_highlighters is not None and section.path in section_highlighters:
             highlighter = section_highlighters[section.path]
         else:
-            highlighter = code_renderer.diff_for_path(section.path)
+            highlighter = active_code.diff_for_path(section.path)
         content_width = max(2, width - column)
         rows: list[Text] = []
         for line in section.lines:
             if line.style in {"add", "delete"}:
                 rows.extend(
-                    _frame_text(row, spine=spine, column=column)
-                    for row in _diff_row(line.text, line.style, content_width, highlighter=highlighter)
+                    _frame_text(row, spine=spine, column=column, theme=theme)
+                    for row in _diff_row(line.text, line.style, content_width, highlighter=highlighter, theme=theme)
                 )
             elif line.text:
                 rows.extend(_framed(
-                    Text(line.text, style=_PREVIEW_LINE_STYLES[line.style]),
-                    spine=spine, column=column, console=console, width=width,
+                    Text(line.text, style=line_styles[line.style]),
+                    spine=spine, column=column, console=console, width=width, theme=theme,
                 ))
         if single and rows:
             # Same glyph column, same number slot: swap the blank gutter prefix
             # for └ without adding padding.
-            rows[0] = Text.assemble((branch[:column], TREE_BRANCH_STYLE), rows[0][column:])
+            rows[0] = Text.assemble((branch[:column], branch_style), rows[0][column:])
         body.extend(rows)
 
     for line in mutation.footer:
@@ -1582,7 +1797,7 @@ def _mutation_tree(
             body.append(Text(""))
             continue
         body.extend(_wrap_card_line(
-            Text(f"  {line.text}", style=_PREVIEW_LINE_STYLES[line.style]), console, width,
+            Text(f"  {line.text}", style=line_styles[line.style]), console, width, theme=theme,
         ))
     return body
 
@@ -1591,6 +1806,7 @@ def _mutation_body(
     preview: ToolPreview, width: int = 80, *,
     mutation_highlighter: Any = None,
     section_highlighters: dict[str, Any] | None = None,
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Any]:
     mutation = preview.file_mutation
     if mutation is not None and mutation.sections:
@@ -1598,39 +1814,48 @@ def _mutation_body(
             preview, width,
             mutation_highlighter=mutation_highlighter,
             section_highlighters=section_highlighters,
+            theme=theme,
         )
     body: list[Any] = []
     console = console_for_width(width)
-    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview)
+    line_styles = _preview_line_styles(theme)
+    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview, theme=theme)
     for line in preview.lines:
         if not line.text:
             body.append(Text(""))
         elif line.style in {"add", "delete"}:
-            body.extend(_diff_row(f"  {line.text}", line.style, width, highlighter=primary))
+            body.extend(_diff_row(f"  {line.text}", line.style, width, highlighter=primary, theme=theme))
         else:
-            text = Text(f"  {line.text}", style=_PREVIEW_LINE_STYLES[line.style])
+            text = Text(f"  {line.text}", style=line_styles[line.style])
             body.extend(text.wrap(console, max(1, width - 2), overflow="fold"))
     return body
 
 
-def _failure_card(block: ToolBlock, preview: ToolPreview, expanded: bool, width: int, *, after_user: bool = False) -> Any:
-    symbol, color = _tool_status_marker("error")
+def _failure_card(
+    block: ToolBlock, preview: ToolPreview, expanded: bool, width: int, *,
+    after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
+) -> Any:
+    symbol, color = _tool_status_marker("error", theme=theme)
+    muted = to_rich_style(theme.tokens.muted_text)
     heading = preview.title or preview.target
-    title = Text.assemble(
-        (f"{symbol} ", color),
-        (f"{heading} ", "bold"),
+    styled_heading = _styled_action_heading(
+        heading,
+        action_label=preview.action_label,
+        category="error",
+        theme=theme,
     )
+    title = Text.assemble((f"{symbol} ", color), styled_heading)
     console = console_for_width(width)
     body: list[Any] = [] if after_user else [Text("")]
-    body.extend(_wrap_card_line(title, console, width))
+    body.extend(_wrap_card_line(title, console, width, theme=theme))
     if expanded:
         lines = _card_output(block, preview).strip().splitlines()
     else:
         lines = [line.text for line in preview.lines]
     if lines:
-        body.extend(_wrap_card_line(_tree_branch("output"), console, width))
+        body.extend(_wrap_card_line(_tree_branch("output", theme=theme), console, width, theme=theme))
         for line in lines:
-            body.extend(_wrap_card_line(Text(f"    {line}", style="dim"), console, width, indent=4))
+            body.extend(_wrap_card_line(Text(f"    {line}", style=muted), console, width, indent=4, theme=theme))
     return Group(*body)
 
 
@@ -1638,14 +1863,16 @@ def _output_tail(
     lines: list[str], console: Console, width: int, *, expanded: bool, limit: int,
     indent: int = 4, style: str = "dim", earlier: bool = True,
     filename: str | None = None, language: str | None = None,
+    theme: TuiTheme = DEFAULT_THEME, is_error: bool = False,
 ) -> list[Text]:
     """Apply the output budget after terminal wrapping, preserving the full output."""
+    active_code = _code_renderer_for(theme)
     use_syntax = language is not None or (
-        filename is not None and code_renderer.syntax_for_path(filename) is not None
+        filename is not None and active_code.syntax_for_path(filename) is not None
     )
-    if use_syntax and style != "red":
+    if use_syntax and not is_error and style != "red":
         blob = "\n".join(lines)
-        highlighted = code_renderer.render_code(blob, filename=filename, language=language)
+        highlighted = active_code.render_code(blob, filename=filename, language=language)
         styled_lines = list(highlighted.split("\n"))
         # Pad if split under-counts blank trailing lines.
         while len(styled_lines) < len(lines):
@@ -1654,17 +1881,17 @@ def _output_tail(
         for styled in styled_lines[:len(lines)]:
             line = Text(f"{' ' * indent}")
             line.append_text(styled)
-            rows.extend(_wrap_card_line(line, console, width, indent=indent))
+            rows.extend(_wrap_card_line(line, console, width, indent=indent, theme=theme))
     else:
         rows = [
             row for line in lines
-            for row in _wrap_card_line(Text(f"{' ' * indent}{line}", style=style), console, width, indent=indent)
+            for row in _wrap_card_line(Text(f"{' ' * indent}{line}", style=style), console, width, indent=indent, theme=theme)
         ]
     return _fold_output_rows(
         rows,
         _wrap_card_line(
             Text(f"{' ' * indent}{hidden_output_notice(len(rows) - limit, earlier=earlier)}", style=style),
-            console, width, indent=indent,
+            console, width, indent=indent, theme=theme,
         ),
         expanded=expanded, limit=limit,
     )
@@ -1679,6 +1906,7 @@ def _fold_output_rows(rows: list[Text], notice: list[Text], *, expanded: bool, l
 
 def _wrap_card_line(
     line: Text, console: Console, width: int, *, indent: int = 2, spine: str = "",
+    theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     """Keep the first prefix and indent continuations within the terminal margin.
 
@@ -1690,12 +1918,13 @@ def _wrap_card_line(
     prefix, content = line[:indent], line[indent:]
     wrapped = list(content.wrap(console, max(1, available - indent), overflow="fold")) or [Text("")]
     gap = " " * max(0, indent - len(spine))
+    branch_style = to_rich_style(theme.tokens.tree_branch)
     rows: list[Text] = []
     for index, part in enumerate(wrapped):
         if index == 0:
             rows.append(Text.assemble(prefix, part))
         elif spine:
-            rows.append(Text.assemble(Text(spine, style=TREE_BRANCH_STYLE), Text(gap), part))
+            rows.append(Text.assemble(Text(spine, style=branch_style), Text(gap), part))
         else:
             rows.append(Text.assemble(Text(" " * indent, style=line.style), part))
     return rows
@@ -1719,16 +1948,17 @@ def _tool_status_suffix(status: str, *, failed: bool = False, cancelled: bool = 
     return ""
 
 
-def _tool_status_marker(status: str, is_error: bool = False) -> tuple[str, str]:
+def _tool_status_marker(status: str, is_error: bool = False, *, theme: TuiTheme = DEFAULT_THEME) -> tuple[str, str]:
     """Shared status icon and color for tool cards and grouped tools."""
     dot = "•"
+    t = theme.tokens
     if status == "running":
-        return _spinner(), "green"
+        return _spinner(), to_rich_style(t.status_running)
     if status == "waiting":
-        return dot, "yellow"
+        return dot, to_rich_style(t.status_waiting)
     if status in {"error", "interrupted", "cancelled", "unconfirmed"} or is_error:
-        return dot, "#888888"
-    return dot, "green"
+        return dot, to_rich_style(t.status_error)
+    return dot, to_rich_style(t.status_completed)
 
 
 def _spinner_tick() -> int:

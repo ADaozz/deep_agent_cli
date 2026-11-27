@@ -16,8 +16,11 @@ class CompanionConfig:
     rpc_timeout_seconds: float = 3.0
     question_timeout_seconds: float = 60.0
     source_read_lines: int = 50
+    follow_theme: bool = True
 
     def __post_init__(self):
+        if not isinstance(self.follow_theme, bool):
+            raise ValueError("companion.follow_theme must be a boolean")
         for name, minimum, maximum in (
             ("rpc_timeout_seconds", 0.05, 10),
             ("question_timeout_seconds", 0.05, 180),

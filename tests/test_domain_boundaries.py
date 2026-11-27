@@ -49,7 +49,7 @@ def test_domain_rules_do_not_import_infrastructure(module):
 
 
 @pytest.mark.parametrize("module", (
-    "model_selection", "access_selection", "attachments_controller", "transcript_navigation",
+    "model_selection", "theme_selection", "access_selection", "attachments_controller", "transcript_navigation",
     "run_dispatch", "run_events_controller", "interaction_flow", "session_controller", "lifecycle",
     "skill_selection", "context_compaction", "session_summaries",
 ))

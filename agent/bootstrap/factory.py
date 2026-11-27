@@ -38,6 +38,7 @@ from agent.middleware.usage import UsageIdentityMiddleware
 from agent.middleware.recovery import RecoveryContextMiddleware
 from agent.middleware.steering import SteeringMiddleware
 from agent.middleware.tool_arg_hints import ToolArgHintMiddleware
+from agent.middleware.edit_batch import EditBatchCoordinator, EditBatchPlanMiddleware
 from agent.middleware.write_operation import WriteOperationMiddleware
 from agent.middleware.workspace_filesystem import WorkspaceFilesystemMiddleware
 from agent.runtime.permissions import (
@@ -388,12 +389,18 @@ def build_agent(
             allow_background=kind == "root" and bool(cfg.subagents.background),
         ))
     tools = [tool for tool in tools if tool.name not in spec.hidden_tools]
+    auto_guard = auto_middleware[0] if auto_middleware else None
+    edit_coordinator = EditBatchCoordinator(
+        is_eligible=(auto_guard.is_call_approved_for_batch if auto_guard is not None else None),
+        is_cancelled=lambda: run_controller.cancel_requested,
+    )
     try:
         graph = create_deep_agent(
             model=model,
             tools=tools,
             system_prompt=prompt,
             middleware=[
+                EditBatchPlanMiddleware(edit_coordinator),
                 *auto_middleware,
                 RuntimeConfigGateMiddleware(run_controller.has_pending_config),
                 PauseGateMiddleware(lambda: run_controller.pause_requested or should_pause()),
@@ -402,12 +409,16 @@ def build_agent(
                 CurrentTimeMiddleware(cfg.ui_timezone),
                 UsageIdentityMiddleware(),
                 SteeringMiddleware(run_controller),
-                ToolCancelMiddleware(run_controller),
+                ToolCancelMiddleware(run_controller, is_committed=edit_coordinator.has_committed),
                 ToolArgHintMiddleware(),
                 WriteOperationMiddleware(fs_backend),
                 AttachmentMaterializationMiddleware(),
                 PayloadRecoveryMiddleware(),
-                WorkspaceFilesystemMiddleware(backend=fs_backend, tools=filesystem_tools),
+                WorkspaceFilesystemMiddleware(
+                    backend=fs_backend,
+                    tools=filesystem_tools,
+                    edit_coordinator=edit_coordinator,
+                ),
                 *([SkillsMiddleware(
                     backend=fs_backend, sources=skill_sources,
                     system_prompt=SKILLS_SYSTEM_PROMPT.replace("read_file", "read"),

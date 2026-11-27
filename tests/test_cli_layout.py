@@ -567,7 +567,7 @@ def test_status_line_is_above_editor_and_footer_does_not_repeat_it() -> None:
         assert "Working" not in "".join(value for _, value in app._footer_text())
         attrs = app.application.style.get_attrs_for_style_str("class:status")
         assert attrs.bold
-        assert attrs.color == "ansicyan"
+        assert attrs.color == "f18ab6"
         app.run_events._apply_event(RunEvent(type="run_completed"))
         _paint(app)
         assert windows[app.status_control] not in app.application.renderer._last_screen.visible_windows_to_write_positions
@@ -842,9 +842,9 @@ def test_footer_uses_terminal_palette_for_workspace_resume_id_and_model(monkeypa
         assert ("class:footer-resume-id", "footer-colors") in fragments
         assert ("class:footer-model", "qwen3.5-plus · default") in fragments
         for label, color in (
-            ("footer-workspace", "ansigreen"),
-            ("footer-resume-id", "ansicyan"),
-            ("footer-model", "ansiyellow"),
+            ("footer-workspace", "7ee2b8"),
+            ("footer-resume-id", "f18ab6"),
+            ("footer-model", "f6c177"),
         ):
             assert app.application.style.get_attrs_for_style_str(f"class:{label}").color == color
 
@@ -1489,7 +1489,7 @@ def test_turn_jump_keeps_history_anchored_during_live_output() -> None:
             for i in range(30):
                 app.state.add_system(f"output {i}")
         _paint(app)
-        assert app.transcript_window.preview == [("ansigreen", "current"), ("", " › third")]
+        assert app.transcript_window.preview == [("#f18ab6", "current"), ("", " › third")]
         first, second, _ = app._transcript_document().turns
         app.transcript.jump_turn(-1)
         _paint(app)
@@ -1499,13 +1499,13 @@ def test_turn_jump_keeps_history_anchored_during_live_output() -> None:
         app.state.add_system("more output")
         _paint(app)
         assert app.transcript_window.vertical_scroll == second.end
-        assert app.transcript_window.preview == [("ansigreen", "1 before"), ("", " › second")]
+        assert app.transcript_window.preview == [("#f18ab6", "1 before"), ("", " › second")]
         app.transcript.jump_turn(-1)
         _paint(app)
         assert app.transcript_window.vertical_scroll == first.start
         app.transcript.scroll_transcript_to(first.end)
         _paint(app)
-        assert app.transcript_window.preview == [("ansigreen", "2 before"), ("", " › first")]
+        assert app.transcript_window.preview == [("#f18ab6", "2 before"), ("", " › first")]
 
     _with_painted_app("live-turn-history", scenario, lines=0)
 

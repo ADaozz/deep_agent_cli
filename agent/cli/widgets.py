@@ -24,6 +24,7 @@ from agent.cli.skills import SkillDraft
 from agent.cli.formatting import _truncate_cells
 from agent.cli.rendering import render_interaction_viewport
 from agent.cli.text_selection import TextSelection
+from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_ptk_style
 
 
 def interaction_render_key(
@@ -31,6 +32,8 @@ def interaction_render_key(
     width: int,
     height: int | None = None,
     offset: int = 0,
+    *,
+    theme_key: Any = None,
 ) -> tuple[Any, ...]:
     """Safe display-only cache key for InteractionController (never reads secrets)."""
     fields = getattr(controller, "fields", ())
@@ -55,6 +58,7 @@ def interaction_render_key(
         width,
         height,
         offset,
+        theme_key,
     )
 
 
@@ -66,17 +70,22 @@ def build_input_editor(
     editor: BufferControl,
     *,
     height: AnyDimension,
-    prompt_style: str = "",
+    prompt_style: str | Callable[[], str] = "",
     wrap_lines: bool = True,
     box_style: str = "class:editor",
     border_style: str | None = None,
 ) -> HSplit:
     pad_char = "─" if border_style else " "
     pad_style = border_style or box_style
+    prompt_text: Any = (
+        (lambda: [(prompt_style(), EDITOR_PROMPT)])
+        if callable(prompt_style)
+        else [(prompt_style, EDITOR_PROMPT)]
+    )
     return HSplit([
         Window(height=EDITOR_PADDING_LINES, char=pad_char, style=pad_style),
         VSplit([
-            Window(FormattedTextControl([(prompt_style, EDITOR_PROMPT)]),
+            Window(FormattedTextControl(prompt_text),
                    width=get_cwidth(EDITOR_PROMPT), style=box_style),
             Window(editor, height=height, wrap_lines=wrap_lines, dont_extend_height=True, style=box_style),
         ]),
@@ -181,9 +190,17 @@ class _ScrollableTextControl(FormattedTextControl):
 class _InteractionControl(_ScrollableTextControl):
     """A fixed heading and footer around a selection-following option list."""
 
-    def __init__(self, *args: Any, controller: Any, on_body_scroll: Any = None, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        controller: Any,
+        on_body_scroll: Any = None,
+        theme_provider: Callable[[], TuiTheme] | None = None,
+        **kwargs: Any,
+    ) -> None:
         self._controller = controller
         self._on_body_scroll = on_body_scroll
+        self._theme_provider = theme_provider
         self._option_offset = 0
         self._selection_context: Any = None
         self._render_cache: tuple[tuple[Any, ...], list[Any], int] | None = None
@@ -194,21 +211,22 @@ class _InteractionControl(_ScrollableTextControl):
         if controller is None:
             self._render_cache = None
             return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
+        theme = self._theme_provider() if self._theme_provider is not None else DEFAULT_THEME
         context = (controller, controller.index if controller else None, width)
         if context != self._selection_context:
             self._option_offset = 0
             self._selection_context = context
-        key = interaction_render_key(controller, width, height or 1, self._option_offset)
+        key = interaction_render_key(controller, width, height or 1, self._option_offset, theme_key=theme.key)
         cached = self._render_cache
         if cached is not None and cached[0] == key:
             lines = cached[1]
             self._option_offset = cached[2]
         else:
             rendered, self._option_offset = render_interaction_viewport(
-                controller, width, height or 1, self._option_offset,
+                controller, width, height or 1, self._option_offset, theme=theme,
             )
             lines = list(split_lines(to_formatted_text(ANSI(rendered))))
-            final_key = interaction_render_key(controller, width, height or 1, self._option_offset)
+            final_key = interaction_render_key(controller, width, height or 1, self._option_offset, theme_key=theme.key)
             self._render_cache = (final_key, lines, self._option_offset)
         return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
 
@@ -522,13 +540,14 @@ class _TranscriptWindow(Window):
 class _TurnTranscriptWindow(_TranscriptWindow):
     """Allocate a pinned prompt using the actual viewport size on each paint."""
 
-    def __init__(self, *args: Any, document: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, document: Any, theme_provider: Callable[[], TuiTheme] | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._document = document
+        self._theme_provider = theme_provider
         self.preview: list[tuple[str, str]] = []
         self._preview_window = Window(
             _ScrollableTextControl(lambda: self.preview, on_scroll=self._viewport.scroll_transcript),
-            style="bg:#303030 fg:#ffffff", wrap_lines=False,
+            style="class:pinned-turn", wrap_lines=False,
         )
 
     def write_to_screen(self, screen, mouse_handlers, write_position, parent_style, erase_bg, z_index):
@@ -558,7 +577,9 @@ class _TurnTranscriptWindow(_TranscriptWindow):
             summary, turns_before = pinned
             label = f"{turns_before} before" if turns_before else "current"
             line = _truncate_cells(f"{label} {EDITOR_PROMPT}{summary}", pos.width)
-            self.preview = [("ansigreen", line[:len(label)]), ("", line[len(label):])]
+            theme = self._theme_provider() if self._theme_provider is not None else DEFAULT_THEME
+            label_style = to_ptk_style(theme.tokens.pinned_turn_label)
+            self.preview = [(label_style, line[:len(label)]), ("", line[len(label):])]
             self._preview_window.write_to_screen(
                 screen, mouse_handlers, WritePosition(pos.xpos, pos.ypos, pos.width, 1),
                 parent_style, erase_bg, z_index,

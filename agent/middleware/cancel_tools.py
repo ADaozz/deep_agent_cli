@@ -14,9 +14,15 @@ from agent.runtime.control import RunController
 class ToolCancelMiddleware(AgentMiddleware):
     """Wrap each tool call with a cancel context bound to the active RunController."""
 
-    def __init__(self, controller: RunController) -> None:
+    def __init__(
+        self,
+        controller: RunController,
+        *,
+        is_committed: Callable[[str], bool] | None = None,
+    ) -> None:
         super().__init__()
         self._controller = controller
+        self._is_committed = is_committed
 
     @contextmanager
     def _tool_context(self, request: Any):
@@ -30,7 +36,10 @@ class ToolCancelMiddleware(AgentMiddleware):
             if callable(cancel):
                 ctx.register_callback(cancel)
         try:
-            if ctx.cancelled:
+            already_committed = bool(
+                tool_call_id and self._is_committed is not None and self._is_committed(tool_call_id)
+            )
+            if ctx.cancelled and not already_committed:
                 yield ToolMessage(
                     content="Cancelled by user.",
                     tool_call_id=tool_call_id or tool_name,

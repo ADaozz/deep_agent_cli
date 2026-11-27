@@ -28,12 +28,14 @@ class SlashCompleter(Completer):
         permission_modes: Callable[[], list[str]] | None = None,
         sandbox_modes: Callable[[], list[str]] | None = None,
         active_executions: Callable[[], list[dict[str, object]]] | None = None,
+        theme_entries: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.commands = commands
         self.model_profiles = model_profiles or (lambda: [])
         self.permission_modes = permission_modes or (lambda: [])
         self.sandbox_modes = sandbox_modes or (lambda: [])
         self.active_executions = active_executions or (lambda: [])
+        self.theme_entries = theme_entries or (lambda: [])
         self.accepted_text: str | None = None
         # Subcommand completions are not opened automatically while typing;
         # they activate only when explicitly requested via Tab for this command.
@@ -144,6 +146,10 @@ class SlashCompleter(Completer):
             ))
         elif name == "attachments":
             candidates.append(("cleanup", "Delete image files no longer referenced by any session"))
+        elif name == "theme":
+            candidates.extend(self.theme_entries())
+            candidates.append(("reload", "Reload custom theme templates from ~/.deep-agent/themes"))
+            candidates.append(("export", "Export current theme template to ~/.deep-agent/themes/<name>.yaml"))
         ranked = []
         for index, (value, description) in enumerate(candidates):
             rank = self._rank(value.lower(), arg.lower())

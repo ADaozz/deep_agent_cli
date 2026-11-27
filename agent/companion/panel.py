@@ -12,6 +12,7 @@ from rich.markdown import Markdown
 from rich.padding import Padding
 
 from agent.cli.formatting import _truncate_cells
+from agent.cli.theme import CompanionPalette, to_ptk_style, to_rich_style
 from agent.cli.viewport import RenderUnit, RenderedUnit, VirtualDocument, VirtualRenderer, render_rich_unit
 
 from agent.companion.chart import ACTIVITY_HEIGHT
@@ -25,6 +26,17 @@ from agent.companion.theme import (
     USER_BUBBLE,
 )
 from agent.execution.environment import detect_runtime_environment, host_distribution
+
+
+_DEFAULT_COMPANION_PALETTE = CompanionPalette(
+    background=BACKGROUND,
+    border=BORDER,
+    accent=ACCENT,
+    muted=MUTED,
+    text=TEXT,
+    lain_bubble=LAIN_BUBBLE,
+    user_bubble=USER_BUBBLE,
+)
 
 
 def geometry(columns: int, rows: int, *, editor_bottom_rows: int = 0) -> tuple[int, int]:
@@ -83,36 +95,48 @@ class ChatRows(Rows):
     parsing is cached across width changes.
     """
 
-    def __init__(self, companion):
+    def __init__(self, companion, *, theme_provider=None):
         super().__init__(self.visible_lines, self.scroll_lines)
         self.companion = companion
+        self._theme_provider = theme_provider
         self._renderer = VirtualRenderer(render_fn=self._rasterize_entry)
         self._units_key = None
         self._units: tuple[RenderUnit, ...] = ()
         self._sequences: tuple[int, ...] = ()
         self._last_doc: VirtualDocument | None = None
+        self._last_palette: CompanionPalette | None = None
         self.top = self.maximum = 0
 
+    def _palette(self) -> CompanionPalette:
+        return self._theme_provider() if self._theme_provider is not None else _DEFAULT_COMPANION_PALETTE
+
+    def invalidate_theme(self) -> None:
+        self._renderer.clear()
+        self._units_key = None
+        self._last_doc = None
+        self._last_palette = None
+
     @staticmethod
-    def _prepare_entry(stamp, speaker, message):
+    def _prepare_entry(stamp, speaker, message, palette: CompanionPalette = _DEFAULT_COMPANION_PALETTE):
         if speaker == "Status" or message is None:
-            return (stamp, speaker, message, None)
+            return (stamp, speaker, message, None, palette)
         user = speaker == "You"
-        bubble = USER_BUBBLE if user else LAIN_BUBBLE
-        renderable = Padding(Markdown(message), (0, 1), style=f"{TEXT} on {bubble}")
-        return (stamp, speaker, message, renderable)
+        bubble = palette.user_bubble if user else palette.lain_bubble
+        style = to_rich_style("", fg=palette.text, bg=bubble)
+        renderable = Padding(Markdown(message), (0, 1), style=style)
+        return (stamp, speaker, message, renderable, palette)
 
     @staticmethod
     def _rasterize_entry(prepared, width: int) -> RenderedUnit:
-        stamp, speaker, message, renderable = prepared
+        stamp, speaker, message, renderable, palette = prepared
         if speaker == "Status":
             text = "" if message is None else " ".join(message.split())
-            rows = ChatRows._wrap_muted(f"{stamp} | INFO     | {text}", width)
+            rows = ChatRows._wrap_muted(f"{stamp} | INFO     | {text}", width, muted=palette.muted)
             return RenderedUnit([], len(rows), tuple(rows))
         user = speaker == "You"
         name = {"You": "你", "Lain": "玲音"}.get(speaker, speaker)
         suffix = stamp if stamp.startswith("·") else f"· {stamp[:5]}"
-        label = [(ACCENT if speaker in ("You", "Lain") else MUTED, f"{name} {suffix}")]
+        label = [(palette.accent if speaker in ("You", "Lain") else palette.muted, f"{name} {suffix}")]
         rows = [aligned([], label, width) if user else label]
         if renderable is not None:
             unit = render_rich_unit(renderable, max(4, width))
@@ -124,9 +148,12 @@ class ChatRows(Rows):
             rows.extend(body)
         return RenderedUnit([], len(rows), tuple(rows))
 
-    def _build_units(self, preview):
+    def _build_units(self, preview, palette: CompanionPalette):
         c = self.companion
-        key = (c.session_generation, c.log_sequence, len(c.logs), preview)
+        if self._last_palette is not None and self._last_palette != palette:
+            self._renderer.clear()
+        self._last_palette = palette
+        key = (c.session_generation, c.log_sequence, len(c.logs), preview, palette)
         if key == self._units_key:
             return self._units, self._sequences
         units: list[RenderUnit] = []
@@ -136,8 +163,8 @@ class ChatRows(Rows):
             est = 1 if speaker == "Status" or message is None else max(2, message.count("\n") + 2)
             units.append(RenderUnit(
                 key=("log", c.session_generation, sequence),
-                fingerprint=(stamp, speaker, message),
-                prepare=lambda st=stamp, sp=speaker, msg=message: self._prepare_entry(st, sp, msg),
+                fingerprint=(stamp, speaker, message, palette),
+                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette: self._prepare_entry(st, sp, msg, pal),
                 layout=lambda model, _w: model,
                 estimated_lines=est,
                 meta=sequence,
@@ -149,8 +176,8 @@ class ChatRows(Rows):
             est = 1 if message is None else max(2, message.count("\n") + 2)
             units.append(RenderUnit(
                 key=("preview", c.session_generation, preview_seq),
-                fingerprint=(stamp, speaker, message),
-                prepare=lambda st=stamp, sp=speaker, msg=message: self._prepare_entry(st, sp, msg),
+                fingerprint=(stamp, speaker, message, palette),
+                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette: self._prepare_entry(st, sp, msg, pal),
                 layout=lambda model, _w: model,
                 estimated_lines=est,
                 meta=preview_seq,
@@ -163,14 +190,15 @@ class ChatRows(Rows):
 
     def visible_lines(self, width, height):
         c = self.companion
+        palette = self._palette()
         preview = c.chat_preview()
-        units, sequences = self._build_units(preview)
+        units, sequences = self._build_units(preview, palette)
         doc = self._renderer.build_document(units, width, lazy=True)
         self._last_doc = doc
         if not units:
             self.maximum = self.top = 0
             if height:
-                return [[(MUTED, _truncate_cells("Watching current session...", width))]]
+                return [[(palette.muted, _truncate_cells("Watching current session...", width))]]
             return []
 
         if c.anchor is None:
@@ -198,29 +226,29 @@ class ChatRows(Rows):
         return [list(doc.get_line(row)) for row in range(self.top, end)]
 
     @staticmethod
-    def _wrap_muted(text: str, width: int) -> list[list[tuple[str, str]]]:
+    def _wrap_muted(text: str, width: int, *, muted: str = MUTED) -> list[list[tuple[str, str]]]:
         """Plain muted lines for Status/log entries (no Markdown bubble)."""
         width = max(1, width)
         rows: list[list[tuple[str, str]]] = []
         for paragraph in text.splitlines() or [""]:
             if not paragraph:
-                rows.append([(MUTED, "")])
+                rows.append([(muted, "")])
                 continue
             line, used = [], 0
             for char in paragraph:
                 char_width = get_cwidth(char)
                 if line and used + char_width > width:
-                    rows.append([(MUTED, "".join(line))])
+                    rows.append([(muted, "".join(line))])
                     line, used = [], 0
                 line.append(char)
                 used += char_width
             if line:
-                rows.append([(MUTED, "".join(line))])
-        return rows or [[(MUTED, "")]]
+                rows.append([(muted, "".join(line))])
+        return rows or [[(muted, "")]]
 
     @staticmethod
-    def _message_rows(stamp, speaker, message, width):
-        prepared = ChatRows._prepare_entry(stamp, speaker, message)
+    def _message_rows(stamp, speaker, message, width, palette: CompanionPalette = _DEFAULT_COMPANION_PALETTE):
+        prepared = ChatRows._prepare_entry(stamp, speaker, message, palette)
         unit = ChatRows._rasterize_entry(prepared, width)
         return [list(unit.get_line(i)) for i in range(unit.line_count)]
 
@@ -237,9 +265,12 @@ class ChatRows(Rows):
         self.companion.invalidate()
 
 
-def build_panel(companion, git_summary, chart, editor, *, footer_rows):
+def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_provider=None):
+    def pal() -> CompanionPalette:
+        return theme_provider() if theme_provider is not None else _DEFAULT_COMPANION_PALETTE
+
     def status(w, h):
-        return [[(ACCENT, companion.behavior.upper())]]
+        return [[(pal().accent, companion.behavior.upper())]]
 
     def resource_width(index):
         # Three one-cell dividers, with one cell of padding on either side.
@@ -251,8 +282,10 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
         # CPU, GPU, the first divider and the three spaces before the second divider.
         return resource_width(0) + resource_width(1) + 4
 
-    def resource(index, name, color):
+    def resource(index, name):
         def draw(w, h):
+            p = pal()
+            color = p.accent
             value = companion.metrics[index]
             capacity = max(0, w - 2)
             filled = (
@@ -263,23 +296,25 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
             bar = "[" + "█" * filled + "░" * (capacity - filled) + "]"
             percent = "N/A" if value is None else f"{value}%"
             if w < 8:
-                return [[(color, name)], [(TEXT, percent)]]
-            return [aligned([(color, name)], [(TEXT, percent)], w), [(color, bar)]]
+                return [[(color, name)], [(p.text, percent)]]
+            return [aligned([(color, name)], [(p.text, percent)], w), [(color, bar)]]
 
         return Window(Rows(draw), width=lambda: resource_width(index))
 
     def git(w, h):
+        p = pal()
         g = git_summary()
         detail = g.label().removeprefix("⎇ ") or "No repository"
         if g.available and get_cwidth(detail) > w:
             branch, _, state = detail.rpartition(" · ")
             room = w - get_cwidth(state) - 3
             detail = f"{_truncate_cells(branch, room)} · {state}" if room > 0 else state
-        return [[(ACCENT, "GIT")], [(MUTED if g.error else TEXT, _truncate_cells(detail, w))]]
+        return [[(p.accent, "GIT")], [(p.muted if g.error else p.text, _truncate_cells(detail, w))]]
 
     def service_rows(w, h):
+        p = pal()
         items = companion.services
-        lines = [[(ACCENT, "SERVICES")], [(TEXT, f"{len(items)} running")]]
+        lines = [[(p.accent, "SERVICES")], [(p.text, f"{len(items)} running")]]
         for row in items[:max(0, h - 2)]:
             pid = f"{'ns:' if row.sandbox else 'PID '}{row.pid}"
             ports = "".join(f" :{port}" for port in row.ports)
@@ -287,11 +322,11 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
                 pid = str(row.pid)
             detail = _truncate_cells(pid + ports, w - 2)
             label = _truncate_cells(row.name, w - get_cwidth(detail) - 1)
-            lines.append(aligned([(TEXT, label)], [(MUTED, detail)], w))
+            lines.append(aligned([(p.text, label)], [(p.muted, detail)], w))
         return lines
 
     def separator():
-        return Window(width=1, char="│", style=BORDER)
+        return Window(width=1, char="│", style=lambda: pal().border)
 
     workspace = VSplit(
         [
@@ -304,15 +339,14 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
     )
 
     def chat_header(w, h):
-        return [[(ACCENT, "Talk TO Lain")]]
+        return [[(pal().accent, "Talk TO Lain")]]
 
     runtime = detect_runtime_environment()
     distribution = host_distribution()
     suffix = f" · {distribution}" if distribution else ""
-    title = [(ACCENT, "Companion Agent"), (TEXT, " [ Lain Iwakura ]")]
     time_placeholder = "0000-00-00 00:00:00"
     full_header_width = (
-        sum(get_cwidth(text) for _, text in title) + 1
+        get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
         + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
     )
 
@@ -320,20 +354,22 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
         return 2 if distribution and companion.geometry()[0] < full_header_width else 1
 
     def header(w, h):
+        p = pal()
+        title = [(p.accent, "Companion Agent"), (p.text, " [ Lain Iwakura ]")]
         now = datetime.now(companion.timezone).strftime("%Y-%m-%d %H:%M:%S")
         context = f"{now} · {runtime}"
         if w >= full_header_width:
-            return [aligned(title, [(MUTED, context + suffix)], w)]
+            return [aligned(title, [(p.muted, context + suffix)], w)]
         rows = []
-        for heading in (title, [(ACCENT, "Lain Iwakura")], [(ACCENT, "Lain")]):
+        for heading in (title, [(p.accent, "Lain Iwakura")], [(p.accent, "Lain")]):
             if sum(get_cwidth(text) for _, text in heading) + 1 + get_cwidth(context) <= w:
-                rows.append(aligned(heading, [(MUTED, context)], w))
+                rows.append(aligned(heading, [(p.muted, context)], w))
                 break
         else:
             short_runtime = "容器" if runtime == "container" else runtime
-            rows.append(aligned([(ACCENT, "Lain")], [(MUTED, f"{now}·{short_runtime}")], w))
+            rows.append(aligned([(p.accent, "Lain")], [(p.muted, f"{now}·{short_runtime}")], w))
         if distribution:
-            rows.append(aligned([], [(MUTED, _truncate_cells(distribution, w))], w))
+            rows.append(aligned([], [(p.muted, _truncate_cells(distribution, w))], w))
         return rows
 
     def heatmap_rows(w, h):
@@ -342,42 +378,53 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows):
     def heatmap_height():
         return len(chart.draw(companion.geometry()[0], ACTIVITY_HEIGHT))
 
+    def portrait_frame():
+        accent = pal().accent
+        return FormattedText([
+            (accent if style == ACCENT else style, text)
+            for style, text in companion.frame
+        ])
+
+    chat_rows = ChatRows(companion, theme_provider=theme_provider)
+
     content = HSplit(
         [
             Window(Rows(header), height=header_height),
-            rule(ACCENT),
+            rule(lambda: pal().accent),
             Window(
-                FormattedTextControl(lambda: FormattedText(companion.frame)),
+                FormattedTextControl(portrait_frame),
                 height=lambda: companion.geometry()[1],
             ),
             Window(Rows(status), height=1, align=WindowAlign.CENTER),
-            rule(ACCENT),
+            rule(lambda: pal().accent),
             VSplit(
                 [
-                    resource(0, "CPU", ACCENT),
+                    resource(0, "CPU"),
                     separator(),
-                    resource(1, "GPU", ACCENT),
+                    resource(1, "GPU"),
                     separator(),
-                    resource(2, "RAM", ACCENT),
+                    resource(2, "RAM"),
                     separator(),
-                    resource(3, "DISK", ACCENT),
+                    resource(3, "DISK"),
                 ],
                 height=2,
                 padding=1,
             ),
-            rule(ACCENT),
+            rule(lambda: pal().accent),
             workspace,
-            rule(ACCENT),
+            rule(lambda: pal().accent),
             Window(Rows(heatmap_rows), height=heatmap_height),
-            rule(ACCENT),
+            rule(lambda: pal().accent),
             Window(Rows(chat_header), height=1),
-            Window(ChatRows(companion)),
+            Window(chat_rows),
             editor,
             Window(height=footer_rows),
         ]
     )
-    return VSplit(
+    pane = VSplit(
         [Window(width=2), content, Window(width=2)],
         width=lambda: companion.geometry()[0] + 4,
-        style=f"bg:{BACKGROUND} {TEXT}",
+        style=lambda: to_ptk_style("", bg=pal().background, fg=pal().text),
     )
+    pane.chat_rows = chat_rows  # type: ignore[attr-defined]
+    return pane

@@ -78,7 +78,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 文件工具由 `WorkspaceFilesystemMiddleware` 提供。它用相同中间件名称替换上游的 `FilesystemMiddleware`，修正 Composite Backend 的执行能力判断，使单独注册的 `execute` 仍对模型可见。注册给模型的文件工具只有 `ls`、`read`、`write`、`edit` 和 `delete`，不包含 `grep` 或 `glob`。
 
-`ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地中文版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；`write` / `edit` / `delete` 明确同一 `file_path` 不可同轮并发、不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
+`ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；同轮响应中指向同一 `file_path` 的多个 `edit` 自动合并为单次原子修改（按调用顺序在内存中合并应用，全成功才单次落盘，任一失败则零写盘回滚），而 `write` / `delete` 或与 `edit` 混合的同路径并发仍禁止，不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
 
 Harness Profile 禁用上游自动插入的 general-purpose 子 Agent。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。Todo 工具及配套状态、事件、Plan 展示已移除，没有 `write_todos`。
 
@@ -148,6 +148,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 
 | 中间件 | 控制位置与作用 |
 |---|---|
+| `EditBatchPlanMiddleware` | 最外层（审批之后）识别同批次纯 `edit` 同文件调用并登记原子合并计划 |
 | `RuntimeConfigGateMiddleware` | 下一次模型调用前处理待生效的模型/权限切换 |
 | `PauseGateMiddleware` | 下一次模型调用前响应暂停 |
 | `RecoveryContextMiddleware` | 异常恢复后的首次模型请求附加说明，不写入 checkpoint |

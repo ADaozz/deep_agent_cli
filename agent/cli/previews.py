@@ -20,6 +20,7 @@ from typing import Any, Literal
 
 from agent.cli.state import ToolBlock
 from agent.cli.highlighting import code_renderer
+from agent.cli.theme import ActionCategory
 from agent.subagents.notifications import is_background_launch, is_task_tool
 from agent.execution.mutations import FileMutationOperation
 from agent.cli.display import DEFAULT_UI_DISPLAY_LIMITS, UiDisplayLimits
@@ -77,6 +78,21 @@ class ToolPreview:
     expanded_lines: tuple[PreviewLine, ...] = ()
     # Sanitized body. None keeps ToolBlock.output.
     display_output: str | None = None
+    # Leading action verb substring & semantic category for themed verb coloring.
+    action_label: str = ""
+    action_category: ActionCategory = "agent"
+
+
+def split_action_heading(heading: str, action_label: str = "") -> tuple[str, str]:
+    """Split a tool card heading into ``(action_verb, rest)`` without altering plain text."""
+    if not heading:
+        return "", ""
+    if action_label and heading.startswith(action_label):
+        rest = heading[len(action_label):]
+        if not rest or rest.startswith(" ") or rest.startswith("·"):
+            return action_label, rest
+    head, sep, tail = heading.partition(" ")
+    return head, f"{sep}{tail}" if sep else ""
 
 
 @dataclass(frozen=True)
@@ -459,6 +475,7 @@ def file_tool_preview(mutation: FileMutationPreview) -> ToolPreview:
     verb = {"create": "Created", "modify": "Edited", "overwrite": "Wrote", "delete": "Deleted"}[mutation.operation]
     multi = len(mutation.paths) > 1
     target = f"{len(mutation.paths)} files" if multi else mutation.path
+    category: ActionCategory = "delete" if mutation.operation == "delete" else "mutation"
     return ToolPreview(
         kind="file_mutation", verb=verb, target=target,
         title=f"{verb} {target}".strip(),
@@ -466,6 +483,8 @@ def file_tool_preview(mutation: FileMutationPreview) -> ToolPreview:
         lines=mutation.compact_lines,
         group="mutation", action="expand", file_mutation=mutation,
         syntax=None if multi else code_renderer.syntax_for_path(mutation.path),
+        action_label=verb,
+        action_category=category,
     )
 
 
@@ -710,6 +729,65 @@ def normalize_command_execution(block: ToolBlock) -> CommandExecutionPreview:
     )
 
 
+def _phrase_parts(
+    block: ToolBlock, *, success: bool, target: str | None = None,
+) -> tuple[str, str, ActionCategory]:
+    """Return ``(title, action_label, action_category)`` for a tool card."""
+    name = block.name
+    operand = target if target else _operand(block.arguments)
+
+    def labeled(verb: str, category: ActionCategory, value: str = operand) -> tuple[str, str, ActionCategory]:
+        return f"{verb} {value}".strip(), verb, category
+
+    if name == "ls":
+        return labeled("Listed" if success else "Listing", "explore")
+    if name == "read":
+        return labeled("Read" if success else "Reading", "explore")
+    if name == "write":
+        return labeled("write" if success else "Writing", "mutation")
+    if name == "edit":
+        return labeled("Edited" if success else "Editing", "mutation")
+    if name == "delete":
+        return labeled("Deleted" if success else "Deleting", "delete")
+    if name == "web_search":
+        quoted = operand or f'"{str(block.arguments.get("query") or "…").replace(chr(10), " ")[:80]}"'
+        return labeled("Searched Web" if success else "Searching Web", "web_mcp", quoted)
+    if name == "web_fetch":
+        url = operand or str(block.arguments.get("url") or "…").replace("\n", " ")[:100]
+        return labeled("Fetched" if success else "Fetching", "web_mcp", url)
+    if name == "request_human_input":
+        question = operand or str(block.arguments.get("question") or "input required").replace("\n", " ")[:100]
+        return labeled("Asked" if success else "Asking", "agent", question)
+    if name == "mcp_list":
+        label = "Listed MCP Servers" if success else "Listing MCP Servers"
+        return label, label, "explore"
+    if name == "mcp_add":
+        server = str(block.arguments.get("name") or "").strip()
+        verb = "Added MCP Server" if success else "Adding MCP Server"
+        return f"{verb} {server}".strip(), verb, "web_mcp"
+    if name == "mcp_remove":
+        server = str(block.arguments.get("name") or "").strip()
+        verb = "Removed MCP Server" if success else "Removing MCP Server"
+        return f"{verb} {server}".strip(), verb, "delete"
+    if name == "compact_conversation":
+        verb = "Compacted" if success else "Compacting"
+        return f"{verb} conversation", verb, "agent"
+    if name == "read_task":
+        run_id = str(block.arguments.get("run_id") or "").strip()
+        return labeled("Read Task" if success else "Reading Task", "explore", run_id)
+    if name == "cancel_task":
+        run_id = str(block.arguments.get("run_id") or "").strip()
+        return labeled("Requested Task Cancellation" if success else "Cancelling Task", "agent", run_id)
+    from agent.mcp.names import is_external_mcp_tool
+
+    if is_external_mcp_tool(name):
+        mcp_title = _mcp_titles(block)
+        mcp_label = "MCP" if mcp_title.startswith("MCP · ") else mcp_title
+        return mcp_title, mcp_label, "web_mcp"
+    title, verb, category = labeled(name, "agent")
+    return title or name, verb, category
+
+
 def _phrase(block: ToolBlock, *, success: bool, target: str | None = None) -> str:
     """Present participle, or the past form after a successful result.
 
@@ -717,52 +795,7 @@ def _phrase(block: ToolBlock, *, success: bool, target: str | None = None) -> st
     that path. Unknown names stay the registered name. A finished write
     without ``artifact.operation`` stays the neutral ``write`` label.
     """
-    name = block.name
-    operand = target if target else _operand(block.arguments)
-
-    def labeled(verb: str, value: str = operand) -> str:
-        return f"{verb} {value}".strip()
-
-    if name == "ls":
-        return labeled("Listed" if success else "Listing")
-    if name == "read":
-        return labeled("Read" if success else "Reading")
-    if name == "write":
-        return labeled("write" if success else "Writing")
-    if name == "edit":
-        return labeled("Edited" if success else "Editing")
-    if name == "delete":
-        return labeled("Deleted" if success else "Deleting")
-    if name == "web_search":
-        quoted = operand or f'"{str(block.arguments.get("query") or "…").replace(chr(10), " ")[:80]}"'
-        return labeled("Searched Web" if success else "Searching Web", quoted)
-    if name == "web_fetch":
-        url = operand or str(block.arguments.get("url") or "…").replace("\n", " ")[:100]
-        return labeled("Fetched" if success else "Fetching", url)
-    if name == "request_human_input":
-        question = operand or str(block.arguments.get("question") or "input required").replace("\n", " ")[:100]
-        return labeled("Asked" if success else "Asking", question)
-    if name == "mcp_list":
-        return "Listed MCP Servers" if success else "Listing MCP Servers"
-    if name == "mcp_add":
-        server = str(block.arguments.get("name") or "").strip()
-        return labeled("Added" if success else "Adding", f"MCP Server {server}".strip())
-    if name == "mcp_remove":
-        server = str(block.arguments.get("name") or "").strip()
-        return labeled("Removed" if success else "Removing", f"MCP Server {server}".strip())
-    if name == "compact_conversation":
-        return "Compacted conversation" if success else "Compacting conversation"
-    if name == "read_task":
-        run_id = str(block.arguments.get("run_id") or "").strip()
-        return labeled("Read Task" if success else "Reading Task", run_id)
-    if name == "cancel_task":
-        run_id = str(block.arguments.get("run_id") or "").strip()
-        return labeled("Requested Task Cancellation" if success else "Cancelling Task", run_id)
-    from agent.mcp.names import is_external_mcp_tool
-
-    if is_external_mcp_tool(name):
-        return _mcp_titles(block)
-    return labeled(name) or name
+    return _phrase_parts(block, success=success, target=target)[0]
 
 
 def _failure_heading(phrase: str, *, exit_code: object = None) -> str:
@@ -771,6 +804,24 @@ def _failure_heading(phrase: str, *, exit_code: object = None) -> str:
     head = f"Failed (exit {code})" if code is not None else "Failed"
     text = str(phrase or "").strip()
     return f"{head} {text}".strip() if text else head
+
+
+def _command_action(execution: CommandExecutionPreview) -> tuple[str, ActionCategory]:
+    status = execution.status
+    if status in {"running", "waiting", "interrupted"}:
+        return "Running", "command"
+    if status == "succeeded":
+        return "Ran", "command"
+    if status == "failed":
+        code = execution.exit_code if type(execution.exit_code) is int else None
+        return (f"Failed (exit {code})" if code is not None else "Failed"), "error"
+    if status == "timeout":
+        return "Timed out", "error"
+    if status == "cancelled":
+        return "Cancelled", "error"
+    if status == "spawn_error":
+        return "Failed to start", "error"
+    return "Running", "command"
 
 
 def _command_title(execution: CommandExecutionPreview) -> str:
@@ -801,20 +852,26 @@ def _finalize_title(block: ToolBlock, preview: ToolPreview) -> ToolPreview:
     if preview.title:
         return preview
     success = block.status == "completed" and not block.is_error
+    title, action_label, action_category = _phrase_parts(block, success=success, target=preview.target)
     return replace(
         preview,
-        title=_phrase(block, success=success, target=preview.target),
+        title=title,
+        action_label=preview.action_label or action_label,
+        action_category=preview.action_category if preview.action_label else action_category,
         omit_status_suffix=block.name == "request_human_input" and block.status == "waiting",
     )
 
 
 def build_execute_preview(block: ToolBlock) -> ToolPreview:
     execution = normalize_command_execution(block)
+    action_label, action_category = _command_action(execution)
     return ToolPreview(
         kind="execute", verb="execute", target=execution.command,
         title=_command_title(execution),
         summary=f"execute {execution.command}",
         group="command", action="expand", command_execution=execution,
+        action_label=action_label,
+        action_category=action_category,
     )
 
 
@@ -981,6 +1038,8 @@ def build_mcp_preview(block: ToolBlock) -> ToolPreview:
         display_output=mcp_display_text(block.output),
         group="other",
         action="expand",
+        action_label="MCP" if target.startswith("MCP · ") else target,
+        action_category="web_mcp",
     )
 
 
@@ -1003,6 +1062,8 @@ def build_task_preview(block: ToolBlock) -> ToolPreview:
         kind="task", verb="SubAgent", target=description,
         detail=detail,
         summary=f"SubAgent · {compact}", action="expand",
+        action_label="Running SubAgent" if block.status == "running" else "SubAgent",
+        action_category="agent",
     )
 
 
@@ -1076,8 +1137,11 @@ def build_failure_preview(block: ToolBlock, *, limits: UiDisplayLimits = DEFAULT
     """Uniform preview for failed tools: real exit code + compact error output."""
     base = _build_base_preview(block, limits=limits)
     group = tool_group(block.name)
-    phrase = _phrase(block, success=False, target=base.target)
+    phrase, base_action, _ = _phrase_parts(block, success=False, target=base.target)
     output = block.output if base.display_output is None else base.display_output
+    code = block.exit_code if type(block.exit_code) is int else None
+    head = f"Failed (exit {code})" if code is not None else "Failed"
+    action_label = f"{head} {base_action}".strip() if base_action else head
     return ToolPreview(
         kind="failure",
         verb="Failed",
@@ -1091,6 +1155,8 @@ def build_failure_preview(block: ToolBlock, *, limits: UiDisplayLimits = DEFAULT
         collapsed_lines=base.collapsed_lines,
         expanded_lines=base.expanded_lines,
         display_output=base.display_output,
+        action_label=action_label,
+        action_category="error",
     )
 
 

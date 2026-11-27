@@ -28,6 +28,7 @@ companion:
   rpc_timeout_seconds: 3
   question_timeout_seconds: 60
   source_read_lines: 50
+  follow_theme: true
   gifs:
     idle: companion/gifs/lain_idle.gif
 ```
@@ -37,6 +38,7 @@ companion:
 - `chat_prompt` 定义聊天、回答项目问题和按用户要求复盘时的行为；内置约定可用 `inspect_current_session` 核对工具明细。[`chat.md`](../agent/companion/chat.md)
 - `rpc_timeout_seconds` 限制一次宿主只读查询。`question_timeout_seconds` 限制一轮问答。单次模型 HTTP 超时为 15 秒，源码搜索的扫描预算为 1.5 秒。
 - `source_read_lines` 设置源码读取的默认行数和单次行数上限，默认 50，可设为 1–200。工具可以请求更少的行数，返回内容也受字符数限制。
+- `follow_theme` 控制右侧栏是否跟随 `/theme` 主主题切换（默认 `true`）；设为 `false` 可锁定经典 Lain 紫粉配色。
 - `gifs` 独立配置 `idle`、`observing`、`curious`、`focused`、`concerned` 和 `relieved` 的动画。
 
 省略配置项会使用默认值。提示词和动画路径也可设为 `null` 以使用内置文件。侧栏交互、Markdown 渲染与诊断数据边界见 [终端界面 · Lain Companion](tui.md#lain-companion) 和 [Lain Companion](companion.md)。
@@ -406,7 +408,22 @@ ui:
 | `explore_preview_items` | `5` | 合并的“Explored N items”保留的最后几项 |
 | `explore_failure_items` | `3` | 探索摘要中额外列出的最近失败项数 |
 | `editor_max_lines` | `5` | 输入框最多显示 5 行，可配置更小值；实际还不超过终端高度的三分之一 |
-| `completion_menu_lines` | `8` | 命令补全菜单最大行数 |
+| `completion_menu_lines` | `8` | 内联命令补全列表最大可见候选条数（不含底部剩余计数行） |
+| `theme` | `lain-violet` | 默认启动配色主题（默认 `lain-violet`，另内置 `classic`、`tokyo-night`、`terminal`，或 `~/.deep-agent/themes/` 下的自定义模板名）；在 TUI 内通过 `/theme` 切换时会持久化到独立的 `ui_state.json`，不覆盖手写的 `config.yaml` |
+
+### 自定义主题模板（`~/.deep-agent/themes/`）
+
+可在 `paths.config_dir/themes/`（默认 `~/.deep-agent/themes/`）放置 `.yaml` / `.yml` / `.json` 主题模板，支持 `extends` 继承任意内置或自定义主题后仅覆写少量色值，也可先执行 `/theme export <名称>` 导出完整模板修改后运行 `/theme reload` 热重载生效：
+
+```yaml
+name: my-violet
+label: "My Violet"
+extends: lain-violet
+palette:
+  accent: "#ff85c0"
+tokens:
+  action_command: "bold #ffd166"
+```
 
 每次模型请求都会在系统提示词中动态附加当前用户日期（`yyyy-mm-dd`）和 `ui.timezone` 时区名称，主 Agent 和 SubAgent 均生效。日期按配置的时区计算，长会话跨天后会在下一次模型请求时更新，无需重建 Agent。时区配置修改后需重启 CLI。
 

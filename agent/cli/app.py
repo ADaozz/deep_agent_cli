@@ -41,7 +41,7 @@ from prompt_toolkit.layout.containers import WindowAlign
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.processors import PasswordProcessor
-from prompt_toolkit.styles import Style
+from prompt_toolkit.styles import DynamicStyle, Style
 from prompt_toolkit.utils import get_cwidth
 from langgraph.checkpoint.sqlite import SqliteSaver
 
@@ -49,8 +49,6 @@ from agent.companion.chart import ActivityHeatmap
 from agent.companion.controller import Companion
 from agent.companion.diagnostic_io import readonly_database
 from agent.companion.session_inspector import build_session_inspector
-from agent.companion.theme import ACCENT as COMPANION_ACCENT
-from agent.companion.theme import BORDER as COMPANION_BORDER
 from agent.companion.panel import build_panel, geometry
 from agent.sessions.reader import read_transcript
 from agent.cli.widgets import (
@@ -89,6 +87,8 @@ from agent.cli.skill_selection import SkillSelection
 from agent.cli.context_compaction import ContextCompaction
 from agent.cli.view_state import DialogState, InputDrafts, RunPresentation
 from agent.cli.model_selection import ModelSelection
+from agent.cli.theme import CompanionPalette, DEFAULT_THEME, ThemeRegistry, TuiTheme
+from agent.cli.theme_selection import ThemeSelection
 from agent.cli.access_selection import AccessSelection
 from agent.cli.run_dispatch import RunDispatch
 from agent.cli.interaction_flow import InteractionFlow
@@ -219,7 +219,14 @@ class CliApplication:
         self._interaction_height_cache: tuple[tuple[Any, ...], int] | None = None
         timezone_name = runner.settings.ui_timezone if runner.settings is not None else DEFAULT_UI_TIMEZONE
         display_limits = runner.settings.ui_display_limits if runner.settings is not None else DEFAULT_UI_DISPLAY_LIMITS
-        self._renderer = TranscriptRenderer(ZoneInfo(timezone_name), limits=display_limits, show_header=False)
+        self._config_theme_default = runner.settings.ui_theme if runner.settings is not None else None
+        self._companion_follow_theme = runner.settings.companion.follow_theme if runner.settings is not None else True
+        self.theme_registry = ThemeRegistry(config_dir)
+        self.theme, theme_notices = self.theme_registry.resolve_startup_theme(self._config_theme_default)
+        self._ptk_style_cache: tuple[Any, CompanionPalette, Style] | None = None
+        self._renderer = TranscriptRenderer(
+            ZoneInfo(timezone_name), limits=display_limits, show_header=False, theme=self.theme,
+        )
         self._git = GitProbe(self._workspace())
         self._git_summary = self._git.summary
         self._git_task: asyncio.Task[None] | None = None
@@ -250,6 +257,7 @@ class CliApplication:
             permission_modes=lambda: ["ask"] + (["auto"] if self.runner.auto_available() else []) + (["allow"] if self.access_selection._allow_available() else []),
             sandbox_modes=lambda: ["restricted", "full-access", "mounts"],
             active_executions=self.runner.list_active_executions,
+            theme_entries=lambda: [(item.name, f"{item.label} · {item.description}") for item in self.theme_registry.list_themes()],
         )
         self.buffer = Buffer(
             multiline=True,
@@ -273,6 +281,15 @@ class CliApplication:
             run_events=lambda: self.run_events,
             runner=self.runner,
             sessions=lambda: self.sessions,
+            set_status=lambda *args, **kwargs: self.set_status(*args, **kwargs),
+            state=self.state,
+            invalidate=lambda: self.application.invalidate(),
+        )
+        self.theme_selection = ThemeSelection(
+            dialogs=self.dialogs,
+            registry=self.theme_registry,
+            current_theme=lambda: self.theme,
+            apply_theme=self.apply_theme,
             set_status=lambda *args, **kwargs: self.set_status(*args, **kwargs),
             state=self.state,
             invalidate=lambda: self.application.invalidate(),
@@ -360,6 +377,7 @@ class CliApplication:
             dialogs=self.dialogs,
             drafts=self.drafts,
             model_selection=lambda: self.model_selection,
+            theme_selection=lambda: self.theme_selection,
             run_dispatch=lambda: self.run_dispatch,
             runner=self.runner,
             sessions=lambda: self.sessions,
@@ -410,6 +428,7 @@ class CliApplication:
             on_body_scroll=self._scroll_interaction_body,
             controller=lambda: self.dialogs.current,
             on_select_outside=self.transcript._select_below_transcript,
+            theme_provider=lambda: self.theme,
         )
         self.attachment_control = _ScrollableTextControl(
             text=self._attachment_text, focusable=False, on_scroll=self.transcript.scroll_transcript,
@@ -499,12 +518,12 @@ class CliApplication:
                 self._interaction_height_cache = None
                 return Dimension(min=3)
             width = self._width()
-            key = interaction_render_key(controller, width)
+            key = interaction_render_key(controller, width, theme_key=self.theme.key)
             cached = self._interaction_height_cache
             if cached is not None and cached[0] == key:
                 lines = cached[1]
             else:
-                unit = render_rich_unit(controller.render(), width)
+                unit = render_rich_unit(controller.render(theme=self.theme), width)
                 lines = unit.line_count if unit.line_count else 3
                 self._interaction_height_cache = (key, lines)
             try:
@@ -524,6 +543,7 @@ class CliApplication:
             always_hide_cursor=True,
             viewport=self.transcript,
             document=self._transcript_document,
+            theme_provider=lambda: self.theme,
         )
         self.interaction_divider_window = Window(height=1, char="─", style="class:interaction-divider")
         self.interaction_bottom_divider_window = Window(height=1, char="─", style="class:interaction-divider")
@@ -640,15 +660,26 @@ class CliApplication:
         visible = Condition(lambda: bool(self._companion_geometry()[0]))
         self.lain_buffer = Buffer(multiline=False)
         self.lain_editor = BufferControl(buffer=self.lain_buffer, focus_on_click=True)
-        chart = ActivityHeatmap(self.companion, self._checkpoint_tool_artifacts)
-        sidebar = _SelectablePane(
-            build_panel(
-                self.companion,
-                lambda: self._git_summary,
-                chart,
-                build_input_editor(self.lain_editor, height=1, prompt_style=COMPANION_ACCENT, wrap_lines=False),
-                footer_rows=FOOTER_LINES,
+        self._companion_chart = ActivityHeatmap(
+            self.companion,
+            self._checkpoint_tool_artifacts,
+            theme_provider=self._companion_palette,
+        )
+        self._companion_panel = build_panel(
+            self.companion,
+            lambda: self._git_summary,
+            self._companion_chart,
+            build_input_editor(
+                self.lain_editor,
+                height=1,
+                prompt_style=lambda: self._companion_palette().accent,
+                wrap_lines=False,
             ),
+            footer_rows=FOOTER_LINES,
+            theme_provider=self._companion_palette,
+        )
+        sidebar = _SelectablePane(
+            self._companion_panel,
             copy_selection=self._queue_clipboard_copy,
             invalidate=lambda: self.application.invalidate(),
             selection_scope=lambda: self.companion.session_generation,
@@ -687,50 +718,24 @@ class CliApplication:
                 app.layout.focus(self.editor_control)
             if app.layout.current_control is self.lain_editor and not available():
                 app.layout.focus(self.editor_control)
-        title = FormattedText([("#00d7e6 bold", "DeepAgentCLI"),
-                               ("#777777", f" v{package_version()}  terminal coding agent")])
+        title = FormattedText([("class:title-brand", "DeepAgentCLI"),
+                               ("class:title-version", f" v{package_version()}  terminal coding agent")])
         title_bar = HSplit([Window(FormattedTextControl(title), height=1),
-                            Window(height=1, char="─", style="#505050")])
+                            Window(height=1, char="─", style="class:title-divider")])
         # A short approval needs room for its heading, selection and keyboard hints.
         show_title = Condition(lambda: self.dialogs.current is None or self.application.output.get_size().rows >= 20)
         root = HSplit([
             ConditionalContainer(title_bar, show_title),
-            VSplit([left, ConditionalContainer(Window(width=1, char="│", style=COMPANION_BORDER), visible),
+            VSplit([left, ConditionalContainer(Window(width=1, char="│", style=lambda: self._companion_palette().border), visible),
                     ConditionalContainer(sidebar, visible)]),
-        ], style="bg:#08090b #d0d0d0")
+        ], style="class:app-canvas")
         self.application: Application[None] = CoalescedApplication(
             layout=Layout(root, focused_element=self.editor_control),
             key_bindings=merge_key_bindings([self.bindings, companion_keys]),
             before_render=restore_focus,
             full_screen=True,
             mouse_support=Condition(lambda: not self._exiting),
-            style=Style.from_dict({
-                "editor": "bg:#303030 #ffffff",
-                "secret-editor": "bg:#262112 #ffffff",
-                "secret-editor-border": "ansiyellow",
-                "secret-editor-prompt": "ansiyellow bold",
-                "pasted-content": "bg:#245c38 #e8ffe8",
-                "skill-block": "bg:#254b70 #e8f4ff bold",
-                "transcript-selection": "bg:#264f78 #ffffff noreverse",
-                "footer": "#858585",
-                "footer-workspace": "ansigreen",
-                "footer-resume-id": "ansicyan",
-                "footer-model": "ansiyellow",
-                "status": "ansicyan bold",
-                "status-message": "#aaaaaa nobold",
-                "interaction": "#d0d0d0",
-                "attachments": "#72d5e8",
-                "back-to-bottom": "bg:#163a5f #d7edff",
-                "process-input-banner": "bg:#183a2c #b8ffda bold",
-                "interaction-divider": "#3b82f6",
-                "completion-inline": "",
-                "completion-selected-marker": "#00d7e6 bold",
-                "completion-selected-name": "#00d7e6 bold",
-                "completion-selected-meta": "#d0d0d0",
-                "completion-name": "#d0d0d0",
-                "completion-meta": "#777777",
-                "completion-more": "#777777",
-            }),
+            style=DynamicStyle(self._effective_ptk_style),
             input=input,
             output=output,
             auto_refresh_interval=self._auto_refresh_interval,
@@ -741,8 +746,45 @@ class CliApplication:
             self.state.add_system(self.keymap.warning, error=True)
         if self._working_messages.config.warning:
             self.state.add_system(self._working_messages.config.warning, error=True)
+        for notice in theme_notices:
+            self.state.add_system(notice, error=True)
         if self.runner.on_event is None:
             self.runner.on_event = self._on_event_thread
+
+    def _companion_palette(self) -> CompanionPalette:
+        return self.theme.companion if self._companion_follow_theme else DEFAULT_THEME.companion
+
+    def _effective_ptk_style(self) -> Style:
+        companion = self._companion_palette()
+        cached = self._ptk_style_cache
+        if cached is not None and cached[0] == self.theme.key and cached[1] == companion:
+            return cached[2]
+        built = self.theme.ptk_style(companion=companion)
+        self._ptk_style_cache = (self.theme.key, companion, built)
+        return built
+
+    def apply_theme(self, theme: TuiTheme | str, *, persist: bool = False) -> TuiTheme:
+        """Apply a theme live across Chrome, Transcript, Interactions, Syntax, and Companion."""
+        if isinstance(theme, str):
+            resolved, warning = self.theme_registry.resolve(theme)
+            if warning:
+                self.state.add_system(warning, error=True)
+        else:
+            resolved = theme
+        self.theme = resolved
+        self._ptk_style_cache = None
+        self._renderer.set_theme(resolved)
+        self._interaction_height_cache = None
+        self._queue_preview_cache = None
+        self._companion_chart.invalidate_theme()
+        if hasattr(self._companion_panel, "chat_rows"):
+            self._companion_panel.chat_rows.invalidate_theme()
+        if persist:
+            self.theme_registry.save_persisted_theme_name(
+                resolved.name, config_default=self._config_theme_default,
+            )
+        self.application.invalidate()
+        return resolved
 
     def run(self) -> None:
         asyncio.run(self.run_async())
@@ -1604,7 +1646,7 @@ class CliApplication:
         return document
 
     def _interaction_text(self):  # type: ignore[no-untyped-def]
-        return to_formatted_text(ANSI(render_interaction(self.dialogs.current, self._width())))
+        return to_formatted_text(ANSI(render_interaction(self.dialogs.current, self._width(), theme=self.theme)))
 
     def _attachment_text(self):  # type: ignore[no-untyped-def]
         fragments = []
@@ -1644,9 +1686,9 @@ class CliApplication:
         return bool(self.runner.control.pending_message_texts())
 
     def _queue_text(self) -> FormattedText:
-        key = (tuple(self.runner.control.pending_message_texts()), self._width())
+        key = (tuple(self.runner.control.pending_message_texts()), self._width(), self.theme.key)
         if self._queue_preview_cache is None or self._queue_preview_cache[0] != key:
-            text = render_queued_messages(list(key[0]), key[1]) if key[0] else ""
+            text = render_queued_messages(list(key[0]), key[1], theme=self.theme) if key[0] else ""
             self._queue_preview_cache = (key, to_formatted_text(ANSI(text)), text.count("\n") + 1)
             self._queue_scroll = 0
         return self._queue_preview_cache[1]

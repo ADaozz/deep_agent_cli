@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from agent.cli.view_state import DialogState
     from agent.cli.view_state import InputDrafts
     from agent.cli.model_selection import ModelSelection
+    from agent.cli.theme_selection import ThemeSelection
     from agent.cli.run_dispatch import RunDispatch
     from agent.cli.session_controller import SessionController
 
@@ -33,6 +34,7 @@ class InteractionFlow:
         dialogs: DialogState,
         drafts: InputDrafts,
         model_selection: Callable[[], ModelSelection],
+        theme_selection: Callable[[], ThemeSelection] | None = None,
         skills: Callable[..., Any],
         run_dispatch: Callable[[], RunDispatch],
         runner: AgentRunner,
@@ -52,6 +54,7 @@ class InteractionFlow:
         self.drafts = drafts
         self.skills = skills
         self.model_selection = model_selection
+        self.theme_selection = theme_selection
         self.run_dispatch = run_dispatch
         self.runner = runner
         self.sessions = sessions
@@ -129,6 +132,12 @@ class InteractionFlow:
             return
         if interaction.kind in {"model_source", "model", "model_reasoning"}:
             self.model_selection().finish_interaction(interaction, cancelled=cancelled)
+            return
+        if interaction.kind == "theme":
+            if self.theme_selection is not None:
+                self.theme_selection().finish_interaction(interaction, cancelled=cancelled)
+            else:
+                self.dialogs.current = None
             return
         if interaction.kind in {"permission", "sandbox", "permission_confirm"}:
             self.access_selection().finish_interaction(interaction, cancelled=cancelled)

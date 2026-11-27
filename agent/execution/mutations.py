@@ -1,15 +1,144 @@
-"""Shared file mutation operation vocabulary and edit position capture."""
+"""Shared file mutation operation vocabulary, atomic edit-batch engine, and path locks."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
-from typing import Literal
+import threading
+from typing import Any, Literal
+from weakref import WeakValueDictionary
+
+from deepagents.backends.utils import perform_string_replacement, validate_path
+
+from agent.tools.catalog import FILE_MUTATION_TOOLS
 
 
 FileMutationOperation = Literal["create", "modify", "overwrite", "delete"]
 WriteOperation = Literal["create", "overwrite"]
+
+
+@dataclass(frozen=True)
+class EditOp:
+    """One string-replacement operation inside an atomic same-file edit batch."""
+
+    old_string: str
+    new_string: str
+    replace_all: bool = False
+
+
+@dataclass(frozen=True)
+class EditOpOutcome:
+    """Actual match positions captured for one operation in a merged edit batch."""
+
+    start_lines: tuple[int, ...] = ()
+    occurrences: int = 0
+
+
+@dataclass(frozen=True)
+class BatchEditResult:
+    """Result of applying a same-file edit batch atomically (all-or-nothing)."""
+
+    path: str | None = None
+    outcomes: tuple[EditOpOutcome, ...] = ()
+    error: str | None = None
+    failed_index: int | None = None
+
+
+def normalize_edit_path(path: object) -> str | None:
+    """Normalize a virtual file path using upstream's canonical `validate_path` contract."""
+    if not isinstance(path, str) or not path:
+        return None
+    try:
+        return validate_path(path)
+    except ValueError:
+        return None
+
+
+def group_same_file_edit_calls(
+    calls: Sequence[Mapping[str, Any]],
+) -> tuple[dict[str, list[Mapping[str, Any]]], set[str]]:
+    """Classify file-mutation calls by normalized virtual path.
+
+    Returns ``(edits_by_path, conflicting_paths)`` where ``conflicting_paths``
+    contains any path touched by a non-``edit`` mutation (``write`` / ``delete``)
+    in the same batch. Single source of truth shared by execution batch merging
+    and approval UI grouping.
+    """
+    edits_by_path: dict[str, list[Mapping[str, Any]]] = {}
+    conflicting_paths: set[str] = set()
+    for call in calls:
+        name = str(call.get("name") or "")
+        if name not in FILE_MUTATION_TOOLS:
+            continue
+        args = call.get("args")
+        if not isinstance(args, Mapping):
+            continue
+        norm = normalize_edit_path(args.get("file_path"))
+        if norm is None:
+            continue
+        if name == "edit":
+            edits_by_path.setdefault(norm, []).append(call)
+        else:
+            conflicting_paths.add(norm)
+    return edits_by_path, conflicting_paths
+
+
+def match_start_lines(content: str, old_string: str) -> list[int]:
+    """Start line of every non-overlapping match, in `str.replace` order."""
+    if not old_string:
+        return []
+    lines: list[int] = []
+    step = len(old_string)
+    cursor = 0
+    line_number = 1
+    index = content.find(old_string)
+    while index != -1:
+        line_number += content.count("\n", cursor, index)
+        lines.append(line_number)
+        cursor = index
+        index = content.find(old_string, index + step)
+    return lines
+
+
+def apply_edit_batch(
+    content: str,
+    ops: Sequence[EditOp],
+) -> tuple[str, tuple[EditOpOutcome, ...]] | tuple[int, str]:
+    """Apply ``ops`` sequentially in memory; return ``(new_content, outcomes)`` or ``(failed_index, error)``.
+
+    Pure and all-or-nothing: callers write the file once only if every operation succeeds.
+    """
+    current = content
+    outcomes: list[EditOpOutcome] = []
+    for index, op in enumerate(ops):
+        old_s = op.old_string.replace("\r\n", "\n").replace("\r", "\n")
+        new_s = op.new_string.replace("\r\n", "\n").replace("\r", "\n")
+        replaced = perform_string_replacement(current, old_s, new_s, op.replace_all)
+        if isinstance(replaced, str):
+            return index, replaced
+        next_content, occurrences = replaced
+        start_lines = tuple(match_start_lines(current, old_s))
+        outcomes.append(EditOpOutcome(start_lines=start_lines, occurrences=int(occurrences)))
+        current = next_content
+    return current, tuple(outcomes)
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+
+
+@contextmanager
+def path_mutation_lock(path_key: str) -> Iterator[None]:
+    """Serialize in-process read-modify-write mutations targeting the same canonical file."""
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(path_key)
+        if lock is None:
+            lock = threading.Lock()
+            _PATH_LOCKS[path_key] = lock
+    with lock:
+        yield
 
 
 @dataclass
