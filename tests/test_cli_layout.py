@@ -1228,15 +1228,25 @@ def test_expanded_tool_cache_survives_collapse_and_invalidates_changed_tool(monk
 
 def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) -> None:
     import agent.cli.rendering as rendering
+    import agent.cli.viewport as viewport
 
-    original = rendering.split_lines
-    calls: list[int] = []
+    original_split = rendering.split_lines
+    split_calls: list[int] = []
 
-    def counting(fragments):  # type: ignore[no-untyped-def]
-        calls.append(1)
-        return original(fragments)
+    def counting_split(fragments):  # type: ignore[no-untyped-def]
+        split_calls.append(1)
+        return original_split(fragments)
 
-    monkeypatch.setattr(rendering, "split_lines", counting)
+    original_render = rendering._render_unit
+    render_calls: list[int] = []
+
+    def counting_render(renderable, width):  # type: ignore[no-untyped-def]
+        render_calls.append(width)
+        return original_render(renderable, width)
+
+    monkeypatch.setattr(rendering, "split_lines", counting_split)
+    monkeypatch.setattr(viewport, "split_lines", counting_split)
+    monkeypatch.setattr(rendering, "_render_unit", counting_render)
     state = CliState(
         blocks=[
             ToolBlock(str(index), "read", {"file_path": f"f{index}.py"}, output="one\ntwo", status="completed")
@@ -1246,13 +1256,16 @@ def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) 
     )
     renderer = TranscriptRenderer()
     document = renderer.render_document(state, 80)
-    # header + 20 tools: line_count must come from the same ANSI split as get_line.
-    assert len(calls) == 21
+    # Direct Rich Segment rendering builds cached lines once per unit with zero ANSI split_lines calls.
+    assert len(render_calls) == 21
+    assert len(split_calls) == 0
+    assert all(unit.line_count == len(unit._lines or ()) for unit in document.units)
     assert "two" in "".join(part[1] for part in document.get_line(document.line_count - 1))
     document.get_line(document.line_count - 2)
-    assert len(calls) == 21
+    assert len(render_calls) == 21
+    assert len(split_calls) == 0
     assert renderer.render_document(state, 80) is document
-    assert len(calls) == 21
+    assert len(render_calls) == 21
 
 
 def test_rendered_unit_line_count_survives_ansi_newline_inside_csi() -> None:

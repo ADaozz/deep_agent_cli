@@ -751,3 +751,44 @@ def test_real_pty_parallel_subagent_cards_complete_independently(tmp_path):
             assert 'private child reasoning' not in state['rendered']
         finally:
             tui.close()
+
+
+def test_real_pty_rapid_resize_burst_stays_responsive(tmp_path):
+    probe = _PROBE.replace(
+        "app = CliApplication(runner)",
+        """
+    from datetime import datetime, timezone
+    from agent.cli.state import MessageBlock, TurnSummaryBlock
+    app = CliApplication(runner)
+    now = datetime.now(timezone.utc)
+    for i in range(150):
+        app.state.blocks.append(MessageBlock(kind='user', content=f'Prompt {i}: inspect module {i}'))
+        app.state.blocks.append(MessageBlock(kind='assistant', content=f'### Reply {i}\\n\\n```python\\ndef f_{i}(): return {i}\\n```\\n' + 'detail ' * 15))
+        app.state.blocks.append(TurnSummaryBlock(elapsed_seconds=1.0, finished_at=now))
+""".strip(),
+    ).replace(
+        "'editor_cols':editor.window_width if editor else 0,",
+        "'editor_cols':editor.window_width if editor else 0, 'cols':app.application.output.get_size().columns, 'renders':app.application.render_counter, 'resizing':app.application.is_resizing,",
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        before = tui.wait(lambda s: s['status'] == 'Ready' and s['editor_cols'] > 0)
+        # Send 20 rapid TIOCSWINSZ resize events crossing the 120-col Companion threshold.
+        sizes = [(40, col) for col in range(138, 98, -2)]
+        sizes.append((42, 130))
+        started = time.monotonic()
+        for rows, cols in sizes:
+            fcntl.ioctl(tui.master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+            time.sleep(0.008)
+        settled = tui.wait(
+            lambda s: s['cols'] == 130 and not s['resizing'] and 80 <= s['editor_cols'] < 110,
+            timeout=5,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 3.0, elapsed
+        assert settled['renders'] - before['renders'] < len(sizes)
+        tui.send('responsive after resize')
+        after = tui.wait(lambda s: s['input'] == 'responsive after resize', timeout=3)
+        assert after['cols'] == 130
+    finally:
+        tui.close()

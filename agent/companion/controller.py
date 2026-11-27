@@ -112,6 +112,7 @@ class Companion:
         execute_environment=None,
         config: CompanionConfig | None = None,
         inspect_session=None,
+        is_resizing=None,
     ):
         self.workspace = workspace.resolve()
         self.protected = (config_dir, *protected)
@@ -146,6 +147,7 @@ class Companion:
         self.invalidate = invalidate
         self.timezone = timezone
         self.execute_environment = execute_environment
+        self._is_resizing = is_resizing or (lambda: False)
         workspace_id = sha256(os.fsencode(workspace.resolve())).hexdigest()[:24]
         self.config_dir = config_dir
         self.config = config or CompanionConfig()
@@ -728,12 +730,36 @@ class Companion:
         key = iterator = None
         cache = []
         index = 0
+        pending_geometry = None
+        geometry_changed_at = 0.0
+        geometry_debounce_seconds = 0.12
         while True:
             width, height = self.geometry()
             if key is None or not width:
                 self._advance_behavior()
             current = self.behavior, width, height
             generation = self.session_generation
+            if width and self._is_resizing():
+                pending_geometry = (width, height)
+                geometry_changed_at = monotonic()
+                await asyncio.sleep(0.05)
+                continue
+            if (
+                width
+                and key is not None
+                and key[1:] != (width, height)
+                and current not in clips
+            ):
+                now = monotonic()
+                if pending_geometry != (width, height):
+                    pending_geometry = (width, height)
+                    geometry_changed_at = now
+                    await asyncio.sleep(0.05)
+                    continue
+                if now - geometry_changed_at < geometry_debounce_seconds:
+                    await asyncio.sleep(0.05)
+                    continue
+            pending_geometry = None
             if current != key:
                 if key and iterator is not None:
                     clips[key] = (iterator, cache)

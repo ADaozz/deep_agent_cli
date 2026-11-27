@@ -156,8 +156,9 @@ class CliState:
         running until that parent’s own tool call ends.
         """
         cards = sum(
-            isinstance(block, ToolBlock) and is_task_tool(block.name) and block.status == "running"
+            1
             for block in self.blocks
+            if isinstance(block, ToolBlock) and block.status == "running" and is_task_tool(block.name)
         )
         nested = sum(node.depth >= 2 and node.status == "running" for node in self.subagent_nodes.values())
         return cards + nested

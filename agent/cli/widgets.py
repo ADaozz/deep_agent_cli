@@ -25,6 +25,38 @@ from agent.cli.rendering import render_interaction_viewport
 from agent.cli.text_selection import TextSelection
 
 
+def interaction_render_key(
+    controller: Any,
+    width: int,
+    height: int | None = None,
+    offset: int = 0,
+) -> tuple[Any, ...]:
+    """Safe display-only cache key for InteractionController (never reads secrets)."""
+    fields = getattr(controller, "fields", ())
+    current = controller.current if fields else {}
+    field_id = str(current.get("id") or "")
+    values = getattr(controller, "values", None)
+    selected = values.get(field_id) if isinstance(values, dict) else None
+    if isinstance(selected, (list, set)):
+        selected = tuple(selected)
+    custom_values = getattr(controller, "custom_values", None)
+    custom_val = custom_values.get(field_id) if isinstance(custom_values, dict) else None
+    return (
+        id(controller),
+        len(fields),
+        getattr(controller, "index", 0),
+        getattr(controller, "option_index", 0),
+        getattr(controller, "custom_entry", False),
+        getattr(controller, "error", ""),
+        getattr(controller, "body_scroll", 0),
+        selected,
+        custom_val,
+        width,
+        height,
+        offset,
+    )
+
+
 EDITOR_PROMPT = "› "
 EDITOR_PADDING_LINES = 1
 
@@ -153,18 +185,30 @@ class _InteractionControl(_ScrollableTextControl):
         self._on_body_scroll = on_body_scroll
         self._option_offset = 0
         self._selection_context: Any = None
+        self._render_cache: tuple[tuple[Any, ...], list[Any], int] | None = None
         super().__init__(*args, **kwargs)
 
     def create_content(self, width: int, height: int | None = None) -> UIContent:
         controller = self._controller()
+        if controller is None:
+            self._render_cache = None
+            return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
         context = (controller, controller.index if controller else None, width)
         if context != self._selection_context:
             self._option_offset = 0
             self._selection_context = context
-        rendered, self._option_offset = render_interaction_viewport(
-            controller, width, height or 1, self._option_offset,
-        )
-        lines = list(split_lines(to_formatted_text(ANSI(rendered))))
+        key = interaction_render_key(controller, width, height or 1, self._option_offset)
+        cached = self._render_cache
+        if cached is not None and cached[0] == key:
+            lines = cached[1]
+            self._option_offset = cached[2]
+        else:
+            rendered, self._option_offset = render_interaction_viewport(
+                controller, width, height or 1, self._option_offset,
+            )
+            lines = list(split_lines(to_formatted_text(ANSI(rendered))))
+            final_key = interaction_render_key(controller, width, height or 1, self._option_offset)
+            self._render_cache = (final_key, lines, self._option_offset)
         return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
 
     def mouse_handler(self, mouse_event):  # type: ignore[no-untyped-def]
@@ -371,14 +415,28 @@ class _TurnTranscriptWindow(_TranscriptWindow):
     def write_to_screen(self, screen, mouse_handlers, write_position, parent_style, erase_bg, z_index):
         pos = write_position
         document = self._document()
+        if hasattr(self._viewport, "sync_document"):
+            self._viewport.sync_document(document)
+        anchor = self._viewport.transcript_anchor
+        direction = self._viewport.consume_scroll_direction() if hasattr(self._viewport, "consume_scroll_direction") else 0
+        if hasattr(document, "ensure_viewport"):
+            delta = document.ensure_viewport(anchor, pos.height, scroll_direction=direction)
+            if anchor is not None and delta and hasattr(self._viewport, "adjust_anchor"):
+                self._viewport.adjust_anchor(delta)
+            self._viewport.transcript_line_count = document.line_count
         maximum = max(0, document.line_count - pos.height)
         anchor = self._viewport.transcript_anchor
         top = maximum if anchor is None else min(anchor, maximum)
-        index = document.turn_at(top)
+        if hasattr(self._viewport, "record_unit_anchor"):
+            self._viewport.record_unit_anchor(document, top)
         self.preview = []
-        if pos.height > 1 and index >= 0 and top >= document.turns[index].end:
-            summary = document.turns[index].preview
-            turns_before = len(document.turns) - 1 - index
+        pinned = document.pinned_turn_at(top) if (pos.height > 1 and hasattr(document, "pinned_turn_at")) else None
+        if pinned is None and pos.height > 1 and not hasattr(document, "pinned_turn_at"):
+            index = document.turn_at(top)
+            if index >= 0 and top >= document.turns[index].end:
+                pinned = (document.turns[index].preview, len(document.turns) - 1 - index)
+        if pinned is not None:
+            summary, turns_before = pinned
             label = f"{turns_before} before" if turns_before else "current"
             line = _truncate_cells(f"{label} {EDITOR_PROMPT}{summary}", pos.width)
             self.preview = [("ansigreen", line[:len(label)]), ("", line[len(label):])]

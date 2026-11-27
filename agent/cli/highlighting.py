@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import PurePosixPath
 from typing import ClassVar, Literal
 
@@ -127,6 +128,58 @@ def lexer_alias(lexer: Lexer) -> str | None:
     return aliases[0] if aliases else lexer.name
 
 
+_TEXT_LEXER = TextLexer(stripnl=False)
+_RENDER_CODE_CACHE_MAX_CHARS = 32_768
+
+
+@lru_cache(maxsize=16)
+def _cached_syntax_theme(theme: type[PygmentsStyle] | str):
+    if isinstance(theme, type) and issubclass(theme, PygmentsStyle):
+        return PygmentsSyntaxTheme(theme)
+    return Syntax.get_theme(theme)
+
+
+@lru_cache(maxsize=1024)
+def _cached_fg_style(theme: type[PygmentsStyle] | str, token_type) -> Style:
+    raw = _cached_syntax_theme(theme).get_style_for_token(token_type)
+    return Style(
+        color=raw.color,
+        bold=raw.bold,
+        italic=raw.italic,
+        underline=raw.underline,
+        strike=raw.strike,
+        blink=raw.blink,
+        dim=raw.dim,
+    )
+
+
+@lru_cache(maxsize=128)
+def _cached_lexer_by_name(language: str) -> Lexer | None:
+    try:
+        return get_lexer_by_name(language, stripnl=False)
+    except ClassNotFound:
+        return None
+
+
+@lru_cache(maxsize=512)
+def _cached_lexer_for_filename_only(name: str) -> Lexer | None:
+    try:
+        return get_lexer_for_filename(name, "", stripnl=False)
+    except ClassNotFound:
+        return None
+
+
+@lru_cache(maxsize=512)
+def _cached_render_code(
+    theme: type[PygmentsStyle] | str,
+    code: str,
+    filename: str | None,
+    language: str | None,
+) -> Text:
+    renderer = CodeRenderer(theme=theme)
+    return renderer._render_code_uncached(code, filename=filename, language=language)
+
+
 @dataclass(frozen=True)
 class CodeRenderer:
     """Single entry for code fences, tool output, and diff body highlighting."""
@@ -134,22 +187,11 @@ class CodeRenderer:
     theme: type[PygmentsStyle] | str = DEFAULT_CODE_THEME
 
     def _theme(self):
-        if isinstance(self.theme, type) and issubclass(self.theme, PygmentsStyle):
-            return PygmentsSyntaxTheme(self.theme)
-        return Syntax.get_theme(self.theme)
+        return _cached_syntax_theme(self.theme)
 
     def _fg_style(self, token_type) -> Style:
         """Foreground-only style so callers can paint their own backgrounds."""
-        raw = self._theme().get_style_for_token(token_type)
-        return Style(
-            color=raw.color,
-            bold=raw.bold,
-            italic=raw.italic,
-            underline=raw.underline,
-            strike=raw.strike,
-            blink=raw.blink,
-            dim=raw.dim,
-        )
+        return _cached_fg_style(self.theme, token_type)
 
     def detect_lexer(
         self,
@@ -160,18 +202,22 @@ class CodeRenderer:
     ) -> Lexer:
         """Resolve a lexer: language → filename → diff path → shebang → cautious guess → text."""
         if language and language not in {"", "text", "plain"}:
-            try:
-                return get_lexer_by_name(language, stripnl=False)
-            except ClassNotFound:
-                pass
+            lexer = _cached_lexer_by_name(language)
+            if lexer is not None:
+                return lexer
 
         path = filename
         if path:
             bare = path.split(":", 1)[0]
-            try:
-                return get_lexer_for_filename(bare, code, stripnl=False)
-            except ClassNotFound:
-                pass
+            if not code:
+                lexer = _cached_lexer_for_filename_only(PurePosixPath(bare).name or bare)
+                if lexer is not None:
+                    return lexer
+            else:
+                try:
+                    return get_lexer_for_filename(bare, code, stripnl=False)
+                except ClassNotFound:
+                    pass
 
         diff_path = _path_from_diff_header(code) if code else None
         if diff_path:
@@ -182,10 +228,9 @@ class CodeRenderer:
 
         shebang = _shebang_language(code) if code else None
         if shebang:
-            try:
-                return get_lexer_by_name(shebang, stripnl=False)
-            except ClassNotFound:
-                pass
+            lexer = _cached_lexer_by_name(shebang)
+            if lexer is not None:
+                return lexer
 
         if (
             code
@@ -197,13 +242,32 @@ class CodeRenderer:
             except ClassNotFound:
                 pass
 
-        return TextLexer(stripnl=False)
+        return _TEXT_LEXER
 
     def syntax_for_path(self, path: str | None) -> str | None:
         """Lexer alias from a file path alone (no content guessing)."""
         if not path:
             return None
         return lexer_alias(self.detect_lexer(filename=path))
+
+    def _render_code_uncached(
+        self,
+        code: str,
+        *,
+        filename: str | None = None,
+        language: str | None = None,
+    ) -> Text:
+        lexer = self.detect_lexer(code, filename=filename, language=language)
+        text = Text()
+        if isinstance(lexer, TextLexer):
+            text.append(code)
+            return text
+        theme = self.theme
+        for token_type, value in lexer.get_tokens(code):
+            text.append(value, _cached_fg_style(theme, token_type))
+        if text.plain.endswith("\n") and not code.endswith("\n"):
+            text = text[:-1]
+        return text
 
     def render_code(
         self,
@@ -213,16 +277,9 @@ class CodeRenderer:
         language: str | None = None,
     ) -> Text:
         """Highlight a code blob into a Rich Text (no forced background)."""
-        lexer = self.detect_lexer(code, filename=filename, language=language)
-        text = Text()
-        if isinstance(lexer, TextLexer):
-            text.append(code)
-            return text
-        for token_type, value in lexer.get_tokens(code):
-            text.append(value, self._fg_style(token_type))
-        if text.plain.endswith("\n") and not code.endswith("\n"):
-            text = text[:-1]
-        return text
+        if len(code) <= _RENDER_CODE_CACHE_MAX_CHARS:
+            return _cached_render_code(self.theme, code, filename, language).copy()
+        return self._render_code_uncached(code, filename=filename, language=language)
 
     def _line_map_from_blob(
         self,

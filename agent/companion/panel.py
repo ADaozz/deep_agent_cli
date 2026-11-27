@@ -12,7 +12,7 @@ from rich.markdown import Markdown
 from rich.padding import Padding
 
 from agent.cli.formatting import _truncate_cells
-from agent.cli.rendering import _render_unit
+from agent.cli.viewport import RenderUnit, RenderedUnit, VirtualDocument, VirtualRenderer, render_rich_unit
 
 from agent.companion.chart import ACTIVITY_HEIGHT
 from agent.companion.theme import (
@@ -76,45 +76,126 @@ def aligned(left, right, width):
 
 
 class ChatRows(Rows):
-    """Keep the first visible wrapped line anchored across appends and eviction."""
+    """Keep the first visible wrapped line anchored across appends, eviction, and resize.
+
+    Reuses the shared `VirtualRenderer` / `VirtualDocument` engine from
+    `agent.cli.viewport` so sidebar resizing stays O(viewport) and Markdown
+    parsing is cached across width changes.
+    """
 
     def __init__(self, companion):
         super().__init__(self.visible_lines, self.scroll_lines)
         self.companion = companion
-        self.cache_key = None
-        self.addresses = []
-        self.visible_addresses = []
-        self.lines = []
+        self._renderer = VirtualRenderer(render_fn=self._rasterize_entry)
+        self._units_key = None
+        self._units: tuple[RenderUnit, ...] = ()
+        self._sequences: tuple[int, ...] = ()
+        self._last_doc: VirtualDocument | None = None
         self.top = self.maximum = 0
+
+    @staticmethod
+    def _prepare_entry(stamp, speaker, message):
+        if speaker == "Status" or message is None:
+            return (stamp, speaker, message, None)
+        user = speaker == "You"
+        bubble = USER_BUBBLE if user else LAIN_BUBBLE
+        renderable = Padding(Markdown(message), (0, 1), style=f"{TEXT} on {bubble}")
+        return (stamp, speaker, message, renderable)
+
+    @staticmethod
+    def _rasterize_entry(prepared, width: int) -> RenderedUnit:
+        stamp, speaker, message, renderable = prepared
+        if speaker == "Status":
+            text = "" if message is None else " ".join(message.split())
+            rows = ChatRows._wrap_muted(f"{stamp} | INFO     | {text}", width)
+            return RenderedUnit([], len(rows), tuple(rows))
+        user = speaker == "You"
+        name = {"You": "你", "Lain": "玲音"}.get(speaker, speaker)
+        suffix = stamp if stamp.startswith("·") else f"· {stamp[:5]}"
+        label = [(ACCENT if speaker in ("You", "Lain") else MUTED, f"{name} {suffix}")]
+        rows = [aligned([], label, width) if user else label]
+        if renderable is not None:
+            unit = render_rich_unit(renderable, max(4, width))
+            body = [list(unit.get_line(i)) for i in range(unit.line_count)]
+            if user and body:
+                size = max(sum(get_cwidth(text) for _, text in line) for line in body)
+                indent = " " * max(0, width - size)
+                body = [[("", indent), *line] for line in body]
+            rows.extend(body)
+        return RenderedUnit([], len(rows), tuple(rows))
+
+    def _build_units(self, preview):
+        c = self.companion
+        key = (c.session_generation, c.log_sequence, len(c.logs), preview)
+        if key == self._units_key:
+            return self._units, self._sequences
+        units: list[RenderUnit] = []
+        sequences: list[int] = []
+        first = c.log_sequence - len(c.logs) + 1
+        for sequence, (stamp, speaker, message) in enumerate(c.logs, first):
+            est = 1 if speaker == "Status" or message is None else max(2, message.count("\n") + 2)
+            units.append(RenderUnit(
+                key=("log", c.session_generation, sequence),
+                fingerprint=(stamp, speaker, message),
+                prepare=lambda st=stamp, sp=speaker, msg=message: self._prepare_entry(st, sp, msg),
+                layout=lambda model, _w: model,
+                estimated_lines=est,
+                meta=sequence,
+            ))
+            sequences.append(sequence)
+        if preview is not None:
+            stamp, speaker, message = preview
+            preview_seq = c.log_sequence + 1
+            est = 1 if message is None else max(2, message.count("\n") + 2)
+            units.append(RenderUnit(
+                key=("preview", c.session_generation, preview_seq),
+                fingerprint=(stamp, speaker, message),
+                prepare=lambda st=stamp, sp=speaker, msg=message: self._prepare_entry(st, sp, msg),
+                layout=lambda model, _w: model,
+                estimated_lines=est,
+                meta=preview_seq,
+            ))
+            sequences.append(preview_seq)
+        self._units_key = key
+        self._units = tuple(units)
+        self._sequences = tuple(sequences)
+        return self._units, self._sequences
 
     def visible_lines(self, width, height):
         c = self.companion
-        key = (c.log_sequence, width)
-        if key != self.cache_key:
-            self.cache_key = key
-            self.addresses.clear()
-            self.lines.clear()
-            first = c.log_sequence - len(c.logs) + 1
-            for sequence, (stamp, speaker, message) in enumerate(c.logs, first):
-                rows = self._message_rows(stamp, speaker, message, width)
-                self.lines.extend(rows)
-                self.addresses.extend((sequence, row) for row in range(len(rows)))
-        lines, addresses = self.lines, self.addresses
         preview = c.chat_preview()
-        if preview is not None:
-            draft = self._message_rows(*preview, width)
-            lines = lines + draft
-            addresses = addresses + [(c.log_sequence + 1, row) for row in range(len(draft))]
-        self.visible_addresses = addresses
-        self.maximum = max(0, len(lines) - height)
-        self.top = (
-            self.maximum
-            if c.anchor is None
-            else min(self.maximum, bisect_left(addresses, c.anchor))
-        )
-        if not lines and height:
-            return [[(MUTED, _truncate_cells("Watching current session...", width))]]
-        return lines[self.top : self.top + height]
+        units, sequences = self._build_units(preview)
+        doc = self._renderer.build_document(units, width, lazy=True)
+        self._last_doc = doc
+        if not units:
+            self.maximum = self.top = 0
+            if height:
+                return [[(MUTED, _truncate_cells("Watching current session...", width))]]
+            return []
+
+        if c.anchor is None:
+            doc.ensure_viewport(None, height, overscan=10)
+            self.maximum = max(0, doc.line_count - height)
+            self.top = self.maximum
+        else:
+            seq, local_row = c.anchor
+            unit_idx = bisect_left(sequences, seq)
+            if unit_idx < len(sequences):
+                doc.materialize_unit(unit_idx)
+                if sequences[unit_idx] == seq:
+                    row_in_unit = min(max(0, local_row), max(0, doc.unit_height(unit_idx) - 1))
+                else:
+                    row_in_unit = 0
+                desired = doc.unit_start(unit_idx) + row_in_unit
+            else:
+                desired = max(0, doc.line_count - height)
+            delta = doc.ensure_viewport(desired, height, overscan=10)
+            desired = max(0, desired + delta)
+            self.maximum = max(0, doc.line_count - height)
+            self.top = min(self.maximum, desired)
+
+        end = min(doc.line_count, self.top + height)
+        return [list(doc.get_line(row)) for row in range(self.top, end)]
 
     @staticmethod
     def _wrap_muted(text: str, width: int) -> list[list[tuple[str, str]]]:
@@ -139,39 +220,20 @@ class ChatRows(Rows):
 
     @staticmethod
     def _message_rows(stamp, speaker, message, width):
-        user = speaker == "You"
-        status = speaker == "Status"
-        if status:
-            # App-log style: 2026-11-23 17:33:21 | INFO     | …
-            text = "" if message is None else " ".join(message.split())
-            return ChatRows._wrap_muted(f"{stamp} | INFO     | {text}", width)
-
-        name = {"You": "你", "Lain": "玲音"}.get(speaker, speaker)
-        suffix = stamp if stamp.startswith("·") else f"· {stamp[:5]}"
-        label = [(ACCENT if speaker in ("You", "Lain") else MUTED, f"{name} {suffix}")]
-        rows = [aligned([], label, width) if user else label]
-        if message is None:
-            return rows
-
-        bubble = USER_BUBBLE if user else LAIN_BUBBLE
-        # Same Rich Markdown → ANSI → FormattedText path as the main transcript.
-        unit = _render_unit(
-            Padding(Markdown(message), (0, 1), style=f"{TEXT} on {bubble}"),
-            max(4, width),
-        )
-        body = [list(unit.get_line(i)) for i in range(unit.line_count)]
-        if user and body:
-            size = max(
-                sum(get_cwidth(text) for _, text in line) for line in body
-            )
-            indent = " " * max(0, width - size)
-            body = [[("", indent), *line] for line in body]
-        rows.extend(body)
-        return rows
+        prepared = ChatRows._prepare_entry(stamp, speaker, message)
+        unit = ChatRows._rasterize_entry(prepared, width)
+        return [list(unit.get_line(i)) for i in range(unit.line_count)]
 
     def scroll_lines(self, direction):
         top = min(self.maximum, max(0, self.top + direction * 3))
-        self.companion.anchor = None if top == self.maximum else self.visible_addresses[top]
+        doc = self._last_doc
+        if top == self.maximum or doc is None or doc.line_count == 0:
+            self.companion.anchor = None
+        else:
+            unit_index = doc.unit_index_at(top)
+            sequence = doc.unit_at_index(unit_index).meta
+            local_row = top - doc.unit_start(unit_index)
+            self.companion.anchor = (sequence, local_row)
         self.companion.invalidate()
 
 

@@ -58,6 +58,7 @@ from agent.cli.widgets import (
     EDITOR_PADDING_LINES,
     EDITOR_PROMPT,
     build_input_editor,
+    interaction_render_key,
     _SelectablePane,
     _ScrollableTextControl,
     _InteractionControl,
@@ -68,6 +69,7 @@ from agent.cli.widgets import (
     _TranscriptWindow,
     _TurnTranscriptWindow,
 )
+from agent.cli.viewport import CoalescedApplication, render_rich_unit
 from agent.cli.formatting import (
     format_workspace_path,
     format_context_usage,
@@ -214,6 +216,7 @@ class CliApplication:
         # None = stick to bottom (follow new output); int = pinned scroll row.
         self._queue_scroll = 0
         self._queue_preview_cache: tuple[Any, FormattedText, int] | None = None
+        self._interaction_height_cache: tuple[tuple[Any, ...], int] | None = None
         timezone_name = runner.settings.ui_timezone if runner.settings is not None else DEFAULT_UI_TIMEZONE
         display_limits = runner.settings.ui_display_limits if runner.settings is not None else DEFAULT_UI_DISPLAY_LIMITS
         self._renderer = TranscriptRenderer(ZoneInfo(timezone_name), limits=display_limits, show_header=False)
@@ -233,6 +236,7 @@ class CliApplication:
             session=lambda: self.runner.thread_id, geometry=self._companion_viewport,
             invalidate=lambda: self.application.invalidate(), timezone=ZoneInfo(timezone_name),
             execute_environment=runner.execute_environment_context,
+            is_resizing=lambda: self.application.is_resizing if hasattr(self, "application") else False,
             inspect_session=build_session_inspector(
                 load_blocks=self._companion_session_blocks,
                 companion_provider=lambda: self.companion,
@@ -474,10 +478,19 @@ class CliApplication:
             return Dimension(min=1, preferred=lines, max=maximum)
 
         def interaction_height() -> Any:
-            if self.dialogs.current is None:
+            controller = self.dialogs.current
+            if controller is None:
+                self._interaction_height_cache = None
                 return Dimension(min=3)
-            text = render_interaction(self.dialogs.current, self._width())
-            lines = text.count("\n") + 1 if text else 3
+            width = self._width()
+            key = interaction_render_key(controller, width)
+            cached = self._interaction_height_cache
+            if cached is not None and cached[0] == key:
+                lines = cached[1]
+            else:
+                unit = render_rich_unit(controller.render(), width)
+                lines = unit.line_count if unit.line_count else 3
+                self._interaction_height_cache = (key, lines)
             try:
                 rows = self.application.output.get_size().rows
             except Exception:  # noqa: BLE001
@@ -668,7 +681,7 @@ class CliApplication:
             VSplit([left, ConditionalContainer(Window(width=1, char="│", style=COMPANION_BORDER), visible),
                     ConditionalContainer(sidebar, visible)]),
         ], style="bg:#08090b #d0d0d0")
-        self.application: Application[None] = Application(
+        self.application: Application[None] = CoalescedApplication(
             layout=Layout(root, focused_element=self.editor_control),
             key_bindings=merge_key_bindings([self.bindings, companion_keys]),
             before_render=restore_focus,
@@ -699,7 +712,7 @@ class CliApplication:
             }),
             input=input,
             output=output,
-            refresh_interval=0.1,
+            auto_refresh_interval=self._auto_refresh_interval,
         )
         self.application.ttimeoutlen = 0.05
         self.application.timeoutlen = 0.10
@@ -1338,8 +1351,10 @@ class CliApplication:
             self.dialogs.deferred.clear_secrets()
         self.dialogs.current = None
         self.dialogs.deferred = None
+        self._interaction_height_cache = None
         self.transcript.jump_message_id = None
         self.transcript.transcript_anchor = None
+        self.transcript._unit_anchor = None
         self._renderer.clear()
 
 
@@ -1534,8 +1549,20 @@ class CliApplication:
         else:
             self.set_status("Selection copied to clipboard")
 
+    def _auto_refresh_interval(self) -> float | None:
+        from agent.cli.state import ToolBlock
+
+        if self.state.running or any(
+            isinstance(block, ToolBlock) and block.status == "running"
+            for block in self.state.blocks
+        ):
+            return 0.1
+        if bool(self._companion_geometry()[0]):
+            return 1.0
+        return None
+
     def _transcript_document(self) -> TranscriptDocument:
-        document = self._renderer.render_document(self.state, self._width())
+        document = self._renderer.render_document(self.state, self._width(), lazy=True)
         self.transcript.transcript_line_count = document.line_count
         return document
 
@@ -1692,10 +1719,22 @@ class CliApplication:
         fragments.append(("class:footer", _fit_footer_line(status, context, width)))
         return FormattedText(fragments)
 
-    def _checkpoint_tool_artifacts(self):
+    def _checkpoint_tool_artifacts(self, tool_call_ids: Iterable[str] | None = None):
         """Artifacts already restored onto tool cards. Not written to Companion."""
         from agent.cli.state import ToolBlock
 
+        if tool_call_ids is not None:
+            wanted = {call_id for call_id in tool_call_ids if call_id}
+            if not wanted:
+                return {}
+            found: dict[str, Any] = {}
+            for block in reversed(self.state.blocks):
+                if isinstance(block, ToolBlock) and block.tool_call_id in wanted:
+                    if block.tool_call_id not in found:
+                        found[block.tool_call_id] = block.artifact
+                        if len(found) == len(wanted):
+                            break
+            return found
         return {
             block.tool_call_id: block.artifact
             for block in self.state.blocks

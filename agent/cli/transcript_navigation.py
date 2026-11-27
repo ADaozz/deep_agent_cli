@@ -11,6 +11,7 @@ from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.utils import get_cwidth
 
 from agent.cli.text_selection import TextSelection
+from agent.cli.viewport import UnitAnchor
 
 
 if TYPE_CHECKING:
@@ -36,10 +37,52 @@ class TranscriptNavigation(TextSelection):
         self.jump_message_id: str | None = None
         self.transcript_line_count = 1
         self.transcript_anchor: int | None = None
+        self._unit_anchor: UnitAnchor | None = None
+        self._last_document_width = 0
+        self._scroll_direction = 0
         self.selection_edge = 0
         self.selection_edge_x = 0
         self.selection_scroll_step = 0
         self.selection_scroll_handle: asyncio.TimerHandle | None = None
+
+    def sync_document(self, document: Any) -> None:
+        """Preserve the logical scroll unit when document width changes."""
+        width = getattr(document, "width", 0)
+        if not width or width == self._last_document_width:
+            return
+        previous = self._last_document_width
+        self._last_document_width = width
+        if previous == 0:
+            return
+        if self.transcript_anchor is not None and self._unit_anchor is not None:
+            resolved = document.resolve_anchor(self._unit_anchor) if hasattr(document, "resolve_anchor") else None
+            if resolved is not None:
+                self.transcript_anchor = resolved
+        if self.selection_bounds() is not None or self.selection_dragging:
+            self._stop_selection_scroll()
+            self.clear_selection()
+
+    def record_unit_anchor(self, document: Any, top: int) -> None:
+        if self.transcript_anchor is None or not hasattr(document, "capture_anchor"):
+            self._unit_anchor = None
+            return
+        self._unit_anchor = document.capture_anchor(top)
+
+    def consume_scroll_direction(self) -> int:
+        direction = self._scroll_direction
+        self._scroll_direction = 0
+        return direction
+
+    def adjust_anchor(self, delta: int) -> None:
+        """Keep the visible top row fixed when lazy materialization above changes height."""
+        if not delta or self.transcript_anchor is None:
+            return
+        old_anchor = self.transcript_anchor
+        self.transcript_anchor = max(0, old_anchor + delta)
+        if self.selection_start is not None and self.selection_start[0] >= old_anchor:
+            self.selection_start = (max(0, self.selection_start[0] + delta), self.selection_start[1])
+        if self.selection_end is not None and self.selection_end[0] >= old_anchor:
+            self.selection_end = (max(0, self.selection_end[0] + delta), self.selection_end[1])
 
 
     def _transcript_cursor(self) -> Point:
@@ -85,6 +128,29 @@ class TranscriptNavigation(TextSelection):
 
     def jump_turn(self, delta: int) -> None:
         document = self._transcript_document()
+        if hasattr(document, "turn_count") and hasattr(document, "turn_info"):
+            total_turns = document.turn_count
+            if not total_turns:
+                return
+            current = document.turn_index_at(self.transcript_top())
+            if self.transcript_anchor is None:
+                if current < 0 or self.transcript_top() < document.turn_info(current)[2]:
+                    current = total_turns - 1
+                if self.jump_message_id != document.turn_info(total_turns - 1)[0]:
+                    self.jump_message_id = None
+            if self.jump_message_id is not None:
+                found = document.turn_index_by_id(self.jump_message_id)
+                if found is not None:
+                    current = found
+            target = current + delta
+            if 0 <= target < total_turns:
+                msg_id, start, _end = document.turn_info(target)
+                self.transcript_line_count = document.line_count
+                self.scroll_transcript_to(start)
+                self.jump_message_id = msg_id
+                if target < total_turns - 1:
+                    self.transcript_anchor = self.transcript_top()
+            return
         turns = document.turns
         current = document.turn_at(self.transcript_top())
         if not turns:
@@ -106,14 +172,18 @@ class TranscriptNavigation(TextSelection):
     def follow_transcript(self) -> None:
         self.jump_message_id = None
         self.transcript_anchor = None
+        self._unit_anchor = None
+        self._scroll_direction = 0
         self.invalidate()
 
     def scroll_transcript(self, delta: int) -> None:
+        self._scroll_direction = -1 if delta < 0 else (1 if delta > 0 else 0)
         self.scroll_transcript_to(self.transcript_top() + delta)
 
     def scroll_transcript_to(self, row: int) -> None:
         maximum = self.transcript_max_scroll()
         self.jump_message_id = None
+        self._unit_anchor = None
         nxt = min(maximum, max(0, row))
         self.transcript_anchor = None if nxt >= maximum else nxt
         self.invalidate()

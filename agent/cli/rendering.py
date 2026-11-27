@@ -47,6 +47,18 @@ from agent.subagents.notifications import is_background_launch
 from agent.cli.skills import skill_message_display
 from agent.cli.display import DEFAULT_UI_DISPLAY_LIMITS, DEFAULT_UI_TIMEZONE, UiDisplayLimits
 from agent.cli.formatting import _truncate_cells
+from agent.cli.viewport import (
+    RenderUnit,
+    RenderedUnit,
+    UnitAnchor,
+    VirtualDocument,
+    VirtualRenderer,
+    capture_rich_ansi,
+    console_for_width,
+    render_rich_unit,
+    rendered_unit_from_ansi,
+    same_owner as _same_owner,
+)
 from agent.version import package_version
 
 
@@ -125,32 +137,21 @@ def render_transcript(
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
 ) -> str:
     return "\n".join(
-        _capture(unit.build(), width) for unit in transcript_units(
+        _capture(unit.layout(unit.prepare(), width), width) for unit in transcript_units(
             state, timezone, width, limits=limits,
         )
     )
 
 
-# --- Incremental transcript rendering -------------------------------------
+# --- Incremental & virtualized transcript rendering -----------------------
 #
-# The transcript is split into render units: the header, one message,
-# one tool, or one collapsed explore group. A unit is pushed through Rich and
-# parsed into prompt_toolkit fragments exactly once, then replayed from cache
-# until its fingerprint changes. While streaming, only the active block is
-# dirty, so frozen history never pays for Markdown parsing again.
+# The transcript is split into width-independent render units: the header, one
+# message, one tool, or one collapsed group. Each unit follows the generic
+# two-stage RenderUnit(prepare, layout) contract from `agent.cli.viewport`:
+# `prepare()` is cached across width changes and `layout(model, width)` is only
+# rasterized for visible viewport rows in lazy mode.
 
-
-@dataclass
-class RenderedUnit:
-    fragments: StyleAndTextTuples
-    line_count: int
-    _lines: tuple[StyleAndTextTuples, ...] | None = None
-    user_preview: str = ""
-
-    def get_line(self, index: int) -> StyleAndTextTuples:
-        if self._lines is None:
-            self._lines = tuple(list(line) for line in split_lines(self.fragments))
-        return self._lines[index]
+TranscriptUnit = RenderUnit
 
 
 @dataclass(frozen=True)
@@ -162,62 +163,204 @@ class TranscriptTurn:
 
 
 @dataclass(frozen=True)
+class _TurnSlot:
+    unit_index: int
+    message_id: str
+    preview: str
+    after_user: bool
+
+
+def _user_preview_text(block: MessageBlock) -> str:
+    displayed, _ = skill_message_display(block.content)
+    return " ".join(displayed.split()) or ", ".join(ref.filename for ref in block.attachments)
+
+
 class TranscriptDocument:
-    units: tuple[RenderedUnit, ...]
-    starts: tuple[int, ...]
-    line_count: int
-    turns: tuple[TranscriptTurn, ...] = ()
+    """Transcript lines and turn index; supports both static and virtualized backing."""
+
+    def __init__(
+        self,
+        units: tuple[RenderedUnit, ...] = (),
+        starts: tuple[int, ...] = (),
+        line_count: int = 0,
+        turns: tuple[TranscriptTurn, ...] = (),
+        *,
+        _virtual: VirtualDocument | None = None,
+        _turn_slots: tuple[_TurnSlot, ...] = (),
+    ) -> None:
+        self._static_units = units
+        self._static_starts = starts
+        self._static_line_count = line_count
+        self._static_turns = turns
+        self._virtual = _virtual
+        self._turn_slots = _turn_slots
+        self._turns_cache: tuple[int, tuple[TranscriptTurn, ...]] | None = None
+
+    @classmethod
+    def from_virtual(
+        cls,
+        virtual: VirtualDocument,
+        turn_slots: tuple[_TurnSlot, ...],
+    ) -> TranscriptDocument:
+        return cls(_virtual=virtual, _turn_slots=turn_slots)
+
+    @property
+    def width(self) -> int:
+        return self._virtual.width if self._virtual is not None else 0
+
+    @property
+    def line_count(self) -> int:
+        return self._virtual.line_count if self._virtual is not None else self._static_line_count
+
+    @property
+    def units(self) -> tuple[RenderedUnit, ...]:
+        if self._virtual is not None:
+            return self._virtual.materialized_units()
+        return self._static_units
+
+    @property
+    def starts(self) -> tuple[int, ...]:
+        if self._virtual is not None:
+            self._virtual.materialize_all()
+            return self._virtual.starts_tuple()
+        return self._static_starts
+
+    @property
+    def turns(self) -> tuple[TranscriptTurn, ...]:
+        if self._virtual is None:
+            return self._static_turns
+        self._virtual.materialize_all()
+        if self._turns_cache is not None and self._turns_cache[0] == self._virtual.version:
+            return self._turns_cache[1]
+        built: list[TranscriptTurn] = []
+        for slot in self._turn_slots:
+            unit_start = self._virtual.unit_start(slot.unit_index)
+            unit_height = self._virtual.unit_height(slot.unit_index)
+            start = unit_start + int(not slot.after_user)
+            built.append(TranscriptTurn(slot.message_id, slot.preview, start, unit_start + unit_height - 1))
+        result = tuple(built)
+        self._turns_cache = (self._virtual.version, result)
+        return result
+
+    @property
+    def turn_count(self) -> int:
+        return len(self._turn_slots) if self._virtual is not None else len(self._static_turns)
 
     def turn_at(self, row: int) -> int:
         return bisect_right(self.turns, row, key=lambda turn: turn.start) - 1
 
+    def turn_index_at(self, row: int) -> int:
+        """O(log T) index of the turn owning `row` without materializing off-screen units."""
+        if self._virtual is None:
+            return self.turn_at(row)
+        if not self._turn_slots or self._virtual.unit_count == 0:
+            return -1
+        top_unit = self._virtual.unit_index_at(row)
+        slot_idx = bisect_right(self._turn_slots, top_unit, key=lambda slot: slot.unit_index) - 1
+        if slot_idx < 0:
+            return -1
+        slot = self._turn_slots[slot_idx]
+        if slot.unit_index == top_unit:
+            bubble_start = self._virtual.unit_start(slot.unit_index) + int(not slot.after_user)
+            if row < bubble_start:
+                return slot_idx - 1
+        return slot_idx
+
+    def pinned_turn_at(self, top: int) -> tuple[str, int] | None:
+        """Return ``(preview, turns_before)`` when the pinned turn bar should display at `top`."""
+        if self._virtual is None:
+            turns = self._static_turns
+            index = self.turn_at(top)
+            if index >= 0 and top >= turns[index].end:
+                return turns[index].preview, len(turns) - 1 - index
+            return None
+        if not self._turn_slots or self._virtual.unit_count == 0:
+            return None
+        slot_idx = self.turn_index_at(top)
+        if slot_idx < 0:
+            return None
+        slot = self._turn_slots[slot_idx]
+        top_unit = self._virtual.unit_index_at(top)
+        if slot.unit_index < top_unit:
+            return slot.preview, len(self._turn_slots) - 1 - slot_idx
+        self._virtual.materialize_unit(slot.unit_index)
+        unit_start = self._virtual.unit_start(slot.unit_index)
+        bubble_end = unit_start + self._virtual.unit_height(slot.unit_index) - 1
+        if top >= bubble_end:
+            return slot.preview, len(self._turn_slots) - 1 - slot_idx
+        return None
+
+    def turn_info(self, index: int) -> tuple[str, int, int]:
+        """Return ``(message_id, start_row, end_row)`` for turn `index`, materializing only that unit."""
+        if self._virtual is None:
+            turn = self._static_turns[index]
+            return turn.message_id, turn.start, turn.end
+        slot = self._turn_slots[index]
+        self._virtual.materialize_unit(slot.unit_index)
+        unit_start = self._virtual.unit_start(slot.unit_index)
+        start = unit_start + int(not slot.after_user)
+        end = unit_start + self._virtual.unit_height(slot.unit_index) - 1
+        return slot.message_id, start, end
+
+    def turn_index_by_id(self, message_id: str) -> int | None:
+        if self._virtual is None:
+            return next((i for i, turn in enumerate(self._static_turns) if turn.message_id == message_id), None)
+        return next((i for i, slot in enumerate(self._turn_slots) if slot.message_id == message_id), None)
+
+    def ensure_viewport(
+        self,
+        anchor: int | None,
+        height: int,
+        *,
+        overscan: int = 20,
+        scroll_direction: int = 0,
+    ) -> int:
+        if self._virtual is None:
+            return 0
+        return self._virtual.ensure_viewport(
+            anchor, height, overscan=overscan, scroll_direction=scroll_direction,
+        )
+
+    def capture_anchor(self, row: int) -> UnitAnchor | None:
+        if self._virtual is None:
+            return None
+        return self._virtual.capture_anchor(row)
+
+    def resolve_anchor(self, unit_anchor: UnitAnchor) -> int | None:
+        if self._virtual is None:
+            return None
+        return self._virtual.resolve_anchor(unit_anchor)
+
+    def materialize_all(self) -> None:
+        if self._virtual is not None:
+            self._virtual.materialize_all()
+
     def get_line(self, index: int) -> StyleAndTextTuples:
-        if index < 0 or index >= self.line_count:
+        if self._virtual is not None:
+            return self._virtual.get_line(index)
+        if index < 0 or index >= self._static_line_count:
             raise IndexError(index)
-        unit_index = bisect_right(self.starts, index) - 1
-        return self.units[unit_index].get_line(index - self.starts[unit_index])
-
-
-@dataclass(frozen=True)
-class TranscriptUnit:
-    key: Any
-    fingerprint: Any
-    build: Callable[[], Any]
-    # Keeps the keyed object alive while its render is cached, so a freed block's
-    # id() can never be recycled into a stale cache hit.
-    owner: Any = None
-
-
-def rendered_unit_from_ansi(text: str) -> RenderedUnit:
-    """Build a unit whose line_count matches prompt_toolkit's ANSI split.
-
-    ``text.count("\\n") + 1`` can disagree with ``split_lines(ANSI(text))`` when a
-    newline lands inside a CSI sequence (incomplete codes, or Rich wrapping a
-    literal escape mid-sequence). The transcript control then asks for a row the
-    unit does not have and redraw crashes with ``tuple index out of range``.
-    """
-    fragments = to_formatted_text(ANSI(text))
-    lines = tuple(list(line) for line in split_lines(fragments))
-    return RenderedUnit(fragments, len(lines), lines)
+        unit_index = bisect_right(self._static_starts, index) - 1
+        return self._static_units[unit_index].get_line(index - self._static_starts[unit_index])
 
 
 def _render_unit(renderable: Any, width: int) -> RenderedUnit:
-    return rendered_unit_from_ansi(_capture(renderable, width))
+    return render_rich_unit(renderable, width)
 
 
 @dataclass
 class TranscriptUnitMemo:
-    """The previous structural pass, reused up to the first block that changed.
+    """The previous structural pass, reused across width changes up to the first mutated block.
 
     Rebuilding a descriptor per block on every frame allocates enough
     short-lived objects in long sessions to trigger full GC passes.
     """
 
     settings: tuple[Any, ...] = ()
-    header: TranscriptUnit | None = None
+    header: TranscriptUnit[Any] | None = None
     blocks: list[Any] = field(default_factory=list)
     revisions: list[int] = field(default_factory=list)
-    units: list[TranscriptUnit] = field(default_factory=list)
+    units: list[TranscriptUnit[Any]] = field(default_factory=list)
     # Exclusive end index into ``blocks`` of each unit, ascending.
     ends: list[int] = field(default_factory=list)
 
@@ -235,12 +378,23 @@ class TranscriptUnitMemo:
         return limit
 
 
+def _header_unit() -> TranscriptUnit[Any]:
+    return RenderUnit(
+        key="header",
+        fingerprint=(),
+        prepare=lambda: Group(*_header()),
+        layout=lambda model, _width: model,
+        estimated_lines=2,
+    )
+
+
 def transcript_units(
     state: CliState, timezone: ZoneInfo | None = None, width: int = 80,
     *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     memo: TranscriptUnitMemo | None = None,
-) -> list[TranscriptUnit]:
-    """Structural pass over the timeline. Cheap: builds no Rich renderables."""
+) -> list[TranscriptUnit[Any]]:
+    """Structural pass over the timeline. Width-independent and cheap: builds no Rich renderables."""
+    del width  # Width is passed at layout time so resizing reuses 100% of unit descriptors.
     timezone = timezone or ZoneInfo(DEFAULT_UI_TIMEZONE)
     # Streaming can create an assistant block before any visible text arrives.
     # An empty Rich Group still occupies a row, adding a second gap above the
@@ -253,23 +407,25 @@ def transcript_units(
         )
     ]
     if memo is None:
-        units, _ends = _units_from(blocks, 0, state, timezone, width, limits)
-        return [TranscriptUnit("header", (), lambda: Group(*_header())), *units]
+        units, _ends = _units_from(blocks, 0, state, timezone, limits)
+        return [_header_unit(), *units]
     settings = (
-        width, timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
+        timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
         state.tools_expanded, state.tasks_expanded, state.diffs_expanded,
     )
     kept = 0
     if memo.settings == settings:
         changed = memo.first_changed(blocks)
+        if changed == len(blocks) == len(memo.blocks) and memo.header is not None:
+            return [memo.header, *memo.units]
         # A unit ending right at a changed block may absorb it into its group.
         kept = bisect_left(memo.ends, changed) if changed < len(blocks) else bisect_right(memo.ends, changed)
     else:
         memo.settings = settings
     if memo.header is None:
-        memo.header = TranscriptUnit("header", (), lambda: Group(*_header()))
+        memo.header = _header_unit()
     start = memo.ends[kept - 1] if kept else 0
-    units, ends = _units_from(blocks, start, state, timezone, width, limits)
+    units, ends = _units_from(blocks, start, state, timezone, limits)
     del memo.units[kept:], memo.ends[kept:]
     memo.units.extend(units)
     memo.ends.extend(ends)
@@ -279,9 +435,9 @@ def transcript_units(
 
 
 def _units_from(
-    blocks: list[Any], index: int, state: CliState, timezone: ZoneInfo, width: int, limits: UiDisplayLimits,
-) -> tuple[list[TranscriptUnit], list[int]]:
-    units: list[TranscriptUnit] = []
+    blocks: list[Any], index: int, state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
+) -> tuple[list[TranscriptUnit[Any]], list[int]]:
+    units: list[TranscriptUnit[Any]] = []
     ends: list[int] = []
     while index < len(blocks):
         block = blocks[index]
@@ -289,7 +445,7 @@ def _units_from(
         # The user bubble already carries one blank row below it; the next unit
         # drops its own top margin so exactly one blank line separates them.
         after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
-        unit, index = _next_unit(blocks, index, block, after_user, state, timezone, width, limits)
+        unit, index = _next_unit(blocks, index, block, after_user, state, timezone, limits)
         units.append(unit)
         ends.append(index)
     return units, ends
@@ -297,30 +453,32 @@ def _units_from(
 
 def _next_unit(
     blocks: list[Any], index: int, block: Any, after_user: bool,
-    state: CliState, timezone: ZoneInfo, width: int, limits: UiDisplayLimits,
-) -> tuple[TranscriptUnit, int]:
+    state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
+) -> tuple[TranscriptUnit[Any], int]:
     """The unit starting at ``index`` and the index just past it."""
     if isinstance(block, MessageBlock):
         return _message_unit(
             block, state.thinking_collapsed, limits, state.messages_expanded, after_user=after_user,
         ), index + 1
     if isinstance(block, TurnSummaryBlock):
-        return TranscriptUnit(
+        return RenderUnit(
             key=("turn_summary", id(block)),
             fingerprint=timezone.key,
-            build=lambda block=block: _turn_summary(block, timezone),
+            prepare=lambda block=block: _turn_summary(block, timezone),
+            layout=lambda model, _width: model,
             owner=block,
+            estimated_lines=1,
         ), index + 1
-    if _created_file_path(block) is not None:
+    if _is_mergeable_create(block):
         group = [block]
         while index + len(group) < len(blocks):
             candidate = blocks[index + len(group)]
-            if _created_file_path(candidate) is None:
+            if not _is_mergeable_create(candidate):
                 break
             group.append(candidate)
         if len(group) > 1:
             return _file_mutation_group_unit(
-                group, state.tools_expanded, width, limits=limits, after_user=after_user,
+                group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state),
             ), index + len(group)
     if not state.tools_expanded and _is_explore(block):
@@ -332,7 +490,7 @@ def _next_unit(
                 break
             group.append(next_block)
             index += 1
-        return _explore_unit(group, width, limits=limits, after_user=after_user), index
+        return _explore_unit(group, limits=limits, after_user=after_user), index
     if _is_mergeable_modify(block):
         group = [block]
         while index + len(group) < len(blocks):
@@ -342,7 +500,7 @@ def _next_unit(
             group.append(candidate)
         if len(group) > 1:
             return _file_mutation_group_unit(
-                group, state.tools_expanded, width, limits=limits, after_user=after_user,
+                group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state),
             ), index + len(group)
     if _is_mergeable_overwrite(block):
@@ -354,11 +512,11 @@ def _next_unit(
             group.append(candidate)
         if len(group) > 1:
             return _file_mutation_group_unit(
-                group, state.tools_expanded, width, limits=limits, after_user=after_user,
+                group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state),
             ), index + len(group)
     return _tool_unit(
-        block, state.tools_expanded, width, limits=limits, after_user=after_user,
+        block, state.tools_expanded, limits=limits, after_user=after_user,
         tasks_expanded=state.tasks_expanded, files_full=_files_expanded(state),
     ), index + 1
 
@@ -368,77 +526,165 @@ def _files_expanded(state: CliState) -> bool:
     return state.diffs_expanded or state.tools_expanded
 
 
+def _estimate_message_lines(block: MessageBlock, *, thinking_collapsed: bool, messages_expanded: bool) -> int:
+    if block.kind == "user":
+        if messages_expanded:
+            return max(5, block.content.count("\n") + 5 + len(block.attachments))
+        return 5 + len(block.attachments)
+    lines = max(2, block.content.count("\n") + 2)
+    if block.thinking:
+        lines += 4 if thinking_collapsed else max(3, block.thinking.count("\n") + 2)
+    return lines
+
+
 def _message_unit(
     block: MessageBlock, thinking_collapsed: bool, limits: UiDisplayLimits, messages_expanded: bool = False,
     *, after_user: bool = False,
-) -> TranscriptUnit:
-    return TranscriptUnit(
+) -> TranscriptUnit[Any]:
+    meta = None
+    if block.kind == "user" and not block.pending:
+        meta = (block.id, _user_preview_text(block), after_user)
+    return RenderUnit(
         key=("message", id(block)),
         fingerprint=(block.revision, thinking_collapsed, limits, messages_expanded if block.kind == "user" else False, after_user),
-        build=lambda: Group(*_message(
+        prepare=lambda: Group(*_message(
             block, thinking_collapsed, limits=limits, messages_expanded=messages_expanded, after_user=after_user,
         )),
+        layout=lambda model, _width: model,
         owner=block,
+        estimated_lines=_estimate_message_lines(
+            block, thinking_collapsed=thinking_collapsed, messages_expanded=messages_expanded,
+        ),
+        meta=meta,
     )
 
 
+def _prepare_tool_model(
+    block: ToolBlock, *, limits: UiDisplayLimits, full: bool,
+) -> tuple[ToolPreview, Any, dict[str, Any] | None]:
+    preview = build_tool_preview(block, limits=limits, full=full)
+    primary = _mutation_highlighter(preview) if preview.group == "mutation" else None
+    section_highlighters: dict[str, Any] | None = None
+    mutation = preview.file_mutation
+    if mutation is not None and len(mutation.sections) > 1:
+        section_highlighters = {
+            section.path: code_renderer.diff_for_path(section.path)
+            for section in mutation.sections
+        }
+    return preview, primary, section_highlighters
+
+
 def _tool_unit(
-    block: ToolBlock, expanded: bool, width: int, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
+    block: ToolBlock, expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, tasks_expanded: bool = False, files_full: bool = False,
-) -> TranscriptUnit:
-    return TranscriptUnit(
+) -> TranscriptUnit[Any]:
+    del width
+    full = expanded or files_full
+    return RenderUnit(
         key=("tool", id(block), expanded, tasks_expanded, files_full),
         fingerprint=(block.revision, expanded, tasks_expanded, files_full, _live_tick(block), limits, after_user),
-        build=lambda: _tool(
-            block, expanded, width, limits=limits, after_user=after_user, tasks_expanded=tasks_expanded,
-            files_full=files_full,
+        prepare=lambda: _prepare_tool_model(block, limits=limits, full=full),
+        layout=lambda prepared, w: render_tool_preview(
+            block, prepared[0], expanded=expanded, width=w, limits=limits,
+            after_user=after_user, tasks_expanded=tasks_expanded,
+            mutation_highlighter=prepared[1], section_highlighters=prepared[2],
         ),
         owner=block,
+        estimated_lines=4 if not expanded else max(4, min(40, block.output.count("\n") + 3)),
     )
 
 
 def _explore_unit(
-    blocks: list[ToolBlock], width: int, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
-) -> TranscriptUnit:
+    blocks: list[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
+) -> TranscriptUnit[Any]:
+    del width
     members = tuple(blocks)
     tick = next((item for item in (_live_tick(block) for block in members) if item is not None), None)
-    return TranscriptUnit(
+    return RenderUnit(
         key=("explore", id(members[0])),
         fingerprint=(tuple(item.revision for item in members), tick, limits, after_user),
-        build=lambda: _explore_group(members, width, limits=limits, after_user=after_user),
+        prepare=lambda: [build_tool_preview(block, limits=limits) for block in members],
+        layout=lambda previews, w: _explore_group(
+            members, w, limits=limits, after_user=after_user, previews=previews,
+        ),
         owner=members,
+        estimated_lines=min(len(members), limits.explore_preview_items) + 4,
+    )
+
+
+def _is_mergeable_create(block: Any) -> bool:
+    return (
+        isinstance(block, ToolBlock)
+        and block.status == "completed"
+        and not block.is_error
+        and block.name == "write"
+        and isinstance(block.artifact, dict)
+        and block.artifact.get("operation") == "create"
     )
 
 
 def _is_mergeable_modify(block: Any) -> bool:
-    mutation = normalize_file_mutation(block) if isinstance(block, ToolBlock) else None
-    return bool(mutation and mutation.operation == "modify")
+    return (
+        isinstance(block, ToolBlock)
+        and block.status == "completed"
+        and not block.is_error
+        and block.name == "edit"
+    )
 
 
 def _is_mergeable_overwrite(block: Any) -> bool:
-    mutation = normalize_file_mutation(block) if isinstance(block, ToolBlock) else None
-    return bool(mutation and mutation.operation == "overwrite")
+    return (
+        isinstance(block, ToolBlock)
+        and block.status == "completed"
+        and not block.is_error
+        and block.name == "write"
+        and isinstance(block.artifact, dict)
+        and block.artifact.get("operation") == "overwrite"
+    )
 
 
 def _created_file_path(block: Any) -> str | None:
-    mutation = normalize_file_mutation(block) if isinstance(block, ToolBlock) else None
+    if not _is_mergeable_create(block):
+        return None
+    mutation = normalize_file_mutation(block)
     return mutation.path if mutation and mutation.operation == "create" else None
 
 
+def _prepare_file_mutation_group(
+    blocks: Sequence[ToolBlock], expanded: bool, *, limits: UiDisplayLimits, files_full: bool,
+) -> tuple[ToolPreview, Any, dict[str, Any] | None]:
+    full = expanded or files_full
+    mutations = [item for block in blocks if (item := normalize_file_mutation(block, limits=limits, full=full)) is not None]
+    mutation = aggregate_file_mutations(mutations, expanded=full, limits=limits)
+    preview = file_tool_preview(mutation)
+    primary = _mutation_highlighter(preview)
+    section_highlighters = (
+        {section.path: code_renderer.diff_for_path(section.path) for section in mutation.sections}
+        if len(mutation.sections) > 1 else None
+    )
+    return preview, primary, section_highlighters
+
+
 def _file_mutation_group_unit(
-    blocks: list[ToolBlock], expanded: bool, width: int, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
+    blocks: list[ToolBlock], expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, files_full: bool = False,
-) -> TranscriptUnit:
+) -> TranscriptUnit[Any]:
+    del width
     members = tuple(blocks)
-    return TranscriptUnit(
+    return RenderUnit(
         key=("file_mutation_group", id(members[0]), expanded, files_full),
         fingerprint=tuple(block.revision for block in members) + (
             tuple(id(block) for block in members), expanded, files_full, limits, after_user,
         ),
-        build=lambda: _file_mutation_group(
-            members, expanded, width, limits=limits, after_user=after_user, files_full=files_full,
+        prepare=lambda: _prepare_file_mutation_group(
+            members, expanded, limits=limits, files_full=files_full,
+        ),
+        layout=lambda prepared, w: render_tool_preview(
+            members[-1], prepared[0], expanded=False, width=w, limits=limits, after_user=after_user,
+            mutation_highlighter=prepared[1], section_highlighters=prepared[2],
         ),
         owner=members,
+        estimated_lines=min(len(members) * (limits.head_lines + 2) + 3, 24),
     )
 
 
@@ -446,11 +692,13 @@ def _file_mutation_group(
     blocks: Sequence[ToolBlock], expanded: bool, width: int, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, files_full: bool = False,
 ) -> Any:
-    full = expanded or files_full
-    mutations = [item for block in blocks if (item := normalize_file_mutation(block, limits=limits, full=full)) is not None]
-    mutation = aggregate_file_mutations(mutations, expanded=full, limits=limits)
-    preview = file_tool_preview(mutation)
-    return render_tool_preview(blocks[-1], preview, expanded=False, width=width, limits=limits, after_user=after_user)
+    preview, primary, section_highlighters = _prepare_file_mutation_group(
+        blocks, expanded, limits=limits, files_full=files_full,
+    )
+    return render_tool_preview(
+        blocks[-1], preview, expanded=False, width=width, limits=limits, after_user=after_user,
+        mutation_highlighter=primary, section_highlighters=section_highlighters,
+    )
 
 
 def _live_tick(block: ToolBlock) -> int | None:
@@ -458,88 +706,66 @@ def _live_tick(block: ToolBlock) -> int | None:
     return _spinner_tick() if block.status == "running" else None
 
 
-def _same_owner(cached: Any, current: Any) -> bool:
-    """Identity comparison; explore groups own a tuple rebuilt on every pass."""
-    if isinstance(cached, tuple) or isinstance(current, tuple):
-        return (
-            isinstance(cached, tuple)
-            and isinstance(current, tuple)
-            and len(cached) == len(current)
-            and all(left is right for left, right in zip(cached, current))
-        )
-    return cached is current
-
-
 class TranscriptRenderer:
-    """Per-unit render cache: frozen history is replayed, only changes re-render."""
+    """Per-unit two-stage virtual renderer: frozen history is reused across width changes."""
 
     def __init__(self, timezone: ZoneInfo | None = None, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, show_header: bool = True) -> None:
         self._show_header = show_header
-        self._cache: dict[Any, tuple[Any, Any, RenderedUnit]] = {}
+        self._virtual = VirtualRenderer(
+            render_fn=lambda renderable, width: _render_unit(renderable, width),
+            post_render=self._attach_user_preview,
+        )
         self._units: dict[tuple[bool, bool, bool], TranscriptUnitMemo] = {}
-        self._documents: dict[tuple[bool, bool, bool], tuple[tuple[TranscriptUnit, ...], TranscriptDocument]] = {}
+        self._documents: dict[tuple[bool, bool, bool], tuple[tuple[TranscriptUnit[Any], ...], TranscriptDocument]] = {}
         self._width = 0
         self._timezone = timezone or ZoneInfo(DEFAULT_UI_TIMEZONE)
         self._limits = limits
 
-    def render_document(self, state: CliState, width: int) -> TranscriptDocument:
+    @staticmethod
+    def _attach_user_preview(unit: RenderUnit[Any], rendered: RenderedUnit) -> None:
+        if unit.meta is not None:
+            rendered.user_preview = unit.meta[1]
+
+    def render_document(self, state: CliState, width: int, *, lazy: bool = False) -> TranscriptDocument:
         if width != self._width:
-            self.clear()
+            # Width changed: preserve unit memos and width-independent prepare models;
+            # only drop width-specific document/raster caches (heights stay as estimates).
+            self._virtual.set_width(width)
+            self._documents.clear()
             self._width = width
         mode = (state.tools_expanded, state.tasks_expanded, state.diffs_expanded)
         memo = self._units.setdefault(mode, TranscriptUnitMemo())
         units = transcript_units(state, self._timezone, width, limits=self._limits, memo=memo)
         if not self._show_header:
             units = units[1:]
-        live_ids = {id(block) for block in state.blocks}
-        live = {"header"}
-        live.update(key for key in self._cache if isinstance(key, tuple) and len(key) > 1 and key[1] in live_ids)
-        for key in [key for key in self._cache if key not in live]:
-            del self._cache[key]
         # Units before the first changed block are the same objects as last frame.
         signature = tuple(units)
         document_entry = self._documents.get(mode)
         if document_entry is not None and len(document_entry[0]) == len(signature) and all(
             previous is current for previous, current in zip(document_entry[0], signature)
         ):
-            return document_entry[1]
-        rendered_units: list[RenderedUnit] = []
-        starts: list[int] = []
-        turns: list[TranscriptTurn] = []
-        previous = None
-        line_count = 0
-        for unit in units:
-            block = unit.owner
-            entry = self._cache.get(unit.key)
-            if (
-                entry is None
-                or not _same_owner(entry[0], unit.owner)
-                or entry[1] != unit.fingerprint
-            ):
-                rendered = _render_unit(unit.build(), width)
-                if isinstance(block, MessageBlock) and block.kind == "user":
-                    displayed, _ = skill_message_display(block.content)
-                    rendered.user_preview = " ".join(displayed.split()) or ", ".join(
-                        ref.filename for ref in block.attachments
-                    )
-                self._cache[unit.key] = (unit.owner, unit.fingerprint, rendered)
-            else:
-                rendered = entry[2]
-            if isinstance(block, MessageBlock) and block.kind == "user" and not block.pending:
-                after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
-                start = line_count + int(not after_user)
-                turns.append(TranscriptTurn(block.id, rendered.user_preview, start, line_count + rendered.line_count - 1))
-            previous = block
-            starts.append(line_count)
-            line_count += rendered.line_count
-            rendered_units.append(rendered)
-        document = TranscriptDocument(tuple(rendered_units), tuple(starts), line_count, tuple(turns))
-        # Units hold their owners, so cached block ids cannot be recycled.
+            document = document_entry[1]
+            if not lazy:
+                document.materialize_all()
+            return document
+
+        live_ids = {id(block) for block in state.blocks}
+
+        def is_live(key: Any) -> bool:
+            return key == "header" or (isinstance(key, tuple) and len(key) > 1 and key[1] in live_ids)
+
+        vdoc = self._virtual.build_document(signature, width, lazy=lazy, is_live=is_live)
+        turn_slots = tuple(
+            _TurnSlot(index, unit.meta[0], unit.meta[1], unit.meta[2])
+            for index, unit in enumerate(signature)
+            if unit.meta is not None
+        )
+        document = TranscriptDocument.from_virtual(vdoc, turn_slots)
         self._documents[mode] = (signature, document)
         return document
 
     def render(self, state: CliState, width: int) -> tuple[FormattedText, int]:
-        document = self.render_document(state, width)
+        document = self.render_document(state, width, lazy=False)
         fragments: StyleAndTextTuples = []
         for index in range(document.line_count):
             if index:
@@ -548,9 +774,10 @@ class TranscriptRenderer:
         return FormattedText(fragments), document.line_count
 
     def clear(self) -> None:
-        self._cache.clear()
+        self._virtual.clear()
         self._units.clear()
         self._documents.clear()
+        self._width = 0
 
 
 def render_interaction(controller: Any, width: int) -> str:
@@ -726,7 +953,7 @@ def _diff_row(
     """Wrap a diff line; add/delete highlight from line number through last visible char."""
 
     available = max(1, width - 1)  # Spare terminal column avoids auto-wrap.
-    console = Console(width=max(20, width))
+    console = console_for_width(width)
     if kind not in {"add", "delete"}:
         return list(Text(content, style=_PREVIEW_LINE_STYLES[kind]).wrap(console, available, overflow="fold"))
 
@@ -945,8 +1172,9 @@ def _preview_label(preview: ToolPreview) -> str:
 
 def _explore_group(
     blocks: Sequence[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
+    previews: Sequence[ToolPreview] | None = None,
 ) -> Any:
-    previews = [build_tool_preview(block, limits=limits) for block in blocks]
+    previews = list(previews) if previews is not None else [build_tool_preview(block, limits=limits) for block in blocks]
     running = any(block.status == "running" for block in blocks)
     waiting = any(block.status == "waiting" for block in blocks)
     interrupted = sum(block.status == "interrupted" for block in blocks)
@@ -1025,6 +1253,8 @@ def render_tool_preview(
     block: ToolBlock, preview: ToolPreview, *, expanded: bool, width: int = 80,
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
     tasks_expanded: bool = False,
+    mutation_highlighter: Any = None,
+    section_highlighters: dict[str, Any] | None = None,
 ) -> Any:
     """Generic tool card: status, spinner, colors, folding — no tool semantics."""
     if preview.command_execution is not None:
@@ -1034,7 +1264,7 @@ def render_tool_preview(
         )
     if preview.kind == "failure":
         return _failure_card(block, preview, expanded, width, after_user=after_user)
-    console = Console(width=max(20, width))
+    console = console_for_width(width)
     if preview.kind == "task":
         # Same title a nested row uses. Depth only adds the tree prefix.
         title = _subagent_title(
@@ -1073,7 +1303,11 @@ def render_tool_preview(
             expanded=tasks_expanded, limit=limits.tail_lines,
         ))
     elif preview.group == "mutation":
-        body.extend(_mutation_body(preview, width))
+        body.extend(_mutation_body(
+            preview, width,
+            mutation_highlighter=mutation_highlighter,
+            section_highlighters=section_highlighters,
+        ))
     elif preview.lines:
         style = "dim" if not block.is_error else "red"
         for line in preview.lines:
@@ -1207,7 +1441,7 @@ def _command_card(
     title = Text.assemble(
         (f"{symbol} ", color), (heading, "bold"), (suffix, "dim"),
     )
-    console = Console(width=max(20, width))
+    console = console_for_width(width)
     body: list[Any] = []
     command_lines = _wrap_card_line(title, console, width)
     if not expanded and len(command_lines) > limits.head_lines:
@@ -1288,16 +1522,20 @@ def _diff_frame(*, last: bool) -> tuple[str, str, int, int]:
     return branch, spine, text_at, max(0, text_at - (NUMBER_GUTTER - 1))
 
 
-def _mutation_tree(preview: ToolPreview, width: int) -> list[Any]:
+def _mutation_tree(
+    preview: ToolPreview, width: int, *,
+    mutation_highlighter: Any = None,
+    section_highlighters: dict[str, Any] | None = None,
+) -> list[Any]:
     """Create/Edit/Overwrite tree. One path starts at └; more use ├ / │ / └."""
     mutation = preview.file_mutation
     if mutation is None:
         return []
-    console = Console(width=max(20, width))
+    console = console_for_width(width)
     body: list[Any] = []
     sections = mutation.sections
     single = len(sections) == 1
-    primary = _mutation_highlighter(preview)
+    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview)
     last = len(sections) - 1
 
     for index, section in enumerate(sections):
@@ -1314,7 +1552,12 @@ def _mutation_tree(preview: ToolPreview, width: int) -> list[Any]:
                 label.append(")")
             title = Text.assemble((branch, TREE_BRANCH_STYLE), label)
             body.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine))
-        highlighter = primary if single else code_renderer.diff_for_path(section.path)
+        if single:
+            highlighter = primary
+        elif section_highlighters is not None and section.path in section_highlighters:
+            highlighter = section_highlighters[section.path]
+        else:
+            highlighter = code_renderer.diff_for_path(section.path)
         content_width = max(2, width - column)
         rows: list[Text] = []
         for line in section.lines:
@@ -1344,13 +1587,21 @@ def _mutation_tree(preview: ToolPreview, width: int) -> list[Any]:
     return body
 
 
-def _mutation_body(preview: ToolPreview, width: int = 80) -> list[Any]:
+def _mutation_body(
+    preview: ToolPreview, width: int = 80, *,
+    mutation_highlighter: Any = None,
+    section_highlighters: dict[str, Any] | None = None,
+) -> list[Any]:
     mutation = preview.file_mutation
     if mutation is not None and mutation.sections:
-        return _mutation_tree(preview, width)
+        return _mutation_tree(
+            preview, width,
+            mutation_highlighter=mutation_highlighter,
+            section_highlighters=section_highlighters,
+        )
     body: list[Any] = []
-    console = Console(width=max(20, width))
-    primary = _mutation_highlighter(preview)
+    console = console_for_width(width)
+    primary = mutation_highlighter if mutation_highlighter is not None else _mutation_highlighter(preview)
     for line in preview.lines:
         if not line.text:
             body.append(Text(""))
@@ -1369,7 +1620,7 @@ def _failure_card(block: ToolBlock, preview: ToolPreview, expanded: bool, width:
         (f"{symbol} ", color),
         (f"{heading} ", "bold"),
     )
-    console = Console(width=max(20, width))
+    console = console_for_width(width)
     body: list[Any] = [] if after_user else [Text("")]
     body.extend(_wrap_card_line(title, console, width))
     if expanded:
@@ -1503,25 +1754,4 @@ def _format_bytes(size: int) -> str:
 
 
 def _capture(renderable: Any, width: int) -> str:
-    stream = StringIO()
-    # No soft_wrap: Rich must word-wrap at exactly `width` so one emitted line is
-    # one screen row. ScrollbarMargin divides displayed rows by logical lines, so
-    # letting the viewport re-wrap would inflate the thumb and skew its position.
-    console = Console(
-        file=stream,
-        force_terminal=True,
-        color_system="truecolor",
-        # The TUI uses these ANSI styles for semantic diff rows and statuses;
-        # an inherited NO_COLOR from the shell must not erase them.
-        no_color=False,
-        width=max(20, width),
-        # Rich ignores an explicit width on TERM=dumb/unknown unless height is also set.
-        height=25,
-    )
-    console.print(renderable)
-    text = stream.getvalue().rstrip("\n")
-    # Rich measures U+26A0 + VS16 as two cells, while prompt_toolkit's
-    # per-codepoint Screen width treats the pair as one. The extra terminal cell
-    # shifts the row and leaves stale cells behind. Normalize only this display
-    # glyph; model output, history and other zero-width selectors stay untouched.
-    return text.replace("\u26a0\ufe0f", "\u26a0")
+    return capture_rich_ansi(renderable, width)

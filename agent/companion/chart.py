@@ -2,6 +2,7 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+import inspect
 from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
@@ -19,23 +20,35 @@ FAILED_CELL = ("#FF5585 bold", "×")
 
 
 class ActivityHeatmap:
-    def __init__(self, companion, artifacts: Callable[[], Mapping[str, Any]] | None = None):
+    def __init__(self, companion, artifacts: Callable[..., Mapping[str, Any]] | None = None):
         self.companion = companion
         # Checkpoint artifacts already loaded for the cards. Not stored again.
         self.artifacts = artifacts
+        self._artifacts_accepts_ids = False
+        if artifacts is not None:
+            try:
+                self._artifacts_accepts_ids = bool(inspect.signature(artifacts).parameters)
+            except (TypeError, ValueError):
+                self._artifacts_accepts_ids = False
         self.cache_key = None
         self.rows = []
 
     def draw(self, width, height):
         state = self.companion.timeline
-        recorded = self.artifacts() if self.artifacts is not None else {}
+        recent = state.recent_tool_calls
+        if not recent or self.artifacts is None:
+            recorded: Mapping[str, Any] = {}
+        elif self._artifacts_accepts_ids:
+            recorded = self.artifacts([getattr(obs, "tool_call_id", "") for obs in recent])
+        else:
+            recorded = self.artifacts()
         signature = tuple(
             (getattr(obs, "tool_call_id", ""), id(recorded.get(getattr(obs, "tool_call_id", ""))))
-            for obs in state.recent_tool_calls
+            for obs in recent
         )
         key = (state, state.activity_version, width, height, signature)
         if key != self.cache_key:
-            self.rows = self._render(state.recent_tool_calls, width, recorded)[:height]
+            self.rows = self._render(recent, width, recorded)[:height]
             self.cache_key = key
         return self.rows
 
