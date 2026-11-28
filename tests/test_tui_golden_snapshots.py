@@ -1651,8 +1651,8 @@ def test_golden_borderless_inline_slash_completion_menu() -> None:
             menu_rows = rows[menu_start:menu_start + 5]
             assert menu_rows[0].startswith("> /new")
             assert menu_rows[1].startswith("  /mcp")
-            assert menu_rows[2].startswith("  /help")
-            assert menu_rows[3].startswith("  /lain")
+            assert menu_rows[2].startswith("  /ssh")
+            assert menu_rows[3].startswith("  /help")
             assert menu_rows[4] == f"  ↓ {total - 4} more"
             # Footer sits immediately below the completion menu (line 1 = path/model, line 2 = status/permissions).
             assert "permission:restricted/ask" in rows[menu_start + 6]
@@ -1661,8 +1661,8 @@ def test_golden_borderless_inline_slash_completion_menu() -> None:
             desc_col_top = {
                 menu_rows[0].index("Start a new"),
                 menu_rows[1].index("MCP servers"),
-                menu_rows[2].index("Show commands"),
-                menu_rows[3].index("Ask Lain"),
+                menu_rows[2].index("Remote SSH"),
+                menu_rows[3].index("Show commands"),
             }
             assert len(desc_col_top) == 1
 

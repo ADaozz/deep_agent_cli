@@ -65,6 +65,7 @@ from agent.execution.types import ExecutionMode, SKILLS_ROOT
 from agent.execution.pool import SandboxPool
 from agent.tools.execute import build_execute_tool, build_write_stdin_tool
 from agent.tools.human_input import build_human_input_tools
+from agent.tools.ssh_transfer import build_ssh_transfer_tools
 from agent.middleware.runtime_config import RuntimeConfigGateMiddleware
 from agent.tools.web import build_web_fetch_tool, build_web_search_tool
 
@@ -214,7 +215,7 @@ def build_agent(
     if permission is PermissionMode.AUTO and auto_block is not None:
         permission = PermissionMode.ASK
         security_warning = AUTO_FALLBACK_REASON
-    if permission is PermissionMode.ALLOW and execution_mode is not ExecutionMode.SANDBOXED:
+    if permission is PermissionMode.ALLOW and execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH}:
         raise ValueError(allow_mode_unavailable_reason(execution_mode))
     sandbox_pool = sandbox_pool_of(fs_backend)
     _disable_general_purpose_task(model)
@@ -242,9 +243,13 @@ def build_agent(
     filesystem_tools = list(DEFAULT_FS_TOOLS)
     supports_execute = isinstance(fs_backend, SandboxBackendProtocol)
     if supports_execute and "execute" in allowed:
-        tools.append(build_execute_tool(fs_backend, permission=permission))
+        tools.append(build_execute_tool(fs_backend, permission=permission, execution_mode=execution_mode))
         if interactive_backend(fs_backend) is not None and "write_stdin" in allowed:
             tools.append(build_write_stdin_tool(fs_backend))
+    if execution_mode is ExecutionMode.REMOTE_SSH:
+        for transfer_tool in build_ssh_transfer_tools(fs_backend):
+            if transfer_tool.name in allowed:
+                tools.append(transfer_tool)
     skill_sources = list(spec.skills) if spec.skills is not None else (
         _default_skill_sources(fs_backend) if spec.backend is None else None
     )
@@ -334,8 +339,8 @@ def build_agent(
         store = manager.log_store
 
         def prepare_child(controller: RunController) -> PreparedAgent:
-            if execution_mode is not ExecutionMode.SANDBOXED or permission is PermissionMode.ASK:
-                raise ValueError("Subagents require a verified SANDBOXED backend and auto or allow permission")
+            if execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH} or permission is PermissionMode.ASK:
+                raise ValueError("Subagents require a verified SANDBOXED or REMOTE_SSH backend and auto or allow permission")
             effort = cfg.subagents.reasoning_effort
             effort = None if effort in (None, "default") else effort
             if cfg.subagents.model is not None or isinstance(model, ProtocolChatOpenAI):
@@ -538,7 +543,7 @@ def _default_model(cfg: Settings, *, session_id: str | None = None) -> BaseChatM
 
 
 def _default_skill_sources(backend: BackendProtocol) -> list[str] | None:
-    if isinstance(backend, WorkspaceCompositeBackend) and backend.skills_dir is not None:
+    if getattr(backend, "skills_dir", None) is not None:
         return [f"{SKILLS_ROOT}/"]
     return None
 

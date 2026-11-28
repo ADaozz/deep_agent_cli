@@ -44,6 +44,7 @@ class InteractionFlow:
         invalidate: Callable[[], None],
         finish_mcp: Callable[..., None],
         finish_secrets: Callable[..., None] | None = None,
+        finish_ssh: Callable[..., None] | None = None,
         clear_secret_buffer: Callable[[], None] | None = None,
         attach_process: Callable[[str, str], None] | None = None,
     ) -> None:
@@ -63,6 +64,7 @@ class InteractionFlow:
         self.invalidate = invalidate
         self.finish_mcp = finish_mcp
         self.finish_secrets = finish_secrets
+        self.finish_ssh = finish_ssh
         self._clear_secret_buffer = clear_secret_buffer or (lambda: None)
         self._attach_process = attach_process
 
@@ -73,6 +75,14 @@ class InteractionFlow:
         if interaction.kind.startswith("secret_"):
             if self.finish_secrets is not None:
                 self.finish_secrets(interaction, cancelled=cancelled)
+            else:
+                interaction.clear_secrets()
+                self._clear_secret_buffer()
+                self.dialogs.current = None
+            return
+        if interaction.kind.startswith("ssh_"):
+            if self.finish_ssh is not None:
+                self.finish_ssh(interaction, cancelled=cancelled)
             else:
                 interaction.clear_secrets()
                 self._clear_secret_buffer()

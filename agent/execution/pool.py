@@ -323,10 +323,19 @@ class RemoteCommand:
 class PersistentSandbox:
     """一个 Bubblewrap 实例，主进程是命令 Worker。"""
 
-    def __init__(self, args: list[str], *, network: bool) -> None:
+    def __init__(
+        self,
+        args: list[str],
+        *,
+        network: bool,
+        bootstrap_bytes: bytes = b"",
+        id_prefix: str | None = None,
+    ) -> None:
         self.args = args
         self.network = network
-        self.id = f"bwrap-{'net' if network else 'offline'}-{uuid.uuid4().hex[:8]}"
+        self._bootstrap_bytes = bootstrap_bytes
+        prefix = id_prefix or f"bwrap-{'net' if network else 'offline'}"
+        self.id = f"{prefix}-{uuid.uuid4().hex[:8]}"
         self.process: subprocess.Popen[bytes] | None = None
         self.lost_reason: str | None = None
         self.generation = 0
@@ -346,6 +355,7 @@ class PersistentSandbox:
         # arrives after stop() still drain exactly once.
         self._destroy_confirmed = False
         self._idle_waiters: dict[int, tuple[threading.Event, list[bool]]] = {}
+        self._rpc_waiters: dict[int, tuple[threading.Event, list[dict[str, Any]]]] = {}
         self._ready = threading.Event()
         self._stderr: deque[bytes] = deque()
         self._stderr_size = 0
@@ -378,6 +388,14 @@ class PersistentSandbox:
             thread = threading.Thread(target=target, name=f"{self.id}-{name}", daemon=True)
             thread.start()
             self._threads.append(thread)
+        if self._bootstrap_bytes and self.process is not None and self.process.stdin is not None:
+            try:
+                with self._send_lock:
+                    self.process.stdin.write(self._bootstrap_bytes)
+                    self.process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                self.stop("bootstrap write failed")
+                raise SandboxStartError(f"failed to send worker bootstrap: {exc}") from exc
         deadline = time.monotonic() + timeout
         while not self._ready.wait(0.05):
             if self.lost_reason is not None or time.monotonic() >= deadline:
@@ -463,6 +481,32 @@ class PersistentSandbox:
         with self._lock:
             self._idle_waiters.pop(req_id, None)
             return bool(completed and box[0])
+
+    def rpc(self, op: str, payload: dict[str, Any] | None = None, *, timeout: float = 15.0) -> dict[str, Any]:
+        """Send one structured request/response RPC to a worker extension."""
+        with self._lock:
+            if self.lost_reason is not None:
+                raise SandboxLostError(self.lost_reason)
+            req_id = next(self._ids)
+            event = threading.Event()
+            box: list[dict[str, Any]] = []
+            self._rpc_waiters[req_id] = (event, box)
+        message = {**(payload or {}), "op": op, "id": req_id}
+        try:
+            self._send(message)
+        except SandboxLostError:
+            with self._lock:
+                self._rpc_waiters.pop(req_id, None)
+            raise
+        completed = event.wait(max(0.0, timeout))
+        with self._lock:
+            self._rpc_waiters.pop(req_id, None)
+            reply = box[0] if box else None
+        if not completed or reply is None:
+            if self.lost_reason is not None:
+                raise SandboxLostError(self.lost_reason)
+            raise TimeoutError(f"worker RPC {op!r} timed out after {timeout:g}s")
+        return reply
 
     def launch_isolated_command(
         self,
@@ -635,8 +679,12 @@ class PersistentSandbox:
             commands = list(self._commands.values())
             waiters = list(self._idle_waiters.values())
             self._idle_waiters.clear()
+            rpc_waiters = list(self._rpc_waiters.values())
+            self._rpc_waiters.clear()
         for event, box in waiters:
             box[0] = False
+            event.set()
+        for event, _box in rpc_waiters:
             event.set()
         for handle in commands:
             handle._fail_pending_writes(self.lost_reason or reason)
@@ -667,6 +715,15 @@ class PersistentSandbox:
                     if waiter is not None:
                         event, box = waiter
                         box[0] = bool(message.get("idle"))
+                        event.set()
+                    continue
+                if op == "rpc_result":
+                    req_id = int(message.get("id", -1))
+                    with self._lock:
+                        rpc_waiter = self._rpc_waiters.get(req_id)
+                    if rpc_waiter is not None:
+                        event, box = rpc_waiter
+                        box.append(message)
                         event.set()
                     continue
                 with self._lock:
@@ -717,10 +774,20 @@ class SandboxPool:
     不销毁沙箱。
     """
 
-    def __init__(self, launch_args: Callable[[bool], list[str]]) -> None:
+    def __init__(
+        self,
+        launch_args: Callable[[bool], list[str]],
+        *,
+        bootstrap_provider: Callable[[bool], bytes] | None = None,
+        id_prefix: str | None = None,
+        start_timeout: float = START_TIMEOUT_SECONDS,
+    ) -> None:
         from agent.execution.lifecycle import ExecutionRegistry
 
         self._launch_args = launch_args
+        self._bootstrap_provider = bootstrap_provider
+        self._id_prefix = id_prefix
+        self._start_timeout = start_timeout
         self._lock = threading.RLock()
         self._sandboxes: dict[bool, PersistentSandbox] = {}
         self.executions = ExecutionRegistry()
@@ -775,11 +842,17 @@ class SandboxPool:
             current.stop(current.lost_reason or "sandbox unhealthy")
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("sandbox acquisition timed out")
-        sandbox = PersistentSandbox(self._launch_args(network), network=network)
+        bootstrap = self._bootstrap_provider(network) if self._bootstrap_provider is not None else b""
+        sandbox = PersistentSandbox(
+            self._launch_args(network),
+            network=network,
+            bootstrap_bytes=bootstrap,
+            id_prefix=self._id_prefix,
+        )
         if deadline is None:
-            sandbox.start()
+            sandbox.start(timeout=self._start_timeout)
         else:
-            sandbox.start(timeout=min(START_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic())))
+            sandbox.start(timeout=min(self._start_timeout, max(0.0, deadline - time.monotonic())))
         self._sandboxes[network] = sandbox
         return sandbox
 

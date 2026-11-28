@@ -7,6 +7,7 @@ background and the UI only ever reads the last known summary.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import os
 import subprocess
 from dataclasses import dataclass, replace
@@ -61,11 +62,25 @@ def parse_status(output: str) -> GitSummary:
 class GitProbe:
     """Background `git status` whose last result is safe to read from a render pass."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        remote_provider: Callable[[], GitSummary | None] | None = None,
+    ) -> None:
         self.workspace = workspace
+        self.remote_provider = remote_provider
         self.summary = GitSummary(error="checking git")
 
     async def refresh(self) -> GitSummary:
+        if self.remote_provider is not None:
+            try:
+                remote = await asyncio.to_thread(self.remote_provider)
+            except Exception:  # noqa: BLE001
+                remote = GitSummary(error="git error")
+            if remote is not None:
+                self.summary = remote
+                return self.summary
         process: asyncio.subprocess.Process | None = None
         spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
         try:

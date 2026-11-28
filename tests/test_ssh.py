@@ -1,0 +1,694 @@
+"""End-to-end and contract tests for /ssh remote execution, credentials, telemetry, and CLI."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import replace
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from agent.cli.completion import SlashCompleter
+from agent.cli.commands import command_table
+from agent.cli.gitinfo import GitProbe, GitSummary
+from agent.companion.controller import Companion
+from agent.companion.monitor import Service
+from agent.companion.panel import build_panel
+from agent.execution.mutations import EditOp
+from agent.execution.pool import SandboxPool
+from agent.execution.types import ExecutionMode
+from agent.redaction import SecretRef
+from agent.runtime.approval.fingerprint import build_policy
+from agent.runtime.approval.policy import ALLOW
+from agent.runtime.approval.rules import static_rule
+from agent.runtime.permissions import (
+    PermissionMode,
+    allow_mode_available,
+    ask_interrupt_on,
+    permission_available,
+)
+from agent.secrets.store import SecretAccessError, SecretStore
+from agent.ssh.askpass import AskPassSession, KnownHostStatus, check_known_host, trust_known_host
+from agent.ssh.backend import RemoteTelemetrySnapshot, SSHExecutionBackend
+from agent.ssh.config import (
+    SSHConfigError,
+    SSHConfigStore,
+    SSHHostProfile,
+    discover_ssh_config_aliases,
+    parse_ssh_spec,
+)
+from agent.ssh.manager import SSHManager
+from agent.ssh.transport import (
+    _BOOTSTRAP_LOADER,
+    SSHConnection,
+    build_remote_worker_bootstrap,
+)
+from agent.tools.catalog import NATIVE_TOOL_NAMES, SIDE_EFFECT_TOOLS, SSH_TRANSFER_TOOLS
+
+
+# ---------------------------------------------------------------------------
+# Helpers: spawn the REAL concatenated worker.py + remote_ext.py locally
+# ---------------------------------------------------------------------------
+
+def _make_local_ssh_backend(
+    tmp_path: Path,
+    *,
+    alias: str = "gpu-box",
+    scope: str = "restricted",
+    local_skills_dir: Path | None = None,
+) -> tuple[SSHExecutionBackend, Path, Path]:
+    remote_dir = tmp_path / "remote_work"
+    remote_dir.mkdir(parents=True, exist_ok=True)
+    local_dir = tmp_path / "local_work"
+    local_dir.mkdir(parents=True, exist_ok=True)
+    protected_dir = tmp_path / "protected_cfg"
+    protected_dir.mkdir(parents=True, exist_ok=True)
+
+    bootstrap = build_remote_worker_bootstrap()
+    pool = SandboxPool(
+        lambda _net: [sys.executable, "-u", "-c", _BOOTSTRAP_LOADER, str(len(bootstrap))],
+        bootstrap_provider=lambda _net: bootstrap,
+        id_prefix=f"ssh-{alias}",
+        start_timeout=10.0,
+    )
+    profile = SSHHostProfile(
+        alias=alias,
+        host="192.0.2.10",
+        port=2222,
+        user="ubuntu",
+        remote_dir=str(remote_dir),
+        scope=scope,  # type: ignore[arg-type]
+    )
+    fake_conn = MagicMock(spec=SSHConnection)
+    fake_conn.is_alive.return_value = True
+    fake_conn.list_forwards.return_value = {}
+    fake_conn.last_error = ""
+
+    backend = SSHExecutionBackend(
+        profile,
+        fake_conn,
+        local_workspace=local_dir,
+        protected_local_paths=(protected_dir,),
+        local_skills_dir=local_skills_dir,
+        worker_pool_override=pool,
+        bootstrap_bytes=bootstrap,
+    )
+    backend.initialize()
+    return backend, remote_dir, local_dir
+
+
+# ---------------------------------------------------------------------------
+# 1. Config, ~/.ssh/config discovery, spec parsing, and SecretStore binding
+# ---------------------------------------------------------------------------
+
+def test_ssh_config_store_rejects_secrets_and_persists_0600(tmp_path: Path) -> None:
+    store = SSHConfigStore(tmp_path)
+    profile = SSHHostProfile(
+        alias="gpu-box",
+        host="10.0.0.5",
+        port=2222,
+        user="neo",
+        remote_dir="/srv/app",
+        credential_ref="SSH_CRED_GPU_BOX",
+        host_key_fingerprint="SHA256:abc123",
+    )
+    store.upsert(profile)
+    assert (store.path.stat().st_mode & 0o777) == 0o600
+
+    loaded, errors = store.load()
+    assert not errors
+    assert loaded["gpu-box"].host == "10.0.0.5"
+    assert loaded["gpu-box"].port == 2222
+    assert loaded["gpu-box"].remote_dir == "/srv/app"
+    assert loaded["gpu-box"].host_key_fingerprint == "SHA256:abc123"
+
+    # Tampered file with plaintext password field must be rejected.
+    store.path.write_text('{"version": 1, "hosts": {"bad": {"host": "1.2.3.4", "password": "leak"}}}', encoding="utf-8")
+    loaded2, errors2 = store.load()
+    assert "bad" not in loaded2
+    assert "bad" in errors2
+    assert "plaintext secrets" in errors2["bad"]
+
+
+def test_ssh_spec_validation_and_ssh_config_discovery(tmp_path: Path) -> None:
+    ssh_cfg = tmp_path / "ssh_config"
+    ssh_cfg.write_text(
+        "Host prod-api staging\n  HostName 10.1.2.3\nHost *\n  ServerAliveInterval 30\nHost *.internal\n  User ops\n",
+        encoding="utf-8",
+    )
+    aliases = discover_ssh_config_aliases(ssh_cfg)
+    assert aliases == ["prod-api", "staging"]
+
+    saved = {"gpu": SSHHostProfile(alias="gpu", host="10.0.0.8", user="ml", remote_dir="/data")}
+    p1 = parse_ssh_spec("gpu:/data/exp1", saved=saved, ssh_config_aliases=aliases)
+    assert p1.alias == "gpu" and p1.host == "10.0.0.8" and p1.remote_dir == "/data/exp1"
+
+    p2 = parse_ssh_spec("prod-api:/var/app", saved=saved, ssh_config_aliases=aliases)
+    assert p2.alias == "prod-api" and p2.source == "ssh_config" and p2.remote_dir == "/var/app"
+
+    p3 = parse_ssh_spec("alice@example.com:2200:/home/alice/repo")
+    assert p3.user == "alice" and p3.host == "example.com" and p3.port == 2200 and p3.remote_dir == "/home/alice/repo"
+
+    p4 = parse_ssh_spec("bob@[::1]:2222:/tmp")
+    assert p4.user == "bob" and p4.host == "::1" and p4.port == 2222 and p4.remote_dir == "/tmp"
+
+    with pytest.raises(SSHConfigError):
+        parse_ssh_spec("-oProxyCommand=evil")
+    with pytest.raises(SSHConfigError):
+        SSHHostProfile(alias="disconnect", host="10.0.0.1")
+
+
+def test_secret_store_ssh_consumer_fingerprint_binding(tmp_path: Path) -> None:
+    secrets = SecretStore(tmp_path)
+    manager = SSHManager(config_dir=tmp_path, secret_store=secrets, local_workspace=tmp_path)
+    profile = SSHHostProfile(
+        alias="gpu",
+        host="10.0.0.9",
+        user="neo",
+        host_key_fingerprint="SHA256:fp-original",
+        source="saved",
+    )
+    manager.add_profile(profile)
+    updated = manager.store_bound_credential(profile, "super-secret-pass", storage="persistent", session_id="s1")
+
+    # Never leaks into sandbox command env!
+    assert secrets.sandbox_env_for_session("s1") == {}
+    # Resolves cleanly when profile & host key fingerprint match.
+    assert manager.resolve_bound_credential(updated, session_id="s1") == "super-secret-pass"
+    # Redaction refs include the stored SSH secret!
+    assert any(ref.value == "super-secret-pass" for ref in secrets.redaction_refs(session_id="s1"))
+
+    # Changing host IP or host key fingerprint MUST reject credential consumption!
+    tampered_host = replace(updated, host="10.0.0.99")
+    with pytest.raises(SecretAccessError):
+        manager.resolve_bound_credential(tampered_host, session_id="s1")
+
+    tampered_fp = replace(updated, host_key_fingerprint="SHA256:fp-mitm")
+    with pytest.raises(SecretAccessError):
+        manager.resolve_bound_credential(tampered_fp, session_id="s1")
+
+
+# ---------------------------------------------------------------------------
+# 2. AskPass Unix socket helper & known_hosts TOFU / MITM rejection
+# ---------------------------------------------------------------------------
+
+def test_askpass_session_transfers_secret_and_cleans_up() -> None:
+    seen: list[str] = []
+
+    def handler(prompt: str) -> str | None:
+        seen.append(prompt)
+        return "my-passphrase-123" if "passphrase" in prompt.lower() else None
+
+    with AskPassSession(handler) as askpass:
+        env = {**os.environ, **askpass.env_overlay()}
+        helper = Path(env["SSH_ASKPASS"])
+        sock = Path(env["DEEP_AGENT_ASKPASS_SOCK"])
+        assert helper.is_file() and sock.exists()
+        assert (helper.stat().st_mode & 0o777) == 0o700
+        assert (sock.stat().st_mode & 0o777) == 0o600
+
+        ok = subprocess.run([str(helper), "Enter passphrase for key:"], env=env, capture_output=True, text=True)
+        assert ok.returncode == 0
+        assert ok.stdout == "my-passphrase-123"
+
+        cancelled = subprocess.run([str(helper), "Other prompt:"], env=env, capture_output=True, text=True)
+        assert cancelled.returncode != 0
+        assert cancelled.stdout == ""
+
+    assert seen == ["Enter passphrase for key:", "Other prompt:"]
+    assert not helper.exists()
+    assert not sock.exists()
+
+
+def test_known_hosts_tofu_and_changed_key_hard_reject(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    kh = tmp_path / "known_hosts"
+    key_line_1 = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyOne"
+    key_line_2 = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyTwo"
+
+    monkeypatch.setattr(
+        "agent.ssh.askpass._scan_host_keys",
+        lambda host, port, timeout=6.0: [("SHA256:fp1", "ssh-ed25519", key_line_1)],
+    )
+    monkeypatch.setattr(
+        "agent.ssh.askpass._lookup_known_hosts",
+        lambda host, port, path: (
+            [("SHA256:fp1", "ssh-ed25519", key_line_1)]
+            if path.is_file() and key_line_1 in path.read_text(encoding="utf-8")
+            else []
+        ),
+    )
+
+    unknown = check_known_host("example.com", 22, known_hosts=kh)
+    assert unknown.status == "unknown"
+    assert unknown.fingerprint == "SHA256:fp1"
+
+    trust_known_host(unknown.key_line, known_hosts=kh)
+    assert (kh.stat().st_mode & 0o777) == 0o600
+
+    trusted = check_known_host("example.com", 22, known_hosts=kh)
+    assert trusted.status == "trusted"
+
+    # Now simulate remote host presenting a different key -> MUST hard-reject as changed!
+    monkeypatch.setattr(
+        "agent.ssh.askpass._scan_host_keys",
+        lambda host, port, timeout=6.0: [("SHA256:fp-mitm", "ssh-ed25519", key_line_2)],
+    )
+    changed = check_known_host("example.com", 22, known_hosts=kh)
+    assert changed.status == "changed"
+    assert "HOST KEY CHANGED" in changed.error
+
+
+# ---------------------------------------------------------------------------
+# 3. Real Remote Worker (worker.py + remote_ext.py) & SSHExecutionBackend
+# ---------------------------------------------------------------------------
+
+def test_remote_worker_files_scope_edit_batch_and_local_skills(tmp_path: Path) -> None:
+    skills_dir = tmp_path / "local_skills"
+    (skills_dir / "demo").mkdir(parents=True)
+    (skills_dir / "demo" / "SKILL.md").write_text("# Demo Skill\n", encoding="utf-8")
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("outside-secret\n", encoding="utf-8")
+
+    backend, remote_dir, _local_dir = _make_local_ssh_backend(tmp_path, local_skills_dir=skills_dir)
+    try:
+        # Local skills stay readable at /skills while remote workspace is remote_dir.
+        skill_read = backend.read("/skills/demo/SKILL.md")
+        assert skill_read.error is None and skill_read.file_data is not None
+        assert "# Demo Skill" in skill_read.file_data["content"]
+
+        # Missing file ls returns `: path_not_found` for WriteOperationMiddleware parity.
+        missing_ls = backend.ls(str(remote_dir / "new.py"))
+        assert missing_ls.error is not None and missing_ls.error.endswith(": path_not_found")
+
+        # Write + read + ls + grep + glob inside remote_dir.
+        target = str(remote_dir / "app.py")
+        assert backend.write(target, "alpha = 1\nbeta = 2\ngamma = 3\n").error is None
+        read_res = backend.read(target, offset=0, limit=10)
+        assert read_res.error is None and read_res.total_lines == 3 and read_res.start_line == 1 and read_res.end_line == 3
+
+        # Atomic edit_batch rollback on partial failure.
+        failed_batch = backend.edit_batch(target, [EditOp("alpha = 1", "alpha = 10"), EditOp("nonexistent", "x")])
+        assert failed_batch.error is not None and failed_batch.failed_index == 1
+        assert "alpha = 1\n" in backend.read(target).file_data["content"]  # unchanged!
+
+        # Atomic edit_batch success.
+        ok_batch = backend.edit_batch(target, [EditOp("alpha = 1", "alpha = 10"), EditOp("gamma = 3", "gamma = 30")])
+        assert ok_batch.error is None and len(ok_batch.outcomes) == 2
+        assert ok_batch.outcomes[0].start_lines == (1,)
+        assert ok_batch.outcomes[1].start_lines == (3,)
+
+        grep_res = backend.grep("gamma = 30", path=str(remote_dir))
+        assert grep_res.error is None and len(grep_res.matches or []) == 1
+        glob_res = backend.glob("*.py", path=str(remote_dir))
+        assert glob_res.error is None and any(m["path"].endswith("app.py") for m in (glob_res.matches or []))
+
+        # Restricted scope blocks paths outside remote_dir.
+        denied = backend.read(str(outside))
+        assert denied.error is not None and "Permission denied" in denied.error
+
+        # Switching to full-access allows reading outside remote_dir.
+        backend.set_scope("full-access")
+        allowed = backend.read(str(outside))
+        assert allowed.error is None and allowed.file_data is not None
+        assert "outside-secret" in allowed.file_data["content"]
+    finally:
+        backend.close(stop_services=True)
+
+
+def test_remote_worker_execute_interactive_detached_service_monitoring_and_stop(tmp_path: Path) -> None:
+    backend, remote_dir, _local_dir = _make_local_ssh_backend(tmp_path)
+    try:
+        # Sync execute runs in remote_dir.
+        res = backend.execute("pwd")
+        assert res.exit_code == 0
+        assert str(remote_dir) in (res.output or "")
+
+        # Interactive pipe execute + write_stdin works identically to bwrap.
+        yielded = backend.execute(
+            f"{sys.executable} -u -c 'x=input(); print(\"ECHO:\"+x, flush=True)'",
+            yield_time=0.2,
+            stdin_mode="pipe",
+        )
+        assert yielded.running and yielded.execution_id
+        reply = backend.write_stdin(yielded.execution_id, chars="hello-ssh\n", yield_time=2.0)
+        assert not reply.running
+        assert "ECHO:hello-ssh" in (reply.output or "")
+
+        # Launch a detached background job and confirm telemetry discovers it via DEEP_AGENT_EXECUTION_OWNER!
+        bg = backend.execute("nohup sleep 25 >/dev/null 2>&1 &", timeout=5)
+        assert bg.exit_code == 0
+
+        found = None
+        for _ in range(10):
+            snap = backend.sample_telemetry(timeout=2.0)
+            assert snap.connected
+            found = next((row for row in snap.services if row.name == "sleep"), None)
+            if found is not None:
+                break
+            time.sleep(0.1)
+        assert found is not None
+        assert found.target == "ssh:gpu-box"
+
+        # Stopping CLI-started remote services terminates the detached sleep process.
+        stopped = backend.stop_remote_services(timeout=4.0)
+        assert found.pid in stopped["stopped"]
+        after = backend.sample_telemetry(timeout=2.0)
+        assert all(row.pid != found.pid for row in after.services)
+    finally:
+        backend.close(stop_services=True)
+
+
+def test_remote_worker_git_lain_repo_proxy_and_fail_closed_disconnect(tmp_path: Path) -> None:
+    backend, remote_dir, local_dir = _make_local_ssh_backend(tmp_path)
+    try:
+        # Prepare a git repo + source file + private file on the remote side.
+        subprocess.run(["git", "init", "-b", "main"], cwd=remote_dir, check=True, capture_output=True)
+        (remote_dir / "main.py").write_text("TOKEN='secret-value-123456'\nprint('hello_remote')\n", encoding="utf-8")
+        (remote_dir / "secrets.yaml").write_text("api_key: topsecret\n", encoding="utf-8")
+        subprocess.run(["git", "add", "main.py"], cwd=remote_dir, check=True, capture_output=True)
+
+        # GitProbe routes to remote git_status!
+        probe = GitProbe(local_dir, remote_provider=backend.git_status)
+        summary = asyncio.run(probe.refresh())
+        assert summary.available and summary.branch == "main" and summary.changed == 1
+
+        # Talk TO Lain read-only proxy reads source with redaction and blocks private files.
+        redacted = backend.remote_repository_read(
+            "main.py", 1, 10, secrets=(SecretRef("REMOTE_TOK", "secret-value-123456"),),
+        )
+        assert "$REMOTE_TOK" in redacted
+        assert "secret-value-123456" not in redacted
+        assert backend.remote_repository_read("secrets.yaml", 1, 10) == "File unavailable."
+        search_hit = backend.remote_repository_search("hello_remote")
+        assert "main.py:2" in search_hit
+
+        # Transfer path boundary validation: blocks protected local dir & local workspace escape.
+        with pytest.raises(PermissionError):
+            backend._validate_local_transfer_path(str(tmp_path / "protected_cfg" / "config.yaml"), for_write=False)
+        with pytest.raises(PermissionError):
+            backend._validate_local_transfer_path("/etc/passwd", for_write=False)
+        with pytest.raises(PermissionError):
+            backend._validate_remote_transfer_path("/etc/hosts")
+
+        # Fail-closed on disconnect: NEVER executes locally!
+        backend.mark_disconnected("network drop")
+        exec_res = backend.execute("echo should-not-run-locally")
+        assert exec_res.exit_code == 125
+        assert "disconnected" in (exec_res.output or "").lower()
+        assert "should-not-run-locally" not in (exec_res.output or "")
+        read_res = backend.read(str(remote_dir / "main.py"))
+        assert read_res.error is not None and "disconnected" in read_res.error.lower()
+    finally:
+        backend.close(stop_services=True)
+
+
+# ---------------------------------------------------------------------------
+# 4. Permissions, Approval Rules, Fingerprint & Companion Panel Rendering
+# ---------------------------------------------------------------------------
+
+def test_ssh_permissions_approval_rules_and_policy_fingerprint(tmp_path: Path) -> None:
+    assert "ssh_upload" in SSH_TRANSFER_TOOLS and "ssh_download" in SSH_TRANSFER_TOOLS
+    assert SSH_TRANSFER_TOOLS <= SIDE_EFFECT_TOOLS
+    assert SSH_TRANSFER_TOOLS <= NATIVE_TOOL_NAMES
+    assert "ssh_upload" in ask_interrupt_on() and "ssh_download" in ask_interrupt_on()
+    assert allow_mode_available(ExecutionMode.REMOTE_SSH)
+    assert permission_available(PermissionMode.AUTO, execution_mode=ExecutionMode.REMOTE_SSH, has_deepseek_key=True)
+
+    backend, remote_dir, _ = _make_local_ssh_backend(tmp_path, alias="prod")
+    try:
+        gated = set(ask_interrupt_on())
+        # On REMOTE_SSH, execute, file mutations, non-empty write_stdin, and transfers NEVER auto-skip review!
+        assert static_rule({"name": "execute", "args": {"command": "ls"}}, gated=gated, backend=backend, sandbox_mode="restricted") is None
+        assert static_rule({"name": "write", "args": {"file_path": str(remote_dir / "a.py")}}, gated=gated, backend=backend, sandbox_mode="restricted") is None
+        assert static_rule({"name": "ssh_upload", "args": {"local_path": "a", "remote_path": "b"}}, gated=gated, backend=backend, sandbox_mode="restricted") is None
+        assert static_rule({"name": "write_stdin", "args": {"execution_id": "x", "chars": "y\n"}}, gated=gated, backend=backend, sandbox_mode="restricted") is None
+        # Empty write_stdin output poll still stays allowed.
+        assert static_rule({"name": "write_stdin", "args": {"execution_id": "x", "chars": ""}}, gated=gated, backend=backend, sandbox_mode="restricted") == ALLOW
+
+        env1, fp1 = build_policy(backend=backend, sandbox_config=None, ask_only=False, trust_env=False)
+        assert env1 is not None and env1["ssh_alias"] == "prod"
+        assert "no local bwrap" in env1["sandbox"]
+
+        backend.profile = replace(backend.profile, alias="staging", host="192.0.2.20")
+        env2, fp2 = build_policy(backend=backend, sandbox_config=None, ask_only=False, trust_env=False)
+        assert fp1 != fp2 and env2["ssh_alias"] == "staging"
+    finally:
+        backend.close(stop_services=True)
+
+
+def test_companion_panel_renders_ssh_services_forwarded_ports_and_header(tmp_path: Path) -> None:
+    companion = Companion(
+        workspace=tmp_path,
+        config_dir=tmp_path / "cfg",
+        session=lambda: "thread-ssh",
+        geometry=lambda: (46, 12),
+        invalidate=lambda: None,
+        timezone=None,
+        target_header_provider=lambda: ("SSH·gpu-box", "Ubuntu 24.04"),
+    )
+    companion.telemetry_target = "ssh:gpu-box"
+    companion.telemetry_connected = True
+    companion.services = (
+        Service(
+            host_pid=4242,
+            started="100",
+            pid=4242,
+            name="uvicorn",
+            sandbox=False,
+            ports=(8000,),
+            target="ssh:gpu-box",
+            forwarded_ports=((8000, 8000),),
+        ),
+    )
+    assert companion.target_header() == ("SSH·gpu-box", "Ubuntu 24.04")
+
+    # Verify SlashCompleter exposes /ssh and host aliases.
+    completer = SlashCompleter(
+        command_table(),
+        ssh_entries=lambda: [("gpu-box", "ubuntu@10.0.0.5 · /srv/app [saved]")],
+    )
+    from prompt_toolkit.document import Document
+
+    root_completions = [c.text for c in completer.get_completions(Document("/ss"), None)]
+    assert "/ssh" in root_completions
+    sub_completions = [c.text for c in completer.get_completions(Document("/ssh g"), None)]
+    assert "gpu-box" in sub_completions
+    sub_cmds = [c.text for c in completer.get_completions(Document("/ssh d"), None)]
+    assert "disconnect" in sub_cmds and "download" in sub_cmds
+
+
+# ---------------------------------------------------------------------------
+# 5. AgentRunner safe-point SSH switching & /ssh CLI UI flows
+# ---------------------------------------------------------------------------
+
+def test_runner_ssh_activate_downgrades_allow_and_deactivate_restores_local(tmp_path: Path) -> None:
+    from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+    from langchain_core.messages import AIMessage
+    from agent.execution.backend import BackendSelection
+    from agent.execution.filesystem import LineNumberedFilesystemBackend
+    from agent.execution.policy import SandboxConfig
+    from agent.runtime.runner import AgentRunner
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    fake_model = GenericFakeChatModel(messages=iter([AIMessage(content="ok")]))
+
+    class _FakeLocalSandbox(LineNumberedFilesystemBackend):
+        id = "local-fake"
+
+        def execute(self, command: str, *, timeout: int | None = None):
+            from deepagents.backends.protocol import ExecuteResponse
+            return ExecuteResponse(output="local", exit_code=0, truncated=False)
+
+    local_backend = _FakeLocalSandbox(root_dir=local_ws, virtual_mode=True)
+    runner = AgentRunner(
+        model=fake_model,
+        backend=local_backend,
+        sandbox_config=SandboxConfig(workspace=local_ws, protected_config_dir=tmp_path / "cfg"),
+        workspace=local_ws,
+    )
+    # Mark local selection as SANDBOXED so ALLOW can be enabled before switching to SSH.
+    runner._local_backend_selection = BackendSelection(local_backend, ExecutionMode.SANDBOXED)
+    runner.prepared.backend_selection = runner._local_backend_selection
+    runner.prepared.execution_mode = ExecutionMode.SANDBOXED
+    runner.configuration.permission_mode = PermissionMode.ALLOW
+
+    ssh_backend, remote_dir, _ = _make_local_ssh_backend(tmp_path, alias="prod-gpu")
+    runner.ssh._active_profile = ssh_backend.profile
+    runner.ssh._active_backend = ssh_backend
+
+    try:
+        assert not runner.is_ssh_active()
+        assert "ssh_upload" not in runner.prepared.model_tool_names
+
+        events = []
+        runner.request_ssh_activate(ssh_backend)
+        assert runner.apply_pending_config_if_idle(events.append)
+        assert runner.is_ssh_active()
+        assert runner.prepared.execution_mode is ExecutionMode.REMOTE_SSH
+        # Entering SSH MUST auto-downgrade ALLOW -> ASK!
+        assert runner.permission_mode() is PermissionMode.ASK
+        assert "ssh_upload" in runner.prepared.model_tool_names
+        assert "ssh_download" in runner.prepared.model_tool_names
+
+        # Environment context honestly reports remote SSH and no local bwrap.
+        env_text = runner.execute_environment_context()
+        assert "prod-gpu" in env_text
+        assert "no local bwrap" in env_text
+        assert str(remote_dir) in env_text
+
+        # /sandbox full-access switches remote scope cleanly.
+        runner.request_sandbox_mode("full-access")
+        assert runner.apply_pending_config_if_idle()
+        assert runner.sandbox_mode() == "full-access"
+        assert ssh_backend.scope == "full-access"
+
+        # Deactivate returns cleanly to local mode and removes SSH transfer tools.
+        runner.request_ssh_deactivate(stop_services=False)
+        assert runner.apply_pending_config_if_idle()
+        assert not runner.is_ssh_active()
+        assert runner.prepared.execution_mode is ExecutionMode.SANDBOXED
+        assert "ssh_upload" not in runner.prepared.model_tool_names
+    finally:
+        runner.close()
+
+
+def test_companion_monitor_remote_transitions_avoid_false_stop_spam(tmp_path: Path) -> None:
+    svc1 = Service(host_pid=101, started="10", pid=101, name="uvicorn", sandbox=False, ports=(8000,), target="ssh:gpu")
+    svc2 = Service(host_pid=202, started="20", pid=202, name="worker", sandbox=False, ports=(), target="ssh:gpu")
+    states = iter([
+        ("ssh:gpu", RemoteTelemetrySnapshot((12, 85, 40, 20), None, (svc1,), connected=True)),
+        ("ssh:gpu", RemoteTelemetrySnapshot((15, 90, 42, 20), None, (svc1, svc2), connected=True)),
+        ("ssh:gpu", RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=False)),
+        ("ssh:gpu", RemoteTelemetrySnapshot((10, 50, 40, 20), None, (svc1,), connected=True)),
+    ])
+    last = [None]
+
+    def provider():
+        try:
+            last[0] = next(states)
+        except StopIteration:
+            pass
+        return last[0]
+
+    companion = Companion(
+        workspace=tmp_path,
+        config_dir=tmp_path / "cfg",
+        session=lambda: "s-mon",
+        geometry=lambda: (46, 12),
+        invalidate=lambda: None,
+        timezone=None,
+        telemetry_provider=provider,
+    )
+
+    async def _run_ticks() -> None:
+        orig_sleep = asyncio.sleep
+        ticks = 0
+
+        async def fast_sleep(_delay: float) -> None:
+            nonlocal ticks
+            ticks += 1
+            if ticks >= 4:
+                raise asyncio.CancelledError
+            await orig_sleep(0)
+
+        import agent.companion.controller as ctrl_mod
+        saved_sleep = ctrl_mod.asyncio.sleep
+        ctrl_mod.asyncio.sleep = fast_sleep
+        try:
+            await companion.monitor()
+        except asyncio.CancelledError:
+            pass
+        finally:
+            ctrl_mod.asyncio.sleep = saved_sleep
+
+    asyncio.run(_run_ticks())
+    messages = [msg for _stamp, speaker, msg in companion.logs if speaker == "Status"]
+    assert any("远程服务已启动 [gpu]：worker" in msg for msg in messages)
+    assert any("SSH 连接已断开（gpu）" in msg for msg in messages)
+    assert any("SSH 连接已恢复（gpu）" in msg for msg in messages)
+    # Disconnect must NOT spam fake stop events!
+    assert not any("远程服务已停止 [gpu]：uvicorn" in msg for msg in messages)
+
+
+def test_ssh_ui_menu_add_remove_and_disconnect_modal(tmp_path: Path) -> None:
+    from agent.cli.ssh_ui import finish_ssh_interaction, handle_ssh_command
+    from agent.cli.view_state import DialogState
+
+    secrets = SecretStore(tmp_path)
+    manager = SSHManager(config_dir=tmp_path, secret_store=secrets, local_workspace=tmp_path)
+    system_msgs: list[tuple[str, bool]] = []
+    panels: list[tuple[str, str]] = []
+    spawned: list[Any] = []
+
+    class _FakeRunner:
+        ssh = manager
+        thread_id = "t1"
+        def is_ssh_active(self) -> bool:
+            return manager.is_active
+        def ssh_status(self) -> dict[str, Any]:
+            return manager.status_summary()
+        def list_active_executions(self) -> list[dict[str, Any]]:
+            return []
+
+    class _FakeApp:
+        def __init__(self) -> None:
+            self.runner = _FakeRunner()
+            self.dialogs = DialogState()
+            self.sessions = SimpleNamespace(waiting=False, wait_status=lambda: "")
+            self.state = SimpleNamespace(
+                running=False,
+                add_system=lambda msg, error=False: system_msgs.append((msg, error)),
+                add_command_panel=lambda title, body: panels.append((title, body)),
+            )
+            self.application = SimpleNamespace(invalidate=lambda: None)
+            self.companion = SimpleNamespace(services=())
+            self._ssh_draft: dict[str, Any] = {}
+            self._ssh_task = None
+            self.lifecycle = SimpleNamespace(spawn=lambda coro, **_kw: spawned.append(coro))
+        def set_status(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+        def _clear_secret_buffer(self) -> None:
+            pass
+        async def _run_blocking(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
+            return fn(*args, **kwargs)
+
+    app = _FakeApp()
+
+    # /ssh opens interactive menu
+    asyncio.run(handle_ssh_command(app, ""))
+    assert app.dialogs.current is not None and app.dialogs.current.kind == "ssh_menu"
+
+    # /ssh add wizard saves profile to ssh.json
+    app.dialogs.current = None
+    asyncio.run(handle_ssh_command(app, "add"))
+    assert app.dialogs.current is not None and app.dialogs.current.kind == "ssh_add_alias"
+    app.dialogs.current.values["alias"] = "devbox"
+    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    assert app.dialogs.current.kind == "ssh_add_target"
+    app.dialogs.current.values["target"] = "neo@10.0.0.12:2222:/srv/repo"
+    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    assert app.dialogs.current.kind == "ssh_add_options"
+    app.dialogs.current.values["identity_file"] = ""
+    app.dialogs.current.values["scope"] = "restricted"
+    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    assert app.dialogs.current is None
+
+    saved, _ = manager.store.load()
+    assert "devbox" in saved and saved["devbox"].port == 2222 and saved["devbox"].remote_dir == "/srv/repo"
+
+    # /ssh status renders panel with saved host
+    asyncio.run(handle_ssh_command(app, "status"))
+    assert panels and "devbox" in panels[-1][1]
+
+    # /ssh remove deletes saved profile
+    asyncio.run(handle_ssh_command(app, "remove devbox"))
+    saved2, _ = manager.store.load()
+    assert "devbox" not in saved2

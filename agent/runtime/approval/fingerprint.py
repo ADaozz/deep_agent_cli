@@ -20,6 +20,27 @@ def build_policy(
     trust_env: bool,
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Return (reviewer environment, fingerprint). Environment secret values enter the fingerprint as hashes only."""
+    if getattr(backend, "target_key", "").startswith("ssh:"):
+        profile = getattr(backend, "profile", None)
+        alias = getattr(profile, "alias", "remote")
+        target = profile.display_target() if profile is not None else alias
+        scope = str(getattr(backend, "scope", "restricted"))
+        remote_dir = str(getattr(backend, "workspace_root", "~"))
+        environment = {
+            "workspace": remote_dir,
+            "sandbox": f"remote-ssh ({scope}, no local bwrap)",
+            "ssh_alias": alias,
+            "ssh_target": target,
+            "network_policy": "remote-host-network",
+            "read_write_mounts": [],
+        }
+        policy = {
+            **environment,
+            "backend": type(backend).__qualname__,
+            "host_key_fingerprint": getattr(profile, "host_key_fingerprint", "") if profile is not None else "",
+            "trust_env": bool(trust_env),
+        }
+        return environment, sha256(json.dumps(policy, sort_keys=True).encode()).hexdigest()
     if sandbox_config is None:
         return None, None
     read_only, read_write = effective_user_mounts(sandbox_config)

@@ -12,6 +12,7 @@ from agent.runtime.approval.types import Decision
 from agent.tools.catalog import (
     EXECUTE_TOOL,
     FILE_MUTATION_TOOLS,
+    SSH_TRANSFER_TOOLS,
     WEB_TOOLS,
     WRITE_STDIN_TOOL,
     write_stdin_is_side_effect,
@@ -47,15 +48,24 @@ def static_rule(
         return ALLOW_TRUSTED_MCP
     if name not in gated or name in WEB_TOOLS:
         return ALLOW
+    if name in SSH_TRANSFER_TOOLS:
+        return None
+    is_remote_ssh = str(getattr(backend, "target_key", "")).startswith("ssh:")
     if name in FILE_MUTATION_TOOLS:
+        if is_remote_ssh:
+            return None
         in_workspace = isinstance(backend, WorkspaceCompositeBackend) and backend.is_workspace_mutation(
             args.get("file_path"))
         return ALLOW_WORKSPACE if in_workspace else None
     if name == EXECUTE_TOOL:
+        if is_remote_ssh:
+            return None
         return ALLOW_SANDBOXED if sandbox_mode == "restricted" and not network_requested(args) else None
     if name == WRITE_STDIN_TOOL:
         if not write_stdin_is_side_effect(args):
             return ALLOW  # output poll only
+        if is_remote_ssh:
+            return None
         interactive = interactive_backend(backend)
         execution_id = str(args.get("execution_id") or "")
         info = interactive.execution_info(execution_id, thread_id=thread_id) if interactive is not None else None

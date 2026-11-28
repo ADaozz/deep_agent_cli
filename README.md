@@ -51,6 +51,7 @@
 - **实时输出与后台运行**：命令支持设置 `yield_time`；到期时若进程仍在运行，工具先返回当前输出与 `execution_id`，进程继续在后台执行。支持 Pipe 与 PTY 两种模式。
 - **标准输入控制**：Agent 可通过 `write_stdin` 向运行中的进程写入输入、轮询输出或终止进程；用户也可以在终端输入 `/stdin` 接管交互输入（PTY 下 `Ctrl+C` / `Ctrl+D` 发送信号，Pipe 下取消或关闭输入，`Esc` 脱离而不终止进程）。
 - **代码搜索**：沙箱内置只读挂载的 `rg`（ripgrep），用于代码搜索与文件查找。
+- **远程 SSH 操作（`/ssh`）**：通过系统 OpenSSH `ControlMaster` 连接远程主机，在远端常驻零依赖标准库 Worker，将命令执行、文件工具与 SubAgent 整体切到远端主机，支持 `SecretStore` 凭据复用、TOFU 主机密钥确认、受审批的文件传输（`ssh_upload` / `ssh_download`）与动态本地端口转发（`/ssh forward`）；右侧 Lain Companion 同步切为远端资源、Git 与服务监控。
 
 ### SubAgent 委派
 

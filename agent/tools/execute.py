@@ -55,14 +55,48 @@ _SEARCH_UNAVAILABLE = (
 )
 
 
+_REMOTE_SSH_COMMON = (
+    "Execute a shell command directly on the connected remote SSH host ({ssh_alias}) at {workspace_root}. "
+    "There is NO local Bubblewrap sandbox isolation: commands run with the remote SSH user's real OS permissions "
+    "and use the remote host's network directly. Each call starts a new shell; cwd changes and shell variables "
+    "do not persist, while files and detached background processes (e.g. nohup ... &) persist on the remote host."
+)
+_REMOTE_ASK_POLICY = " Ask mode requires approval before each remote execute."
+_REMOTE_AUTO_POLICY = " Auto mode reviews each remote execute under the approval policy."
+_REMOTE_ALLOW_POLICY = " Allow mode runs remote execute without approval (HIGH RISK)."
+
+
 def _execute_description(
     *,
     permission: PermissionMode,
     workspace_root: str = "/workspace",
     interactive_capable: bool = True,
+    execution_mode: Any = None,
+    ssh_alias: str = "",
+    remote_has_rg: bool | None = None,
 ) -> str:
+    from agent.execution.types import ExecutionMode
     from agent.runtime.permissions import PermissionMode
     from agent.execution.ripgrep import resolve_rg
+
+    if execution_mode is ExecutionMode.REMOTE_SSH:
+        if permission is PermissionMode.ALLOW:
+            policy = _REMOTE_ALLOW_POLICY
+        elif permission is PermissionMode.AUTO:
+            policy = _REMOTE_AUTO_POLICY
+        else:
+            policy = _REMOTE_ASK_POLICY
+        common = _REMOTE_SSH_COMMON + (_INTERACTIVE_GUIDANCE if interactive_capable else "")
+        rg_note = (
+            " ripgrep (rg) is available on the remote host."
+            if remote_has_rg else
+            " Use read, edit, write, ls, glob, and grep for remote file operations."
+        )
+        return (
+            (common + policy + rg_note)
+            .replace("{workspace_root}", workspace_root)
+            .replace("{ssh_alias}", ssh_alias or "remote")
+        )
 
     if permission is PermissionMode.ALLOW:
         policy = _ALLOW_POLICY
@@ -91,6 +125,7 @@ def build_execute_tool(
     backend: SandboxBackendProtocol,
     *,
     permission: PermissionMode | None = None,
+    execution_mode: Any = None,
 ) -> BaseTool:
     """绑定到沙箱 backend 的 shell execute。
 
@@ -141,6 +176,8 @@ def build_execute_tool(
         output = response.output or ""
         return output, _artifact_from_response(response)
 
+    profile = getattr(backend, "profile", None)
+    remote_info = getattr(backend, "remote_info", None)
     return StructuredTool.from_function(
         func=execute_interactive if interactive_exec is not None else execute_sync,
         name="execute",
@@ -149,6 +186,9 @@ def build_execute_tool(
             permission=permission,
             workspace_root=getattr(backend, "workspace_root", "/workspace"),
             interactive_capable=interactive_exec is not None,
+            execution_mode=execution_mode,
+            ssh_alias=getattr(profile, "alias", "") if profile is not None else "",
+            remote_has_rg=bool(remote_info.get("has_rg")) if isinstance(remote_info, dict) else None,
         ),
     )
 

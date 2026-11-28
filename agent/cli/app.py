@@ -97,6 +97,7 @@ from agent.cli.input import Keymap
 from agent.cli.interactions import InteractionController
 from agent.cli.mcp_ui import finish_mcp_interaction
 from agent.cli.secrets_ui import finish_secrets_interaction
+from agent.cli.ssh_ui import finish_ssh_interaction
 from agent.cli.pasted_content import PastedContentDraft
 from agent.cli.skills import SkillDraft
 from agent.cli.rendering import (
@@ -210,6 +211,8 @@ class CliApplication:
         self.mcp_controller = MCPController()
         self._mcp_draft: dict[str, str] = {}
         self._secret_draft: dict[str, str] = {}
+        self._ssh_draft: dict[str, Any] = {}
+        self._ssh_task: asyncio.Task[None] | None = None
         self._attached_execution: tuple[str, str] | None = None
         self._attached_pty_size: tuple[int, int] | None = None
         self._stdin_queue: deque[tuple[str, str, str, str]] = deque()
@@ -228,7 +231,7 @@ class CliApplication:
         self._renderer = TranscriptRenderer(
             ZoneInfo(timezone_name), limits=display_limits, show_header=False, theme=self.theme,
         )
-        self._git = GitProbe(self._workspace())
+        self._git = GitProbe(self._workspace(), remote_provider=self._remote_git_summary)
         self._git_summary = self._git.summary
         self._git_task: asyncio.Task[None] | None = None
 
@@ -245,6 +248,9 @@ class CliApplication:
             invalidate=lambda: self.application.invalidate(), timezone=ZoneInfo(timezone_name),
             execute_environment=runner.execute_environment_context,
             is_resizing=lambda: self.application.is_resizing if hasattr(self, "application") else False,
+            telemetry_provider=self._remote_telemetry,
+            target_header_provider=self._remote_target_header,
+            remote_repository_provider=self._remote_repository,
             inspect_session=build_session_inspector(
                 load_blocks=self._companion_session_blocks,
                 companion_provider=lambda: self.companion,
@@ -259,6 +265,7 @@ class CliApplication:
             sandbox_modes=lambda: ["restricted", "full-access", "mounts"],
             active_executions=self.runner.list_active_executions,
             theme_entries=lambda: [(item.name, f"{item.label} · {item.description}") for item in self.theme_registry.list_themes()],
+            ssh_entries=self._ssh_completion_entries,
         )
         self.buffer = Buffer(
             multiline=True,
@@ -387,6 +394,7 @@ class CliApplication:
             invalidate=lambda: self.application.invalidate(),
             finish_mcp=lambda interaction, **kwargs: finish_mcp_interaction(self, interaction, **kwargs),
             finish_secrets=lambda interaction, **kwargs: finish_secrets_interaction(self, interaction, **kwargs),
+            finish_ssh=lambda interaction, **kwargs: finish_ssh_interaction(self, interaction, **kwargs),
             clear_secret_buffer=self._clear_secret_buffer,
             attach_process=self.attach_process_input,
         )
@@ -1065,22 +1073,37 @@ class CliApplication:
         session_id = self.runner.thread_id
         title = self.session_summaries.label(session_id)
         permissions = f"{self.runner.sandbox_mode()}/{self.runner.permission_mode().value}"
+        ssh_status = self.runner.ssh_status()
+        if ssh_status.get("active"):
+            state_tag = "" if ssh_status.get("connected") else " [DISCONNECTED]"
+            server_label = f"SSH · {ssh_status['alias']} ({ssh_status['target']}){state_tag}"
+            dir_label = f"{ssh_status['remote_dir']} (local: {format_workspace_path(workspace)})"
+            perm_label = f"{permissions} (ssh-scope/permission, no bwrap)"
+        else:
+            server_label = "local AgentRuntime"
+            dir_label = format_workspace_path(workspace)
+            perm_label = f"{permissions} (sandbox/permission)"
         rows = [
             ("Model", f"{model_name} (reasoning {self.runner.reasoning_effort()})"),
             ("Model provider", model.source if model and model.source else "<unknown>"),
-            ("Directory", format_workspace_path(workspace)),
-            ("Permissions", f"{permissions} (sandbox/permission)"),
+            ("Directory", dir_label),
+            ("Permissions", perm_label),
             ("AGENTS.md", format_workspace_path(instructions) if instructions.is_file() else "<none>"),
             ("Thread name", title if title and title != session_id else "<none>"),
             ("Session", session_id or "<none>"),
         ]
+        if ssh_status.get("active") and ssh_status.get("forwards"):
+            fwd_text = ", ".join(
+                f"127.0.0.1:{lp}→:{rp}" for lp, rp in sorted(ssh_status["forwards"].items())
+            )
+            rows.append(("SSH forwards", fwd_text))
         heading = f">_ DeepAgent CLI (v{package_version()})"
         lines = [heading, "", "Visit https://github.com/ADaozz/deep_agent_cli to view project.", ""]
 
         def row(label: str, value: str) -> str:
             return f"{label + ':':<21}{value}"
 
-        lines.extend([row("Server", "local AgentRuntime"), ""])
+        lines.extend([row("Server", server_label), ""])
         lines.extend(row(label, value) for label, value in rows)
         context = format_context_meter(
             self.state.usage, self.runner.context_window(),
@@ -1425,6 +1448,7 @@ class CliApplication:
         self._clear_secret_buffer()
         self._secret_draft = {}
         self._mcp_draft = {}
+        self._ssh_draft = {}
         self.skills._clear_skill_draft()
         self.transcript.clear_transcript_selection()
         self._interaction_height_cache = None
@@ -1590,6 +1614,7 @@ class CliApplication:
         self._clear_secret_buffer()
         self._secret_draft = {}
         self._mcp_draft = {}
+        self._ssh_draft = {}
         if self.dialogs.current is not None:
             if self.dialogs.current.source == "runtime_auth" and callable(self.dialogs.current.auth_callback):
                 callback = self.dialogs.current.auth_callback
@@ -1784,7 +1809,10 @@ class CliApplication:
 
     def _footer_text(self):  # type: ignore[no-untyped-def]
         mode = self.runner.prepared.execution_mode.value.lower()
-        if mode == "sandboxed":
+        ssh_status = self.runner.ssh_status()
+        if ssh_status.get("active"):
+            mode = f"ssh:{ssh_status['alias']}" + ("" if ssh_status.get("connected") else "[OFFLINE]")
+        elif mode == "sandboxed":
             mode = "sandbox"
         perm = self.runner.permission_mode().value
         pending_permission = self.runner.pending_permission_mode()
@@ -1810,12 +1838,16 @@ class CliApplication:
         if pending_filesystem is not None:
             filesystem = f"{filesystem}→{pending_filesystem}(pending)"
         status = f" {mode}/permission:{filesystem}/{perm}"
+        workspace_display = (
+            f"{ssh_status['alias']}:{ssh_status['remote_dir']}"
+            if ssh_status.get("active") else format_workspace_path(self._workspace())
+        )
         fragments = []
         if width < get_cwidth(resume_id) + 8:
             fragments.append(("class:footer-resume-id", _truncate_cells(resume_id, width)))
         else:
             model_fit = _truncate_cells(model_label, width - get_cwidth(resume_id) - 7)
-            workspace_fit = _truncate_cells(format_workspace_path(self._workspace()),
+            workspace_fit = _truncate_cells(workspace_display,
                                             width - get_cwidth(model_fit) - get_cwidth(resume_id) - 7)
             fragments.extend([("class:footer", " "), ("class:footer-workspace", workspace_fit),
                               ("class:footer", " · "), ("class:footer-model", model_fit),
@@ -1869,6 +1901,40 @@ class CliApplication:
     def _companion_profile(self):
         model = self.runner.current_model()
         return (model.id if model else "fixed model", self.runner.reasoning_effort())
+
+    def _remote_telemetry(self):
+        backend = self.runner.ssh.active_backend
+        if backend is None or not self.runner.is_ssh_active():
+            return None
+        return backend.target_key, backend.sample_telemetry()
+
+    def _remote_target_header(self) -> tuple[str, str] | None:
+        backend = self.runner.ssh.active_backend
+        if backend is None or not self.runner.is_ssh_active():
+            return None
+        return backend.target_header()
+
+    def _remote_repository(self):
+        backend = self.runner.ssh.active_backend
+        if backend is None or not self.runner.is_ssh_active():
+            return None
+        return backend
+
+    def _remote_git_summary(self):
+        backend = self.runner.ssh.active_backend
+        if backend is None or not self.runner.is_ssh_active():
+            return None
+        return backend.git_status()
+
+    def _ssh_completion_entries(self) -> list[tuple[str, str]]:
+        try:
+            profiles, _ = self.runner.ssh.list_profiles()
+        except Exception:  # noqa: BLE001
+            return []
+        return [
+            (item.alias, f"{item.display_target()} · {item.remote_dir} [{item.source}]")
+            for item in profiles
+        ]
 
     def _on_event_thread(self, event: RunEvent) -> None:
         epoch = _RUN_EPOCH.get()

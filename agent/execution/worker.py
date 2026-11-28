@@ -20,6 +20,8 @@ Worker -> 宿主: {"op": "ready"} | {"op": "out", "id": N, "data": base64, "stre
 stdin 读到 EOF 表示宿主已退出或要求关闭沙箱：Worker 退出，PID 命名空间会带走
 沙箱里剩下的全部进程。
 """
+from __future__ import annotations
+
 import base64
 from collections import deque
 import fcntl
@@ -64,12 +66,15 @@ def _build_child_env(owner, extra_env):
 _send_lock = threading.Lock()
 _running_lock = threading.RLock()
 _running: dict[int, subprocess.Popen[bytes]] = {}
+_running_commands: dict[int, str] = {}
+_active_owners: dict[int, str] = {}
 _stdin_modes: dict[int, str] = {}
 _pty_masters: dict[int, int] = {}
 _inputs: dict[int, "_InputQueue"] = {}
 _killed_before_start: set[int] = set()
 _control_out = -1
 _baseline_pids: frozenset[int] = frozenset()
+_EXTRA_OPS: dict[str, object] = {}
 
 # Child-side helper: new process, single-threaded — safe for setsid + TIOCSCTTY.
 # argv: status_fd, slave_fd, command. Writes one status byte then execs.
@@ -266,9 +271,11 @@ def _fail_queue_items(request_id: int, state: _InputQueue, error: str, *, remove
 
 
 def _run(
-    request_id, command=None, argv=None, cwd=WORKDIR, mount_identity=None, file=None,
+    request_id, command=None, argv=None, cwd=None, mount_identity=None, file=None,
     owner=None, stdin_mode="none", env=None,
 ):
+    if cwd is None:
+        cwd = WORKDIR
     descriptors = []
     structured = argv is not None
     stdin_mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
@@ -410,6 +417,10 @@ def _run(
     _set_nonblocking(wake_w)
     with _running_lock:
         _running[request_id] = process
+        if command is not None:
+            _running_commands[request_id] = str(command)
+        if owner:
+            _active_owners[request_id] = str(owner)
         _stdin_modes[request_id] = stdin_mode
         if master_fd is not None:
             _pty_masters[request_id] = master_fd
@@ -634,6 +645,8 @@ def _run(
                     pass
         with _running_lock:
             _running.pop(request_id, None)
+            _running_commands.pop(request_id, None)
+            _active_owners.pop(request_id, None)
             _stdin_modes.pop(request_id, None)
             _pty_masters.pop(request_id, None)
     _send({"op": "exit", "id": request_id, "code": 128 - code if code < 0 else code})
@@ -847,6 +860,13 @@ def main():
                 _kill(request_id)
             elif op == "check_idle":
                 _check_idle(request_id)
+            elif op in _EXTRA_OPS:
+                handler = _EXTRA_OPS[op]
+                threading.Thread(
+                    target=handler,
+                    args=(request_id, message),
+                    daemon=True,
+                ).start()
 
 
 if __name__ == "__main__":

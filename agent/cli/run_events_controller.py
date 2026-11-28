@@ -88,6 +88,16 @@ class RunEventsController:
                 changes.append(f"sandbox: {event.result['sandbox_mode']}")
             if event.result.get("mcp_changed"):
                 self._announce_mcp_switch()
+            if event.result.get("ssh_changed") and announce:
+                status = event.result.get("ssh_status") or {}
+                if event.result.get("ssh_active"):
+                    self.state.add_system(
+                        f"SSH active: {status.get('alias')} ({status.get('target')}) at {status.get('remote_dir')}"
+                    )
+                else:
+                    self.state.add_system("SSH disconnected; execution returned to local workspace.")
+                for note in event.result.get("ssh_notices") or ():
+                    self.state.add_system(str(note))
             if announce:
                 if event.result.get("model_changed") or event.result.get("reasoning_changed"):
                     self.set_status("; ".join(changes))

@@ -17,6 +17,11 @@ WEB_TOOLS = frozenset({
     "web_fetch",
 })
 
+SSH_TRANSFER_TOOLS = frozenset({
+    "ssh_upload",
+    "ssh_download",
+})
+
 FILE_MUTATION_TOOLS = frozenset({
     "write",
     "edit",
@@ -30,7 +35,7 @@ EXPLORATION_TOOLS = frozenset({
 
 # Ask / Auto 静态规则关心的副作用工具（审批策略口径）。
 # write_stdin 空轮询在权限层单独放行；非空写入仍算副作用。
-SIDE_EFFECT_TOOLS = frozenset({EXECUTE_TOOL, WRITE_STDIN_TOOL}) | WEB_TOOLS | FILE_MUTATION_TOOLS
+SIDE_EFFECT_TOOLS = frozenset({EXECUTE_TOOL, WRITE_STDIN_TOOL}) | WEB_TOOLS | FILE_MUTATION_TOOLS | SSH_TRANSFER_TOOLS
 
 # 文件系统中间件对外暴露的本地名（有序；新增工具只改这一处）。
 FILESYSTEM_TOOL_NAMES: tuple[str, ...] = ("ls", "read", "write", "edit", "delete")
@@ -42,6 +47,7 @@ COMMON_TOOLS = frozenset({
     EXECUTE_TOOL,
     WRITE_STDIN_TOOL,
     *WEB_TOOLS,
+    *SSH_TRANSFER_TOOLS,
     "compact_conversation",
 })
 
@@ -86,6 +92,7 @@ NATIVE_TOOL_NAMES = (
     FILESYSTEM_TOOLS
     | EXPLORATION_TOOLS
     | WEB_TOOLS
+    | SSH_TRANSFER_TOOLS
     | {EXECUTE_TOOL, WRITE_STDIN_TOOL}
     | INTERNAL_TOOLS
 )
@@ -145,7 +152,7 @@ def tool_preview_group(name: str) -> str:
     """CLI 预览分组：explore / mutation / command / web / other。"""
     if name in EXPLORATION_TOOLS:
         return "explore"
-    if name in FILE_MUTATION_TOOLS:
+    if name in FILE_MUTATION_TOOLS or name in SSH_TRANSFER_TOOLS:
         return "mutation"
     if name in {EXECUTE_TOOL, WRITE_STDIN_TOOL}:
         return "command"

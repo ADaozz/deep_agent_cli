@@ -144,3 +144,16 @@ PY
 ```bash
 "$(pipx environment --value PIPX_LOCAL_VENVS)/deep-agent-cli/bin/rg" --version
 ```
+
+---
+
+## 远程 SSH 执行模式
+
+通过 `/ssh` 连接到远程主机时，运行时在安全点切换为 `ExecutionMode.REMOTE_SSH`，基于系统 OpenSSH `ControlMaster` 在远端拉起零依赖标准库持久 Worker（复用同一套 JSON 控制协议、单写队列、`write_stdin` ACK 与 `/stdin` 交互语义）：
+
+- **全量切换远端**：`execute`、`write_stdin`、文件读写与搜索工具及 SubAgent 全部切到远端主机执行；本地 MCP 与本地只读 `/skills` 保留在宿主机。
+- **受控文件传输与动态端口转发**：
+  - 提供受 `/permission` 审批门禁保护的 `ssh_upload` / `ssh_download` Agent 工具与 `/ssh upload` / `/ssh download` 子命令（基于 `ControlMaster` 复用的 SFTP 通道，限制本地路径不越出本地工作区及受保护配置目录）。
+  - 支持 `/ssh forward [local:]remote` 与 `/ssh unforward <local>`（默认绑定 `127.0.0.1`，断开连接自动取消）。
+- **诚实安全边界**：远程 SSH 主机**没有本地 Bubblewrap 沙箱隔离**，命令直接以远端 SSH 用户实际权限运行；切入 SSH 时若本机处于 `allow` 模式会自动安全降级为 `ask`，且 `auto` 模式下远端命令、远端文件变更与文件传输均不会静默放行。
+- **断线失败关闭与断开清理**：SSH 意外断开时**绝不静默回退到本地执行**（仅在免交互凭据有效时尝试 1 次有界重连，失败则进入 `DISCONNECTED` 等待 `/ssh reconnect` 或 `/ssh disconnect`）。`/ssh disconnect` 会清理未结束的前台命令组并关闭 `ControlMaster`；若检测到远端仍有本次 CLI 启动的脱离后台服务，则弹窗由用户选择保留运行（默认）或全部停止。

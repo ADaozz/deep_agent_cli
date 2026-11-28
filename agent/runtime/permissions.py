@@ -10,6 +10,7 @@ from agent.execution.types import ExecutionMode
 from agent.tools.catalog import (
     EXECUTE_TOOL,
     FILE_MUTATION_TOOLS,
+    SSH_TRANSFER_TOOLS,
     WEB_TOOLS,
     WRITE_STDIN_TOOL,
     write_stdin_is_side_effect,
@@ -47,7 +48,7 @@ def ask_interrupt_on() -> dict[str, Any]:
         "when": write_stdin_requires_approval,
     }
     return {
-        **{name: host_decision_rule() for name in (EXECUTE_TOOL, *WEB_TOOLS)},
+        **{name: host_decision_rule() for name in (EXECUTE_TOOL, *WEB_TOOLS, *SSH_TRANSFER_TOOLS)},
         WRITE_STDIN_TOOL: write_stdin_rule,
         **{name: True for name in FILE_MUTATION_TOOLS},
     }
@@ -56,6 +57,12 @@ PERMISSION_ALLOW_WARNING = (
     "HIGH RISK. Auto-approves every tool, including writes, deletes, and host MCP. "
     "execute runs with the sandbox network open. MCP runs on the host, outside the sandbox. "
     "Switching back to ask does not stop work already running. SANDBOXED only."
+)
+
+PERMISSION_ALLOW_SSH_WARNING = (
+    "HIGH RISK. Remote SSH has NO local Bubblewrap sandbox isolation: commands run directly on the "
+    "remote host with the SSH user's real OS permissions. Auto-approves every remote command, file "
+    "mutation, SSH file transfer, and local host MCP tool. Switching back to ask does not stop work already running."
 )
 
 # Auto 不可用时的统一降级文案（工厂、Runner、CLI、会话恢复共用）。
@@ -128,7 +135,7 @@ def permission_unavailable_reason(
     """
     if mode is PermissionMode.ASK:
         return None
-    if execution_mode is not ExecutionMode.SANDBOXED:
+    if execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH}:
         if mode is PermissionMode.ALLOW:
             return allow_mode_unavailable_reason(execution_mode)
         return AUTO_FALLBACK_REASON
@@ -196,6 +203,7 @@ def permission_completion_description(mode: str) -> str:
 
 __all__ = [
     "AUTO_FALLBACK_REASON",
+    "PERMISSION_ALLOW_SSH_WARNING",
     "PERMISSION_ALLOW_WARNING",
     "PERMISSION_MODE_DISPLAY",
     "PermissionMode",

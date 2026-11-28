@@ -42,6 +42,7 @@ from agent.tools.catalog import (
     FILESYSTEM_TOOL_NAMES,
     NATIVE_TOOL_NAMES,
     SIDE_EFFECT_TOOLS,
+    SSH_TRANSFER_TOOLS,
     WEB_TOOLS,
 )
 from agent.bootstrap.factory import DEFAULT_FS_TOOLS
@@ -101,7 +102,7 @@ def test_permission_availability_is_shared() -> None:
 
 def test_tool_catalog_drives_ask_interrupt_and_native_reserved() -> None:
     assert SIDE_EFFECT_TOOLS <= NATIVE_TOOL_NAMES
-    assert FILE_MUTATION_TOOLS | WEB_TOOLS | {"execute", "write_stdin"} == SIDE_EFFECT_TOOLS
+    assert FILE_MUTATION_TOOLS | WEB_TOOLS | SSH_TRANSFER_TOOLS | {"execute", "write_stdin"} == SIDE_EFFECT_TOOLS
     for name in SIDE_EFFECT_TOOLS:
         assert name in ask_interrupt_on()
     assert "read" in NATIVE_TOOL_NAMES

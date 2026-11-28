@@ -29,6 +29,7 @@ class SlashCompleter(Completer):
         sandbox_modes: Callable[[], list[str]] | None = None,
         active_executions: Callable[[], list[dict[str, object]]] | None = None,
         theme_entries: Callable[[], list[tuple[str, str]]] | None = None,
+        ssh_entries: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.commands = commands
         self.model_profiles = model_profiles or (lambda: [])
@@ -36,6 +37,7 @@ class SlashCompleter(Completer):
         self.sandbox_modes = sandbox_modes or (lambda: [])
         self.active_executions = active_executions or (lambda: [])
         self.theme_entries = theme_entries or (lambda: [])
+        self.ssh_entries = ssh_entries or (lambda: [])
         self.accepted_text: str | None = None
         # Subcommand completions are not opened automatically while typing;
         # they activate only when explicitly requested via Tab for this command.
@@ -127,6 +129,21 @@ class SlashCompleter(Completer):
                 ("update", "Update an existing credential"),
                 ("delete", "Delete a stored credential"),
             ))
+        elif name == "ssh":
+            candidates.extend((
+                ("connect", "Connect to a saved host, ~/.ssh/config alias, or user@host[:port][:/dir]"),
+                ("disconnect", "Disconnect SSH and return to local workspace"),
+                ("reconnect", "Reconnect to the active SSH target"),
+                ("status", "Show active SSH target, port forwards, and saved hosts"),
+                ("add", "Save a new SSH host profile to ~/.deep-agent/ssh.json"),
+                ("remove", "Remove a saved SSH host profile"),
+                ("upload", "Upload a local workspace file to the remote host"),
+                ("download", "Download a remote file into the local workspace"),
+                ("forward", "Forward local 127.0.0.1 port to a remote port ([local:]remote)"),
+                ("unforward", "Cancel an active local port forward"),
+                ("scope", "Switch remote file scope (restricted or full-access)"),
+            ))
+            candidates.extend(self.ssh_entries())
         elif name == "stdin":
             candidates.append(("off", "Detach from process input mode (process keeps running)"))
             for item in self.active_executions():

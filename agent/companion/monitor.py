@@ -16,6 +16,8 @@ class Service:
     name: str
     sandbox: bool
     ports: tuple[int, ...] = ()
+    target: str = "local"
+    forwarded_ports: tuple[tuple[int, int], ...] = ()
 
 
 def _listening(directory: Path) -> dict[str, int]:

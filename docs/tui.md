@@ -22,7 +22,7 @@ deep-agent --version
 输入 `/` 后紧贴输入框下方显示无边框双列内联补全列表（左列命令名，右列对齐显示描述，选中项以 `>` 与当前主题强调色高亮——默认 `lain-violet` 为粉紫、`classic` 为青色，无整行背景填充；最大可见条数由 `ui.completion_menu_lines` 控制，超出时底部显示 `↓ N more` / `↑ A more`）。候选按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先：
 
 - 输入 `/` 后可直接按 `↑` / `↓` 选择第一层命令（首尾止步不循环），继续输入或退格实时过滤，`Tab` 或 `Enter` 填入当前命令并收起第一层列表，不自动弹出子命令。
-- 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/stdin`、`/status`、`/lain`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
+- 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/ssh`、`/stdin`、`/status`、`/lain`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
 - `Esc` 关闭当前补全列表并保留输入框草稿。
 
 | 命令 | 作用 |
@@ -39,6 +39,7 @@ deep-agent --version
 | `/permission ask\|auto\|allow` | 切换权限模式，见 [sandbox.md](sandbox.md#权限模式) |
 | `/mcp` | 查看和管理宿主 MCP 服务（`enable`/`disable`/`add`/`remove`/`test`/`tools`），见 [mcp.md](mcp.md) |
 | `/secrets` | 管理宿主 `SecretStore` 凭据（`list`/`set`/`update`/`delete`，掩码输入），见 [secrets.md](secrets.md) |
+| `/ssh` | 连接和管理远程 SSH 主机（`connect`/`disconnect`/`reconnect`/`status`/`add`/`remove`/`upload`/`download`/`forward`/`unforward`/`scope`），见 [execution.md](execution.md#远程-ssh-执行模式) |
 | `/stdin [execution_id\|off]` | 进入当前会话运行中交互进程（`pipe` / `pty`）的直输模式，`/stdin off` 或 `Esc` 脱离，见 [execution.md](execution.md) |
 | `/sandbox restricted\|full-access` | 切换文件系统模式。`full-access` 写入当前真实环境，见 [sandbox.md](sandbox.md#文件系统模式) |
 | `/compact` | 手动压缩上下文 |

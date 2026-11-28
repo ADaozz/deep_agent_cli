@@ -9,6 +9,7 @@ from agent.cli.interactions import InteractionController
 from agent.execution.policy import parse_sandbox_mode
 from agent.runtime.permissions import (
     AUTO_FALLBACK_REASON,
+    PERMISSION_ALLOW_SSH_WARNING,
     PERMISSION_ALLOW_WARNING,
     PermissionMode,
     allow_mode_available,
@@ -163,6 +164,16 @@ class AccessSelection:
     def _show_sandbox_mounts(self) -> None:
         from agent.execution.mounts import render_launch_manifest
 
+        if self.runner.is_ssh_active():
+            status = self.runner.ssh_status()
+            self.state.add_command_panel(
+                "/sandbox mounts",
+                f"Remote SSH target: {status.get('alias')} ({status.get('target')})\n"
+                f"Remote dir: {status.get('remote_dir')} · scope={status.get('scope')}\n"
+                "Local Bubblewrap bind mounts do not apply in remote SSH mode.",
+            )
+            self.invalidate()
+            return
         backend = getattr(self.runner.prepared, "backend", None)
         executor = getattr(backend, "executor", None)
         config = getattr(executor, "config", None) or self.runner._sandbox_config
@@ -252,10 +263,11 @@ class AccessSelection:
             return
 
     def _begin_allow_permission_confirm(self) -> None:
+        warning = PERMISSION_ALLOW_SSH_WARNING if self.runner.is_ssh_active() else PERMISSION_ALLOW_WARNING
         self.dialogs.current = InteractionController(
             kind="permission_confirm",
             title="Enable ALLOW? (HIGH RISK)",
-            question=PERMISSION_ALLOW_WARNING,
+            question=warning,
             fields=[{
                 "id": "confirm",
                 "type": "text",

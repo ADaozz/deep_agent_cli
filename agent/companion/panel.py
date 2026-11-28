@@ -319,10 +319,28 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def service_rows(w, h):
         p = pal()
         items = companion.services
-        lines = [[(p.accent, "SERVICES")], [(p.text, f"{len(items)} running")]]
+        connected = getattr(companion, "telemetry_connected", True)
+        target = getattr(companion, "telemetry_target", "local")
+        heading = "SERVICES · OFFLINE" if not connected else "SERVICES"
+        subtitle = "SSH disconnected" if not connected else f"{len(items)} running"
+        lines = [[(p.accent, _truncate_cells(heading, w))], [(p.muted if not connected else p.text, _truncate_cells(subtitle, w))]]
         for row in items[:max(0, h - 2)]:
-            pid = f"{'ns:' if row.sandbox else 'PID '}{row.pid}"
-            ports = "".join(f" :{port}" for port in row.ports)
+            is_ssh = str(getattr(row, "target", "local")).startswith("ssh:")
+            if is_ssh:
+                pid = f"ssh:{row.pid}"
+            else:
+                pid = f"{'ns:' if row.sandbox else 'PID '}{row.pid}"
+            fwd_by_remote: dict[int, list[int]] = {}
+            for local_port, remote_port in getattr(row, "forwarded_ports", ()) or ():
+                fwd_by_remote.setdefault(int(remote_port), []).append(int(local_port))
+            port_tokens = []
+            for port in row.ports:
+                lports = fwd_by_remote.get(int(port))
+                if lports:
+                    port_tokens.append(f" :{port}→{lports[0]}")
+                else:
+                    port_tokens.append(f" :{port}")
+            ports = "".join(port_tokens)
             if not row.sandbox and get_cwidth(row.name + " " + pid + ports) > w:
                 pid = str(row.pid)
             detail = _truncate_cells(pid + ports, w - 2)
@@ -346,24 +364,37 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def chat_header(w, h):
         return [[(pal().accent, "Talk TO Lain")]]
 
-    runtime = detect_runtime_environment()
-    distribution = host_distribution()
-    suffix = f" · {distribution}" if distribution else ""
+    local_runtime = detect_runtime_environment()
+    local_distribution = host_distribution()
     time_placeholder = "0000-00-00 00:00:00"
-    full_header_width = (
-        get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
-        + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
-    )
+
+    def current_header_env() -> tuple[str, str]:
+        override = companion.target_header() if hasattr(companion, "target_header") else None
+        if override is not None:
+            return override
+        return local_runtime, local_distribution
 
     def header_height():
-        return 2 if distribution and companion.geometry()[0] < full_header_width else 1
+        runtime, distribution = current_header_env()
+        suffix = f" · {distribution}" if distribution else ""
+        full_width = (
+            get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
+            + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
+        )
+        return 2 if distribution and companion.geometry()[0] < full_width else 1
 
     def header(w, h):
         p = pal()
+        runtime, distribution = current_header_env()
+        suffix = f" · {distribution}" if distribution else ""
+        full_width = (
+            get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
+            + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
+        )
         title = [(p.accent, "Companion Agent"), (p.text, " [ Lain Iwakura ]")]
         now = datetime.now(companion.timezone).strftime("%Y-%m-%d %H:%M:%S")
         context = f"{now} · {runtime}"
-        if w >= full_header_width:
+        if w >= full_width:
             return [aligned(title, [(p.muted, context + suffix)], w)]
         rows = []
         for heading in (title, [(p.accent, "Lain Iwakura")], [(p.accent, "Lain")]):

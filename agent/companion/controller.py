@@ -114,6 +114,9 @@ class Companion:
         config: CompanionConfig | None = None,
         inspect_session=None,
         is_resizing=None,
+        telemetry_provider=None,
+        target_header_provider=None,
+        remote_repository_provider=None,
     ):
         self.workspace = workspace.resolve()
         self.protected = (config_dir, *protected)
@@ -149,6 +152,11 @@ class Companion:
         self.timezone = timezone
         self.execute_environment = execute_environment
         self._is_resizing = is_resizing or (lambda: False)
+        self._telemetry_provider = telemetry_provider
+        self._target_header_provider = target_header_provider
+        self._remote_repository_provider = remote_repository_provider
+        self.telemetry_target = "local"
+        self.telemetry_connected = True
         workspace_id = sha256(os.fsencode(workspace.resolve())).hexdigest()[:24]
         self.config_dir = config_dir
         self.config = config or CompanionConfig()
@@ -394,9 +402,20 @@ class Companion:
         self.turn_metrics = []
         self.turn_git = []
 
+    def target_header(self) -> tuple[str, str] | None:
+        """Dynamic (runtime, distribution) override when monitoring a remote SSH target."""
+        if self._target_header_provider is None:
+            return None
+        try:
+            return self._target_header_provider()
+        except Exception:  # noqa: BLE001
+            return None
+
     def git_changed(self, summary):
         self.sync_session()
         value = asdict(summary)
+        if self.telemetry_target != "local":
+            value = {**value, "target": self.telemetry_target}
         if value != self.last_git:
             self.last_git = value
             self.timeline.sample(
@@ -679,6 +698,73 @@ class Companion:
                     "profile", profile, self.turn if self.turn_start is not None else ""
                 )
                 self.last_profile = profile
+
+            prev_target = self.telemetry_target
+            prev_connected = self.telemetry_connected
+            remote_result = None
+            if self._telemetry_provider is not None:
+                try:
+                    remote_result = await asyncio.to_thread(self._telemetry_provider)
+                except Exception:  # noqa: BLE001
+                    remote_result = None
+
+            if remote_result is not None:
+                target_key, snap = remote_result
+                alias = target_key.removeprefix("ssh:")
+                self.telemetry_target = target_key
+                if getattr(snap, "busy", False):
+                    self.invalidate()
+                    await asyncio.sleep(2)
+                    continue
+                if not getattr(snap, "connected", True):
+                    self.telemetry_connected = False
+                    if prev_target != target_key:
+                        self.services = ()
+                        self.metrics = (None, None, None, None)
+                    if prev_connected or prev_target != target_key:
+                        self.log(f"SSH 连接已断开（{alias}），远端监控暂停。", "Status")
+                    self.invalidate()
+                    await asyncio.sleep(3)
+                    continue
+                if prev_target == target_key and not prev_connected:
+                    self.log(f"SSH 连接已恢复（{alias}）。", "Status")
+                self.telemetry_connected = True
+                self.metrics = snap.metrics
+                self.timeline.sample(
+                    "resources",
+                    dict(percent=self.metrics, disk_bytes=snap.disk_bytes, target=target_key),
+                    self.turn if self.turn_start is not None else "",
+                )
+                if self.turn_start is not None:
+                    self.turn_metrics[:] = self.turn_metrics[:1] + [self.metrics]
+                current = snap.services
+                if prev_target != target_key:
+                    self.services = current
+                    self.timeline.sample(
+                        "services",
+                        dict(target=target_key, items=[(r.name, r.pid) for r in current]),
+                        self.turn if self.turn_start is not None else "",
+                    )
+                elif current != self.services:
+                    old = {(row.target, row.host_pid, row.started): row for row in self.services}
+                    for row in current:
+                        if old.pop((row.target, row.host_pid, row.started), None) is None:
+                            self.log(f"远程服务已启动 [{alias}]：{row.name}（PID {row.pid}）", "Status")
+                    if prev_connected:
+                        for row in old.values():
+                            self.log(f"远程服务已停止 [{alias}]：{row.name}（PID {row.pid}）", "Status")
+                    self.services = current
+                    self.timeline.sample(
+                        "services",
+                        dict(target=target_key, items=[(r.name, r.pid) for r in current]),
+                        self.turn if self.turn_start is not None else "",
+                    )
+                self.invalidate()
+                await asyncio.sleep(2)
+                continue
+
+            self.telemetry_target = "local"
+            self.telemetry_connected = True
             self.metrics = await asyncio.to_thread(sampler.sample)
             self.timeline.sample(
                 "resources",
@@ -691,10 +777,17 @@ class Companion:
                 current = await asyncio.to_thread(services)
             except OSError:
                 current = self.services
-            if current != self.services:
-                old = {(row.host_pid, row.started): row for row in self.services}
+            if prev_target != "local":
+                self.services = current
+                self.timeline.sample(
+                    "services",
+                    [(r.name, r.pid) for r in current],
+                    self.turn if self.turn_start is not None else "",
+                )
+            elif current != self.services:
+                old = {(row.target, row.host_pid, row.started): row for row in self.services}
                 for row in current:
-                    if old.pop((row.host_pid, row.started), None) is None:
+                    if old.pop((row.target, row.host_pid, row.started), None) is None:
                         self.log(f"服务已启动：{row.name}（PID {row.pid}）", "Status")
                 for row in old.values():
                     self.log(f"服务已停止：{row.name}（PID {row.pid}）", "Status")
@@ -921,11 +1014,29 @@ class Companion:
                 limit=max(1, min(20, int(args.get("limit") or 16))),
             )
         if kind in ("search", "files"):
+            remote_repo = self._remote_repository_provider() if self._remote_repository_provider is not None else None
+            if remote_repo is not None:
+                return await asyncio.to_thread(
+                    remote_repo.remote_repository_search,
+                    str(args.get("term", ""))[:160],
+                    directory=str(args.get("directory") or ""),
+                    paths_only=kind == "files",
+                    secrets=self.secrets,
+                )
             return await asyncio.to_thread(
                 self.repository.search, str(args.get("term", ""))[:160],
                 directory=str(args.get("directory") or ""), paths_only=kind == "files", budget=budget,
             )
         if kind == "read":
+            remote_repo = self._remote_repository_provider() if self._remote_repository_provider is not None else None
+            if remote_repo is not None:
+                return await asyncio.to_thread(
+                    remote_repo.remote_repository_read,
+                    str(args.get("path", ""))[:512],
+                    int(args.get("start", 1)),
+                    min(self.config.source_read_lines, int(args.get("limit") or self.config.source_read_lines)),
+                    secrets=self.secrets,
+                )
             return await asyncio.to_thread(
                 self.repository.read, str(args.get("path", ""))[:512],
                 int(args.get("start", 1)), min(self.config.source_read_lines,

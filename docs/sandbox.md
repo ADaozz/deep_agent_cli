@@ -26,6 +26,7 @@
 | 模式 | 条件 | 命令在哪里运行 |
 |---|---|---|
 | `SANDBOXED` | 找到 `bwrap` 且预检成功 | Bubblewrap 沙箱 |
+| `REMOTE_SSH` | 通过 `/ssh` 连接到远程主机 | 远程 SSH 主机（无本地 Bubblewrap 沙箱，以远端用户实际权限运行） |
 | `CUSTOM` | 作为库使用时显式传入 `backend` | 由该 backend 决定 |
 
 预检失败时 CLI 拒绝启动。启动预检只验证沙箱可用性，不逐项检查 Node、Cargo 或浏览器能否运行。
@@ -46,7 +47,7 @@
 
 切换到 `ask` 之前启动的后台任务继续按启动时的权限运行，仍可用 `read_task` 和 `cancel_task` 查看或取消。完成后由 Runtime 自动把结果送回主 Agent。
 文件工具和命令仍受原有路径与挂载限制。子 Agent 不装载宿主 MCP 工具或人工输入；是否可继续委派由 `max_subagent_depth` 决定。
-`auto` 和 `allow` 只在经过验证的 `SANDBOXED` 身份下可用，因此委派不会退化到宿主免审批执行。
+`auto` 和 `allow` 只在 `SANDBOXED` 或显式连接的 `REMOTE_SSH` 模式下可用；切入 `REMOTE_SSH` 时若本机处于 `allow` 会自动降级为 `ask`，且 `REMOTE_SSH` 下的 `auto` 对远端命令、文件写入与文件传输均不走本地受限沙箱静默放行。`CUSTOM` 后端仍不允许启用 `allow`。
 
 父任务取消会终止关联子任务的模型流和命令，单个任务结束不会关闭共享 Pool。
 子任务执行摘要位于受保护配置目录，不保存模型 Token、思考、文件全文或原始工具输出；内容按[脱敏配置](configuration.md#脱敏redaction)做字面量替换。配置和日志访问边界见 [SubAgent 委派](configuration.md#subagent-委派)。

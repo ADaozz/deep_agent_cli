@@ -56,9 +56,13 @@ from agent.execution.environment import (
     set_environment_cache,
 )
 from agent.bootstrap.factory import AgentSpec, PreparedAgent, build_agent
+from agent.execution.backend import BackendSelection, sandbox_pool_of
 from agent.execution.filesystem import WorkspaceCompositeBackend
 from agent.execution.ownership import reset_root_session_id, set_root_session_id
 from agent.execution.pool import SandboxPool
+from agent.execution.types import ExecutionMode
+from agent.ssh.backend import SSHExecutionBackend
+from agent.ssh.manager import SSHManager
 from agent.models.client import build_chat_model
 from agent.models.stream_lifecycle import reset_stream_owner, set_stream_owner
 from agent.middleware.attachments import reset_attachment_store, set_attachment_store
@@ -302,6 +306,22 @@ class AgentRunner:
             backend_selection=prepared.backend_selection if prepared is not None else None,
             mcp=mcp_manager, settings=settings,
         )
+        self._local_backend_selection = self.prepared.backend_selection
+        self._local_spec_backend = self._spec.backend
+        local_ws = workspace or (self._sandbox_config.workspace if self._sandbox_config else Path.cwd())
+        protected_local: list[Path] = []
+        if self._sandbox_config is not None:
+            protected_local.extend(self._sandbox_config.protected_files)
+            if self._sandbox_config.protected_config_dir is not None:
+                protected_local.append(self._sandbox_config.protected_config_dir)
+        if secrets_dir is not None:
+            protected_local.append(secrets_dir)
+        self.ssh = SSHManager(
+            config_dir=secrets_dir,
+            secret_store=self.secret_store,
+            local_workspace=local_ws,
+            protected_local_paths=protected_local,
+        )
         self._bind_backend_secrets()
         self._checkpointer = self.prepared.checkpointer
         self._chat_model = initial_model
@@ -404,6 +424,30 @@ class AgentRunner:
         self._require_active_session()
         return self.configuration.request_sandbox(mode)
 
+    def is_ssh_active(self) -> bool:
+        return self.prepared.execution_mode is ExecutionMode.REMOTE_SSH
+
+    def ssh_status(self) -> dict[str, Any]:
+        return self.ssh.status_summary()
+
+    def pending_ssh_action(self) -> tuple[str, Any] | None:
+        with self.configuration.lock:
+            return self.configuration.pending_ssh_action
+
+    def request_ssh_activate(self, backend: SSHExecutionBackend) -> None:
+        if self._closed:
+            raise RuntimeError("Runner is closed")
+        self._require_active_session()
+        with self.configuration.lock:
+            self.configuration.pending_ssh_action = ("activate", backend)
+
+    def request_ssh_deactivate(self, *, stop_services: bool = False) -> None:
+        if self._closed:
+            raise RuntimeError("Runner is closed")
+        self._require_active_session()
+        with self.configuration.lock:
+            self.configuration.pending_ssh_action = ("deactivate", bool(stop_services))
+
     def _has_pending_runtime_config(self) -> bool:
         return self.configuration.has_pending() or (self.mcp is not None and self.mcp.toolset_dirty())
 
@@ -474,9 +518,9 @@ class AgentRunner:
         try:
             if self.current_interrupt() is not None:
                 return False
-            # Reconfiguring the sandbox drops its processes. Background
-            # subagents still use them, so the runner is not idle for that.
-            if self.pending_sandbox_mode() is not None and self.background_task_count():
+            # Reconfiguring the sandbox or switching SSH target drops or swaps its processes.
+            # Background subagents still use them, so the runner is not idle for that.
+            if (self.pending_sandbox_mode() is not None or self.pending_ssh_action() is not None) and self.background_task_count():
                 return False
             self._apply_pending_runtime_config(handler)
             return True
@@ -485,14 +529,21 @@ class AgentRunner:
 
     def _apply_pending_runtime_config(self, handler: RunEventHandler | None = None) -> None:
         failures: list[str] = []
+        ssh_notices: list[str] = []
+        ssh_cleanup: dict[str, Any] | None = None
         applied_sandbox = None
+        applied_ssh = False
         with self.configuration.lock:
             model_id = self.configuration.pending_model_id
             mode = self.configuration.pending_permission_mode
             effort = self.configuration.pending_reasoning_effort
             sandbox_mode = self.configuration.pending_sandbox_mode
+            ssh_action = self.configuration.pending_ssh_action
             mcp_dirty = self.mcp is not None and self.mcp.toolset_dirty()
-            if model_id is None and mode is None and effort is None and sandbox_mode is None and not mcp_dirty:
+            if (
+                model_id is None and mode is None and effort is None
+                and sandbox_mode is None and ssh_action is None and not mcp_dirty
+            ):
                 return
             profile = self.current_model()
             if model_id is not None:
@@ -512,16 +563,54 @@ class AgentRunner:
             ):
                 failures.append(f"Pending reasoning effort {effort} is unavailable; using default")
                 effort = "default"
-            if mode is PermissionMode.ALLOW and not allow_mode_available(self.prepared.execution_mode):
-                failures.append(allow_mode_unavailable_reason(self.prepared.execution_mode))
+
+            next_execution_mode = self.prepared.execution_mode
+            next_backend_selection = self.prepared.backend_selection
+            next_spec_backend = self._spec.backend
+            if ssh_action is not None:
+                action_kind, action_payload = ssh_action
+                if action_kind == "activate":
+                    ssh_backend = action_payload
+                    next_execution_mode = ExecutionMode.REMOTE_SSH
+                    next_backend_selection = BackendSelection(
+                        ssh_backend,
+                        ExecutionMode.REMOTE_SSH,
+                        warning=(
+                            f"Remote SSH ({ssh_backend.profile.alias}): "
+                            "no local Bubblewrap sandbox isolation; commands run with remote SSH user permissions."
+                        ),
+                    )
+                    next_spec_backend = ssh_backend
+                    effective_mode = mode or self.configuration.permission_mode
+                    if effective_mode is PermissionMode.ALLOW:
+                        mode = PermissionMode.ASK
+                        ssh_notices.append(
+                            f"Permission downgraded from allow to ask on SSH connect ({ssh_backend.profile.alias}); "
+                            "remote SSH has no local bwrap sandbox."
+                        )
+                elif action_kind == "deactivate":
+                    next_backend_selection = self._local_backend_selection
+                    next_execution_mode = (
+                        self._local_backend_selection.mode
+                        if self._local_backend_selection is not None else ExecutionMode.CUSTOM
+                    )
+                    next_spec_backend = self._local_spec_backend
+
+            if mode is PermissionMode.ALLOW and not allow_mode_available(next_execution_mode):
+                failures.append(allow_mode_unavailable_reason(next_execution_mode))
                 mode = None
-            if mode is PermissionMode.AUTO and not self.auto_available():
+            if mode is PermissionMode.AUTO and not permission_available(
+                PermissionMode.AUTO,
+                execution_mode=next_execution_mode,
+                has_deepseek_key=bool(self._spec.deepseek_api_key),
+            ):
                 failures.append(AUTO_FALLBACK_REASON)
                 mode = PermissionMode.ASK
-            previous = self.prepared, self._chat_model
+
+            previous = self.prepared, self._chat_model, self._spec
             applied_mcp = False
             try:
-                if model_id is not None or mode is not None or effort is not None or mcp_dirty:
+                if model_id is not None or mode is not None or effort is not None or mcp_dirty or ssh_action is not None:
                     target_mode = mode or self.configuration.permission_mode
                     target_effort = effort if effort is not None else self.configuration.reasoning_effort
                     chat = self._chat_model
@@ -533,20 +622,38 @@ class AgentRunner:
                             timeout=self.settings.request_timeout,
                             session_id=self.thread_id,
                         )
-                    self._rebuild_prepared(model=chat, permission_mode=target_mode)
+                    if ssh_action is not None:
+                        self._spec = replace(self._spec, backend=next_spec_backend)
+                    self._rebuild_prepared(
+                        model=chat,
+                        permission_mode=target_mode,
+                        backend_selection=next_backend_selection,
+                    )
                     applied_mcp = mcp_dirty
+                    if ssh_action is not None:
+                        applied_ssh = True
+                        if ssh_action[0] == "activate":
+                            self.configuration.sandbox_mode = ssh_action[1].scope
+                        elif ssh_action[0] == "deactivate":
+                            ssh_cleanup = self.ssh.disconnect(stop_services=bool(ssh_action[1]))
+                            self.configuration.sandbox_mode = (
+                                self._sandbox_config.mode
+                                if self._sandbox_config is not None else self._configured_sandbox_mode
+                            )
+                        self._environment.invalidate(self.thread_id)
                     if self.session_store is not None:
                         self.session_store.touch(
                             self.thread_id, model_id=profile.id if model_id is not None else self.configuration.current_model_id,
                             permission_mode=target_mode.value, reasoning_effort=target_effort,
                         )
             except Exception as exc:
-                self.prepared, self._chat_model = previous
+                self.prepared, self._chat_model, self._spec = previous
                 failures.append(str(exc))
                 model_id = None
                 mode = None
                 effort = None
                 applied_mcp = False
+                applied_ssh = False
             if model_id is not None:
                 self._context_usage_invalidated = True
                 self.configuration.current_model_id = profile.id
@@ -565,25 +672,38 @@ class AgentRunner:
             self.configuration.pending_permission_mode = None
             self.configuration.pending_reasoning_effort = None
             self.configuration.pending_sandbox_mode = None
+            self.configuration.pending_ssh_action = None
             if applied_sandbox is not None:
                 self.configuration.sandbox_mode = applied_sandbox
             self._save_pending_config()
         for failure in failures:
             _emit(handler or self.on_event, RunEvent(type="runtime_config_failed", content=failure, is_error=True))
-        if model_id is not None or mode is not None or effort is not None or applied_sandbox is not None or applied_mcp:
+        if (
+            model_id is not None or mode is not None or effort is not None
+            or applied_sandbox is not None or applied_mcp or applied_ssh
+        ):
             _emit(handler or self.on_event, RunEvent(
                 type="runtime_config_applied",
                 result={"model_id": self.configuration.current_model_id, "permission_mode": self.configuration.permission_mode.value,
                         "reasoning_effort": self.configuration.reasoning_effort, "reasoning_changed": effort is not None,
                         "model_changed": model_id is not None, "permission_changed": mode is not None,
                         "sandbox_mode": self.configuration.sandbox_mode, "sandbox_changed": applied_sandbox is not None,
-                        "mcp_changed": applied_mcp},
+                        "mcp_changed": applied_mcp,
+                        "ssh_changed": applied_ssh,
+                        "ssh_active": self.is_ssh_active(),
+                        "ssh_status": self.ssh_status(),
+                        "ssh_notices": ssh_notices,
+                        "ssh_cleanup": ssh_cleanup},
             ))
 
     def _apply_sandbox_mode(self, mode: SandboxMode) -> None:
         backend = self.prepared.backend
+        if isinstance(backend, SSHExecutionBackend):
+            self.ssh.set_scope(mode)
+            self._environment.invalidate(self.thread_id)
+            return
         if not isinstance(backend, WorkspaceCompositeBackend):
-            raise ValueError("Sandbox mode can only be changed for a Bubblewrap backend")
+            raise ValueError("Sandbox mode can only be changed for a Bubblewrap or SSH backend")
         backend.apply_sandbox_mode(mode)
         if self._sandbox_config is not None:
             self._sandbox_config = replace(self._sandbox_config, mode=mode)
@@ -709,6 +829,7 @@ class AgentRunner:
         model: BaseChatModel | None = None,
         permission_mode: PermissionMode | None = None,
         thread_id: str | None = ...,
+        backend_selection: BackendSelection | None = ...,
     ) -> None:
         mode = permission_mode or self.configuration.permission_mode
         chat = model if model is not None else self._chat_model
@@ -723,11 +844,12 @@ class AgentRunner:
             )
         if thread_id is ...:
             thread_id = self._runtime.thread_id if self._runtime is not None else None
+        effective_selection = self.prepared.backend_selection if backend_selection is ... else backend_selection
         self.prepared = build_agent(
             self._spec, chat, mode, self._checkpointer,
             self.control, self._pause_condition,
             interrupt_on_override=self._custom_interrupt_on if mode is PermissionMode.ASK else None,
-            backend_selection=self.prepared.backend_selection,
+            backend_selection=effective_selection,
             mcp=self.mcp, settings=self.settings,
             thread_id=thread_id,
         )
@@ -854,6 +976,10 @@ class AgentRunner:
         pool = self.sandbox_pool
         if pool is not None:
             pool.shutdown(reason)
+        if self._local_backend_selection is not None:
+            local_pool = sandbox_pool_of(self._local_backend_selection.backend)
+            if local_pool is not None and local_pool is not pool:
+                local_pool.shutdown(reason)
 
     def _close_mcp(self) -> None:
         manager = getattr(self, "mcp", None)
@@ -1170,6 +1296,10 @@ class AgentRunner:
         snapshot.notices.extend(plan.notices)
         self._resume_context = recovery
         self._environment.invalidate(snapshot.info.id)
+        if self.is_ssh_active():
+            self.request_ssh_deactivate(stop_services=False)
+            self._apply_pending_runtime_config()
+            snapshot.notices.append("Resumed session in local mode (disconnected previous SSH target).")
         self._restore_configured_sandbox_mode()
         return snapshot
 
@@ -1273,6 +1403,7 @@ class AgentRunner:
         if manager is not None:
             manager.reap_closed()
         self._close_mcp()
+        self.ssh.disconnect(stop_services=False)
         self.secret_store.clear_all_sessions()
         self.secret_store.prune_retired(force=True)
         self._committed_secret_interactions.clear()
@@ -1934,6 +2065,11 @@ class AgentRunner:
             thread_id = runtime.thread_id if runtime is not None else None
             if thread_id is None:
                 return None
+            if isinstance(self.prepared.backend, SSHExecutionBackend):
+                snap = self.prepared.backend.environment_snapshot(self.configuration.permission_mode)
+                if activate:
+                    self._environment.snapshot = snap
+                return snap
             backend = bubblewrap_backend(self.prepared.backend)
             if backend is None:
                 return None

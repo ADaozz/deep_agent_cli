@@ -28,6 +28,7 @@
 ### 1. 资源、Git 与服务采样
 
 - **采样频率**：本机 CPU / GPU / RAM / DISK 约每 2 秒采样一次（DISK 显示工作区所在文件系统的已用百分比），Git 复用已有 5 秒探针，运行中的服务状态变化独立入库。
+- **远程 SSH 监控跟随**：连接到 `/ssh` 主机后，右侧面板顶部状态、CPU / GPU / RAM / DISK、GIT 与 SERVICES 自动切到当前远端主机——远端 Worker 在独立后台线程中复用 `DEEP_AGENT_EXECUTION_OWNER` 与 `/proc` 逻辑采集远端服务及监听端口（单飞不排队、不阻塞 `execute`/`write_stdin`）；已通过 `/ssh forward` 转发的远端端口在 SERVICES 中以 `:远端→本地` 标注；断线时暂停监控并标记 `OFFLINE`，不误报远端后台服务停止；SQLite timeline 样本附加 `target` 标识，`Talk To Lain` 的只读源码探针也透明代理到远端工作区（保留受限路径、私钥拦截与精确脱敏）。
 - **SQLite Timeline 存储**：按工作区分库、按会话过滤，采用 WAL 模式与批量事务。每分钟清理 14 天前的历史记录，并将时间序列裁剪至最近 `100,000` 条。
 - **表情状态**：GIF 表情动画由宿主本地根据主 Agent 运行事件切换，不由模型控制。
 

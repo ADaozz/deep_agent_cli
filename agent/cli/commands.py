@@ -54,6 +54,11 @@ def command_table() -> tuple[Command, ...]:
             _secrets,
         ),
         Command(
+            "ssh",
+            "Remote SSH host: connect, disconnect, reconnect, status, add, remove, upload, download, forward",
+            _ssh,
+        ),
+        Command(
             "stdin",
             "Direct input to a running interactive process (/stdin [execution_id|off])",
             _stdin,
@@ -152,6 +157,12 @@ async def _secrets(app: "CliApplication", arg: str) -> None:
     from agent.cli.secrets_ui import handle_secrets_command
 
     await handle_secrets_command(app, arg)
+
+
+async def _ssh(app: "CliApplication", arg: str) -> None:
+    from agent.cli.ssh_ui import handle_ssh_command
+
+    await handle_ssh_command(app, arg)
 
 
 async def _stdin(app: "CliApplication", arg: str) -> None:
