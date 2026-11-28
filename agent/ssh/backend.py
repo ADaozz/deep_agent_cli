@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
+import posixpath
 import threading
 from typing import Any, cast
 
@@ -435,6 +436,15 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             return {"error": reply.get("error") or f"Remote {action} failed"}
         return dict(reply.get("result") or {})
 
+    @staticmethod
+    def _is_within_dir(target: str, root: str) -> bool:
+        """Match remote_ext._is_within_dir semantics, including root == '/'."""
+        root_norm = posixpath.normpath(root).rstrip("/") or "/"
+        target_norm = posixpath.normpath(target).rstrip("/") or "/"
+        if root_norm == "/":
+            return target_norm.startswith("/")
+        return target_norm == root_norm or target_norm.startswith(root_norm + "/")
+
     def is_workspace_mutation(self, file_path: str | None) -> bool:
         """Check whether a remote mutation path stays inside remote_dir."""
         if not isinstance(file_path, str) or not file_path.strip():
@@ -442,11 +452,9 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         raw = file_path.strip()
         if "\x00" in raw or ".." in raw.split("/"):
             return False
-        root = self.workspace_root.rstrip("/") or "/"
         if not raw.startswith("/"):
             return True
-        norm = raw.rstrip("/") or "/"
-        return norm == root or norm.startswith(root + "/")
+        return self._is_within_dir(raw, self.workspace_root)
 
     def _local_skill_subpath(self, path: str | None) -> str | None:
         if self._skills_backend is None or not isinstance(path, str):

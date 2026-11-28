@@ -196,7 +196,7 @@ class SSHConnection:
                         pass
                 self._last_error = stderr_text or f"ssh exited with code {proc.returncode}"
                 self.close()
-                if askpass is None and _looks_like_auth_failure(self._last_error):
+                if _looks_like_auth_failure(self._last_error):
                     raise SSHAuthRequiredError(self._last_error)
                 raise SSHError(f"SSH connection to {self.profile.alias} failed: {self._last_error}")
             if sock_path.exists() and self.check_alive(timeout=2.0):
@@ -369,18 +369,29 @@ class SSHConnection:
             if entry is None:
                 return False
             bind_address, remote_port = entry
-            if self.is_alive() and self._socket_path is not None:
-                spec = f"{bind_address}:{local_port}:127.0.0.1:{remote_port}"
-                try:
-                    subprocess.run(  # noqa: S603
-                        [self.ssh_bin, "-S", str(self._socket_path), "-O", "cancel", "-L", spec, "--", self.profile.host],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=timeout,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            if not self.is_alive() or self._socket_path is None:
+                self._forwards.pop(local_port, None)
+                return True
+            spec = f"{bind_address}:{local_port}:127.0.0.1:{remote_port}"
+            try:
+                proc = subprocess.run(  # noqa: S603
+                    [self.ssh_bin, "-S", str(self._socket_path), "-O", "cancel", "-L", spec, "--", self.profile.host],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                if not self.is_alive():
+                    self._forwards.pop(local_port, None)
+                    return True
+                raise SSHError(f"Failed to cancel SSH port forward {local_port}: {exc}") from exc
+            if proc.returncode != 0:
+                if not self.is_alive():
+                    self._forwards.pop(local_port, None)
+                    return True
+                err = proc.stderr.decode("utf-8", "replace").strip() or f"ssh -O cancel failed ({proc.returncode})"
+                raise SSHError(err)
             self._forwards.pop(local_port, None)
             return True
 

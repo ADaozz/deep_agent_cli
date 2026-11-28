@@ -265,7 +265,11 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         except ValueError:
             app.state.add_system("Local port must be an integer.", error=True)
             return
-        removed = await app._run_blocking(app.runner.ssh.unforward_port, lp)
+        try:
+            removed = await app._run_blocking(app.runner.ssh.unforward_port, lp)
+        except Exception as exc:  # noqa: BLE001
+            app.state.add_system(f"SSH port unforward failed: {exc}", error=True)
+            return
         if removed:
             app.state.add_system(f"Cancelled SSH port forward on local port {lp}.")
         else:

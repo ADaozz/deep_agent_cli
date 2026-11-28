@@ -46,7 +46,9 @@ from agent.ssh.config import (
 from agent.ssh.manager import SSHManager
 from agent.ssh.transport import (
     _BOOTSTRAP_LOADER,
+    SSHAuthRequiredError,
     SSHConnection,
+    SSHError,
     build_remote_worker_bootstrap,
 )
 from agent.tools.catalog import NATIVE_TOOL_NAMES, SIDE_EFFECT_TOOLS, SSH_TRANSFER_TOOLS
@@ -524,17 +526,18 @@ def test_runner_ssh_activate_downgrades_allow_and_deactivate_restores_local(tmp_
     runner.configuration.permission_mode = PermissionMode.ALLOW
 
     ssh_backend, remote_dir, _ = _make_local_ssh_backend(tmp_path, alias="prod-gpu")
-    runner.ssh._active_profile = ssh_backend.profile
-    runner.ssh._active_backend = ssh_backend
 
     try:
         assert not runner.is_ssh_active()
+        assert runner.ssh.active_backend is None
         assert "ssh_upload" not in runner.prepared.model_tool_names
 
         events = []
         runner.request_ssh_activate(ssh_backend)
         assert runner.apply_pending_config_if_idle(events.append)
         assert runner.is_ssh_active()
+        assert runner.active_ssh_backend() is ssh_backend
+        assert runner.ssh.active_backend is ssh_backend
         assert runner.prepared.execution_mode is ExecutionMode.REMOTE_SSH
         # Entering SSH MUST auto-downgrade ALLOW -> ASK!
         assert runner.permission_mode() is PermissionMode.ASK
@@ -728,3 +731,421 @@ def test_remote_worker_telemetry_supports_four_dim_metrics_and_external_watches(
         except subprocess.TimeoutExpired:
             ext_proc.kill()
         backend.close()
+
+
+# ---- Regression Tests for SSH Security, Lifecycle, Auth, Forwards & Root Scope ----
+
+
+def test_sftp_upload_and_download_enforce_remote_symlink_boundaries(tmp_path: Path) -> None:
+    """P1: SFTP upload/download must enforce remote realpath & symlink boundaries, not local normpath."""
+    import shutil
+
+    backend, remote_dir, local_dir = _make_local_ssh_backend(tmp_path, alias="symbox")
+    outside_dir = tmp_path / "outside_secret"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("TOP_SECRET", encoding="utf-8")
+
+    # Symlink directory & symlink file inside remote_dir escaping to outside_dir.
+    (remote_dir / "escape_dir").symlink_to(outside_dir)
+    (remote_dir / "escape_file").symlink_to(outside_file)
+    (local_dir / "payload.txt").write_text("NEW_DATA", encoding="utf-8")
+
+    def fake_upload(local_p: Path, remote_p: str, *, max_bytes: int = 50 * 1024 * 1024) -> int:
+        shutil.copyfile(local_p, Path(remote_p))
+        return local_p.stat().st_size
+
+    def fake_download(remote_p: str, local_p: Path, *, max_bytes: int = 50 * 1024 * 1024) -> int:
+        local_p.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(Path(remote_p), local_p)
+        return Path(remote_p).stat().st_size
+
+    backend.connection.upload_file.side_effect = fake_upload
+    backend.connection.download_file.side_effect = fake_download
+
+    try:
+        # 1. Uploading through symlinked parent directory MUST be rejected before SFTP runs.
+        with pytest.raises(PermissionError):
+            backend.upload_local_file("payload.txt", "escape_dir/pwn.txt")
+        assert not (outside_dir / "pwn.txt").exists()
+        assert backend.connection.upload_file.call_count == 0
+
+        # 2. Uploading directly onto a symlink file MUST be rejected and preserve outside target.
+        with pytest.raises(PermissionError):
+            backend.upload_local_file("payload.txt", "escape_file")
+        assert outside_file.read_text(encoding="utf-8") == "TOP_SECRET"
+        assert backend.connection.upload_file.call_count == 0
+
+        # 3. Downloading through a symlink pointing outside remote_dir MUST be rejected.
+        with pytest.raises(PermissionError):
+            backend.download_remote_file("escape_file", "stolen.txt")
+        assert not (local_dir / "stolen.txt").exists()
+        assert backend.connection.download_file.call_count == 0
+
+        # 4. Valid upload stages into temp file inside verified remote dir and commits atomically.
+        info = backend.upload_local_file("payload.txt", "nested/ok.txt")
+        assert (remote_dir / "nested" / "ok.txt").read_text(encoding="utf-8") == "NEW_DATA"
+        assert info["remote_path"] == str((remote_dir / "nested" / "ok.txt").resolve())
+        assert not list((remote_dir / "nested").glob(".da-ssh-ul-*"))
+
+        # 5. Valid download uses canonical remote path.
+        dl = backend.download_remote_file("nested/ok.txt", "fetched.txt")
+        assert (local_dir / "fetched.txt").read_text(encoding="utf-8") == "NEW_DATA"
+        assert dl["remote_path"] == str((remote_dir / "nested" / "ok.txt").resolve())
+
+        # 6. Failed SFTP transfer cleans up staged temp file via abort_upload.
+        backend.connection.upload_file.side_effect = SSHError("sftp transfer failed")
+        with pytest.raises(SSHError, match="sftp transfer failed"):
+            backend.upload_local_file("payload.txt", "nested/fail.txt")
+        assert not (remote_dir / "nested" / "fail.txt").exists()
+        assert not list((remote_dir / "nested").glob(".da-ssh-ul-*"))
+    finally:
+        backend.close()
+
+
+def test_rpc_never_replays_side_effecting_mutations_but_retries_reads(tmp_path: Path) -> None:
+    """P1: Mid-flight disconnect must NEVER auto-replay write/edit/edit_batch/delete; reads may retry once."""
+    from agent.execution.pool import SandboxLostError
+
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    profile = SSHHostProfile(alias="replaybox", host="10.0.0.9", remote_dir="/srv/app")
+
+    def _make_backend_with_pool(worker_rpc):
+        conn = MagicMock(spec=SSHConnection)
+        conn.is_alive.return_value = True
+        conn.last_error = ""
+        conn.list_forwards.return_value = {}
+        new_conn = MagicMock(spec=SSHConnection)
+        new_conn.is_alive.return_value = True
+        new_conn.last_error = ""
+        new_conn.list_forwards.return_value = {}
+
+        class _FakeWorker:
+            def rpc(self, op, payload=None, *, timeout=15.0):
+                return worker_rpc(op, payload)
+
+        class _FakePool:
+            def run(self, _network, fn):
+                return fn(_FakeWorker())
+            def shutdown(self, *_a, **_kw):
+                pass
+
+        reconnects = []
+        backend = SSHExecutionBackend(
+            profile,
+            conn,
+            local_workspace=local_dir,
+            worker_pool_override=_FakePool(),
+            reconnect_callback=lambda: (reconnects.append(1) or new_conn),
+        )
+        # Allow silent reconnect path while keeping fake pool replacement.
+        backend._custom_pool = False
+        backend._make_pool = lambda: _FakePool()  # type: ignore[method-assign]
+        backend.initialize = lambda: {"workspace": "/srv/app"}  # type: ignore[method-assign]
+        backend.workspace_root = "/srv/app"
+        return backend, reconnects
+
+    # Case 1: write / edit / edit_batch / delete drop after remote dispatch -> MUST NOT replay!
+    for op_name, invoker in (
+        ("write", lambda b: b.write("a.txt", "hello")),
+        ("edit", lambda b: b.edit("a.txt", "old", "new")),
+        ("edit_batch", lambda b: b.edit_batch("a.txt", [EditOp("old", "new")])),
+        ("delete", lambda b: b.delete("a.txt")),
+    ):
+        calls = []
+
+        def drop_after_write(op, payload):
+            calls.append((op, payload))
+            raise SandboxLostError("connection dropped after write committed remotely")
+
+        backend, reconnects = _make_backend_with_pool(drop_after_write)
+        res = invoker(backend)
+        assert len(calls) == 1, f"{op_name} must execute at most once on mid-flight disconnect"
+        assert reconnects == [], f"{op_name} must not replay after disconnect"
+        assert backend.disconnected is True
+        assert res.error and "NOT automatically replayed" in res.error
+
+    # Case 2: Read-only operation drops mid-flight -> silent reconnect retries ONCE and succeeds!
+    read_calls = []
+
+    def drop_once_then_ok(op, payload):
+        read_calls.append((op, payload))
+        if len(read_calls) == 1:
+            raise SandboxLostError("transient drop")
+        return {"ok": True, "result": {"file_data": {"content": "ok-data", "encoding": "utf-8"}}}
+
+    read_backend, read_reconnects = _make_backend_with_pool(drop_once_then_ok)
+    res = read_backend.read("a.txt")
+    assert res.error is None
+    assert res.file_data is not None and res.file_data["content"] == "ok-data"
+    assert len(read_calls) == 2
+    assert len(read_reconnects) == 1
+
+
+def test_ssh_switch_defers_while_background_task_running_and_preserves_old_backend(tmp_path: Path) -> None:
+    """P1: Preparing a new SSH connection while a background task runs must keep the old active backend alive."""
+    from deepagents.backends import StateBackend
+    from agent.execution.backend import BackendSelection
+    from agent.execution.policy import SandboxConfig
+    from agent.runtime.runner import AgentRunner
+    from tests.conftest import scripted_model
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    runner = AgentRunner(
+        model=scripted_model([]),
+        backend=StateBackend(),
+        sandbox_config=SandboxConfig(workspace=local_ws, protected_config_dir=tmp_path / "cfg"),
+        workspace=local_ws,
+    )
+    runner._local_backend_selection = BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)
+    runner.prepared.backend_selection = runner._local_backend_selection
+    runner.prepared.execution_mode = ExecutionMode.SANDBOXED
+
+    backend_a, remote_a, _ = _make_local_ssh_backend(tmp_path / "a", alias="host-a")
+    backend_b, remote_b, _ = _make_local_ssh_backend(tmp_path / "b", alias="host-b")
+    (remote_a / "id.txt").write_text("from-a", encoding="utf-8")
+    (remote_b / "id.txt").write_text("from-b", encoding="utf-8")
+
+    bg_count = [0]
+    runner.background_task_count = lambda: bg_count[0]  # type: ignore[method-assign]
+
+    try:
+        # Activate host-a cleanly.
+        runner.request_ssh_activate(backend_a)
+        assert runner.apply_pending_config_if_idle()
+        assert runner.active_ssh_backend() is backend_a
+        assert runner.ssh.active_backend is backend_a
+        assert runner.ssh_status()["alias"] == "host-a"
+
+        # Background task starts -> queueing switch to host-b MUST defer without closing host-a!
+        bg_count[0] = 1
+        runner.request_ssh_activate(backend_b)
+        assert runner.apply_pending_config_if_idle() is False
+        assert runner.active_ssh_backend() is backend_a
+        assert runner.ssh.active_backend is backend_a
+        assert runner.ssh_status()["alias"] == "host-a"
+        assert backend_a.disconnected is False
+        assert backend_a.read("id.txt").file_data["content"] == "from-a"  # type: ignore[index]
+
+        # Background task finishes -> safepoint commits host-b and closes host-a!
+        bg_count[0] = 0
+        assert runner.apply_pending_config_if_idle() is True
+        assert runner.active_ssh_backend() is backend_b
+        assert runner.ssh.active_backend is backend_b
+        assert runner.ssh_status()["alias"] == "host-b"
+        assert backend_a.disconnected is True
+        assert backend_b.disconnected is False
+        assert backend_b.read("id.txt").file_data["content"] == "from-b"  # type: ignore[index]
+    finally:
+        runner.close()
+
+
+def test_ssh_activation_rollback_keeps_old_backend_alive_and_closes_new_backend(tmp_path: Path) -> None:
+    """P1: If Runner graph rebuild fails during SSH switch, old backend stays alive & failed new backend closes."""
+    from deepagents.backends import StateBackend
+    from agent.execution.backend import BackendSelection
+    from agent.execution.policy import SandboxConfig
+    from agent.runtime.runner import AgentRunner
+    from tests.conftest import scripted_model
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    runner = AgentRunner(
+        model=scripted_model([]),
+        backend=StateBackend(),
+        sandbox_config=SandboxConfig(workspace=local_ws, protected_config_dir=tmp_path / "cfg"),
+        workspace=local_ws,
+    )
+    runner._local_backend_selection = BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)
+    runner.prepared.backend_selection = runner._local_backend_selection
+    runner.prepared.execution_mode = ExecutionMode.SANDBOXED
+
+    backend_a, remote_a, _ = _make_local_ssh_backend(tmp_path / "a", alias="host-a")
+    backend_b, _remote_b, _ = _make_local_ssh_backend(tmp_path / "b", alias="host-b")
+    backend_c, _remote_c, _ = _make_local_ssh_backend(tmp_path / "c", alias="host-c")
+    (remote_a / "alive.txt").write_text("still-alive", encoding="utf-8")
+
+    try:
+        runner.request_ssh_activate(backend_a)
+        assert runner.apply_pending_config_if_idle()
+        assert runner.active_ssh_backend() is backend_a
+
+        # Superseding an uncommitted pending activation MUST close the superseded backend.
+        runner.request_ssh_activate(backend_b)
+        runner.request_ssh_activate(backend_c)
+        assert backend_b.disconnected is True
+        assert backend_c.disconnected is False
+
+        # Force _rebuild_prepared to fail -> rollback keeps backend_a alive and closes backend_c!
+        orig_rebuild = runner._rebuild_prepared
+        def boom(**_kwargs):
+            raise RuntimeError("simulated graph rebuild failure")
+        runner._rebuild_prepared = boom  # type: ignore[method-assign]
+        events = []
+        assert runner.apply_pending_config_if_idle(events.append) is True
+        runner._rebuild_prepared = orig_rebuild  # type: ignore[method-assign]
+
+        assert any(e.type == "runtime_config_failed" and "simulated graph rebuild failure" in e.content for e in events)
+        assert runner.active_ssh_backend() is backend_a
+        assert runner.ssh.active_backend is backend_a
+        assert backend_a.disconnected is False
+        assert backend_a.read("alive.txt").file_data["content"] == "still-alive"  # type: ignore[index]
+        assert backend_c.disconnected is True
+    finally:
+        runner.close()
+
+
+def test_ssh_stale_saved_password_raises_auth_required_for_reauth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2: Auth failure with AskPass (including stale saved password) must raise SSHAuthRequiredError for re-auth."""
+    fake_ssh = tmp_path / "fake_ssh.sh"
+    fake_ssh.write_text(
+        "#!/bin/sh\n"
+        "echo 'Permission denied (publickey,password).' >&2\n"
+        "exit 255\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    profile = SSHHostProfile(alias="stalebox", host="127.0.0.1", port=22, user="neo", remote_dir="/srv")
+    conn = SSHConnection(profile, ssh_bin=str(fake_ssh), connect_timeout=5.0)
+    with AskPassSession(lambda _prompt: "expired-password") as askpass:
+        with pytest.raises(SSHAuthRequiredError, match="Permission denied"):
+            conn.start(askpass=askpass)
+    assert conn.closed is True
+
+    # Verify the full SSHManager path with a persisted stale password in SecretStore.
+    cfg_dir = tmp_path / "cfg"
+    secrets = SecretStore(cfg_dir)
+    manager = SSHManager(config_dir=cfg_dir, secret_store=secrets, local_workspace=tmp_path)
+    saved_profile = manager.store_bound_credential(profile, "expired-password", storage="persistent", session_id="s1")
+
+    orig_conn_cls = SSHConnection
+    monkeypatch.setattr(
+        "agent.ssh.manager.SSHConnection",
+        lambda p, known_hosts=None: orig_conn_cls(p, known_hosts=known_hosts, ssh_bin=str(fake_ssh), connect_timeout=5.0),
+    )
+    with pytest.raises(SSHAuthRequiredError, match="Permission denied"):
+        manager.prepare_connection(saved_profile, session_id="s1")
+
+
+def test_ssh_prepare_connection_closes_control_master_when_secret_store_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2: Any failure after ControlMaster starts (credential persistence or backend init) must close the connection."""
+    secrets = SecretStore(tmp_path / "cfg")
+    manager = SSHManager(config_dir=tmp_path / "cfg", secret_store=secrets, local_workspace=tmp_path)
+    profile = SSHHostProfile(alias="leakcheck", host="10.0.0.5", user="neo", remote_dir="/srv")
+
+    fake_conn = MagicMock(spec=SSHConnection)
+    fake_conn.is_alive.return_value = True
+    monkeypatch.setattr(manager, "_connect_transport", lambda *_a, **_kw: fake_conn)
+    monkeypatch.setattr(
+        manager,
+        "store_bound_credential",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError("secret store disk full")),
+    )
+
+    with pytest.raises(OSError, match="secret store disk full"):
+        manager.prepare_connection(profile, session_id="s1", secret="pw", save_storage="persistent")
+    fake_conn.close.assert_called_once()
+    assert manager.active_backend is None
+
+
+def test_ssh_unforward_preserves_state_on_cancel_failure_and_clears_when_dead(tmp_path: Path) -> None:
+    """P2: unforward_port must not drop forward state when ssh -O cancel fails while ControlMaster is alive."""
+    import subprocess
+    import sys
+
+    cancel_fail = tmp_path / "ssh_cancel_fail.sh"
+    cancel_fail.write_text(
+        "#!/bin/sh\n"
+        "echo 'Mux cancel failed: port busy' >&2\n"
+        "exit 255\n",
+        encoding="utf-8",
+    )
+    cancel_fail.chmod(0o755)
+    cancel_ok = tmp_path / "ssh_cancel_ok.sh"
+    cancel_ok.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cancel_ok.chmod(0o755)
+
+    sock_file = tmp_path / "mux.sock"
+    sock_file.touch()
+    profile = SSHHostProfile(alias="fwdbox", host="127.0.0.1")
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    conn = SSHConnection(profile, ssh_bin=str(cancel_fail))
+    conn._master = sleeper
+    conn._socket_path = sock_file
+    conn._forwards[8000] = ("127.0.0.1", 8000)
+
+    try:
+        # 1. Cancel fails while master is alive -> raises SSHError and keeps forward recorded!
+        with pytest.raises(SSHError, match="Mux cancel failed"):
+            conn.unforward_port(8000)
+        assert conn.list_forwards() == {8000: 8000}
+
+        # 2. Cancel succeeds -> returns True and removes forward!
+        conn.ssh_bin = str(cancel_ok)
+        assert conn.unforward_port(8000) is True
+        assert conn.list_forwards() == {}
+
+        # 3. Master already dead -> cancel succeeds locally and cleans up record!
+        conn._forwards[9000] = ("127.0.0.1", 9000)
+        conn.ssh_bin = str(cancel_fail)
+        sleeper.terminate()
+        sleeper.wait(timeout=3)
+        assert conn.unforward_port(9000) is True
+        assert conn.list_forwards() == {}
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=2)
+
+
+def test_ssh_restricted_root_directory_accepts_absolute_paths(tmp_path: Path) -> None:
+    """P2: When restricted remote_dir is '/', absolute paths must not fail with '//' prefix check."""
+    backend, _remote_dir, _ = _make_local_ssh_backend(tmp_path, alias="rootbox")
+    probe_file = tmp_path / "root_probe.txt"
+    probe_file.write_text("root-scope-ok", encoding="utf-8")
+    try:
+        # Re-init remote worker with remote_dir='/' under restricted scope.
+        backend.profile = replace(backend.profile, remote_dir="/", scope="restricted")
+        backend.scope = "restricted"
+        backend.initialize()
+        assert backend.workspace_root == "/"
+
+        assert backend.is_workspace_mutation("/") is True
+        assert backend.is_workspace_mutation("/etc/hosts") is True
+        assert backend.is_workspace_mutation(str(probe_file)) is True
+        assert backend.is_workspace_mutation("../escape") is False
+
+        res = backend.read(str(probe_file))
+        assert res.error is None
+        assert res.file_data is not None and res.file_data["content"] == "root-scope-ok"
+    finally:
+        backend.close()
+
+
+def test_real_openssh_binary_invocation_cleans_socket_dir_on_unreachable_port(tmp_path: Path) -> None:
+    """Verify real system /usr/bin/ssh fails cleanly and removes temporary socket dir on connection error."""
+    import shutil
+    import socket
+
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        pytest.skip("OpenSSH client not installed")
+    # Pick a closed ephemeral localhost port.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        closed_port = sock.getsockname()[1]
+
+    known_hosts = tmp_path / "known_hosts"
+    known_hosts.touch()
+    profile = SSHHostProfile(alias="closed-local", host="127.0.0.1", port=closed_port, user="nobody")
+    conn = SSHConnection(profile, known_hosts=known_hosts, ssh_bin=ssh_bin, connect_timeout=3.0)
+    with pytest.raises(SSHError):
+        conn.start(askpass=None, timeout=4.0)
+    assert conn.closed is True
+    assert conn.socket_path is None
