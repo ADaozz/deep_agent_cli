@@ -378,9 +378,10 @@ def test_companion_banner_collapses_on_narrow_viewport_and_restores(tmp_path: Pa
     assert narrow.line_count == 2
     assert "(・_・) NAVI // STANDBY" in "".join(text for _, text in narrow.get_line(0))
 
-    # Switching to icon=none collapses cleanly even on wide terminals.
+    # Switching to remote SSH replaces Lain labels with Muko Aoi / AOI.
     geom[0] = (44, 12)
-    c.set_icon_mode("none")
-    assert banner_window.height() == 2
-    none_content = banner_window.content.create_content(44, 2)
-    assert none_content.line_count == 2
+    c.telemetry_target = "ssh:gpu-box"
+    ssh_wide = banner_window.content.create_content(44, 12)
+    ssh_text = "\n".join("".join(text for _, text in ssh_wide.get_line(i)) for i in range(ssh_wide.line_count))
+    assert "AOI // STANDBY" in ssh_text
+    assert "NAVI" not in ssh_text

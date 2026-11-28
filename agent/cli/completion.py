@@ -157,10 +157,7 @@ class SlashCompleter(Completer):
         elif name == "status":
             candidates.append(("details", "Show runtime, tools, and per-model TPS metrics"))
         elif name == "lain":
-            candidates.extend((
-                ("stats", "Show last turn tool metrics without calling the model"),
-                ("icon", "Switch sidebar pixel icon mode (auto | lain | pink | none)"),
-            ))
+            candidates.append(("stats", "Show last turn tool metrics without calling the model"))
         elif name == "watch":
             candidates.extend((
                 ("list", "Show expanded cards, external watch rules, and 4-dim process stats"),

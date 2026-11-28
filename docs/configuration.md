@@ -28,16 +28,14 @@ companion:
   question_timeout_seconds: 60
   source_read_lines: 50
   follow_theme: true
-  icon: auto
 ```
 
 - `persona_prompt` 定义聊天使用的人设和语气。[`persona.md`](../agent/companion/persona.md)
-- 运行状态 HUD（`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK`）由宿主本地根据事件即时更新，不调用模型。
+- 运行状态 HUD（`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK`）由宿主本地根据事件即时更新，不调用模型；头像随执行目标自动映射（本机固定为 `Lain Iwakura`，远程 SSH 固定切换为 `Muko Aoi`）。
 - `chat_prompt` 定义聊天、回答项目问题和按用户要求复盘时的行为；内置约定可用 `inspect_current_session` 核对工具明细。[`chat.md`](../agent/companion/chat.md)
 - `rpc_timeout_seconds` 限制一次宿主只读查询。`question_timeout_seconds` 限制一轮问答。单次模型 HTTP 超时为 15 秒，源码搜索的扫描预算为 1.5 秒。
 - `source_read_lines` 设置源码读取的默认行数和单次行数上限，默认 50，可设为 1–200。工具可以请求更少的行数，返回内容也受字符数限制。
-- `follow_theme` 控制右侧栏是否跟随 `/theme` 主主题切换（默认 `true`）；设为 `false` 可锁定经典 Lain 紫粉配色。
-- `icon` 控制侧栏顶部的静态 24×24 真彩像素头像：`auto`（默认，本机显示 `lain`，连接 `/ssh` 时自动切换 `pink`）、`lain`、`pink` 或 `none`（始终折叠为 2 行 Kaomoji HUD）；运行中也可用 `/lain icon [auto|lain|pink|none]` 临时切换。（旧版 `gifs` 配置字段仍兼容解析但不再播放动画。）
+- `follow_theme` 控制右侧栏是否跟随 `/theme` 主主题切换（默认 `true`）；设为 `false` 可锁定经典 Lain 紫粉配色。（旧版 `gifs` 配置字段仍兼容解析但不再播放动画。）
 
 省略配置项会使用默认值。提示词路径也可设为 `null` 以使用内置文件。侧栏交互、4 维进程监控与诊断数据边界见 [终端界面 · Lain Companion](tui.md#lain-companion) 和 [Lain Companion](companion.md)。
 

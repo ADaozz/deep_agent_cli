@@ -28,7 +28,7 @@ deep-agent --version
 | 命令 | 作用 |
 |---|---|
 | `/help` | 命令和快捷键列表 |
-| `/lain [问题\|stats\|icon]` | 向右侧 Lain Companion 提问；`/lain stats` 查看上轮工具明细（无需模型）；`/lain icon [auto\|lain\|pink\|none]` 切换像素头像，见 [companion.md](companion.md) |
+| `/lain [问题\|stats]` | 向右侧 Companion 提问；`/lain stats` 查看上轮工具明细（无需模型），见 [companion.md](companion.md) |
 | `/watch [pid\|进程名\|list\|off]` | 展开指定服务的 4 维资源监控卡片（最多同时展开 2 个）或盯住非 CLI 启动的外部进程（本机与 `/ssh` 均支持），见 [companion.md](companion.md) |
 | `/status` | 查看模型、目录、权限、会话信息和上下文剩余量 |
 | `/status details` | 运行状态、模型与推理强度、输入能力、工具数及其名称、按模型与强度分组的会话 TPS 统计 |
@@ -220,16 +220,16 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 - `/status details` 按“模型 + 推理强度”分组，例如 `deepseek-flash-low`；每组下方仅缩进显示 5% low / 5% top / Average TPS 三项。状态栏不显示性能指标，任务完成后照常隐藏。
 - 输入框上方的状态栏显示运行状态（如 `Working…  Esc to cancel`）、运行中的 SubAgent 数量和提示；运行时旁边轮换显示 `working_messages.yaml` 中的文案。排队内容显示在状态栏上方的独立区域，不改变状态栏与输入框的位置。
 - 权限或模型切换排队、输入清空、复制成功等临时提示在该位置显示 1 秒后恢复原状态；工作中、取消中、交互选择和待审批状态持续显示。临时提示自动消失不会删除聊天记录中的相关消息。
-- 底栏第一行：工作区路径、当前模型、会话中文摘要（无摘要时显示 thread_id）。当前用户家目录缩写为 `~/`，例如 `/home/neo/project` 显示为 `~/project`；仅改变显示，不改变实际访问路径。
+- 底栏第一行：工作区路径、当前模型、会话中文摘要（无摘要时显示 thread_id）；当右侧 Companion 面板收起（终端低于 120×32）时，右侧自动恢复显示 Git 分支与变更状态（`⎇ branch · state`）。当前用户家目录缩写为 `~/`，例如 `/home/neo/project` 显示为 `~/project`；仅改变显示，不改变实际访问路径。
 - 底栏第二行：运行状态、执行模式、权限模式；右侧为上下文占用。
 - 上下文占用 = 模型最近一次返回的 token usage / `context_window`。端点不返回 usage 时只显示窗口大小；`context_window` 为 0 时不显示。
 
 
 ### Lain Companion
 
-终端至少 120 列、32 行时，右侧 28% 的区域显示静态真彩像素头像与 Navi 状态 HUD（宽栏 12 行 24×24 半块像素，窄栏自动折叠为 2 行 Kaomoji）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
+终端至少 120 列、32 行时，右侧 28% 的区域显示静态纯平真彩像素头像与状态 HUD（宽栏 12 行 24×24 半块像素，窄栏自动折叠为 2 行 Kaomoji；本机固定为 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
 
-按 `Ctrl+→` 进入玲音聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细，`/lain icon [auto|lain|pink|none]` 切换头像模式。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Lain Companion](companion.md)。
+按 `Ctrl+→` 进入侧栏聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Lain Companion](companion.md)。
 
 ### `/status details` 性能统计口径
 

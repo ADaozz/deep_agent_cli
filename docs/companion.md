@@ -12,11 +12,11 @@
 
 ## 显示与交互方式
 
-- **视口要求**：侧栏占终端总宽度的 `28%`，最低显示尺寸为 `120 列 × 32 行`；宽终端下自动显示。
+- **视口要求**：侧栏占终端总宽度的 `28%`，最低显示尺寸为 `120 列 × 32 行`；宽终端下自动显示，侧栏收起时主输入区右下角自动恢复显示当前 Git 分支与状态。
 - **静态像素头像与窄栏自适配**：
-  - 宽栏（侧栏内部宽度 `≥ 40` 列且高度充裕）展示 **24×24 真彩半块像素头像（12 行 × 24 列，`▀`/`▄` 原生 24-bit 渲染，透明背景自动融入当前主题，运行时零 Pillow/NumPy 依赖；并在 WSL2 / Windows Terminal / 现代终端自动开启 24-bit TrueColor）** 与右侧居中对齐的 Navi 状态 HUD。
-  - 默认模式 `companion.icon: auto` 按执行目标自动切换头像：本机工作区显示 `lain`，连接 `/ssh` 远端主机时切换为 `pink`；可通过 `/lain icon [auto|lain|pink|none]` 实时切换。
-  - 窄栏（内部宽度 `< 40` 列）或设为 `none` 时，自动折叠为 **2 行纯文本 Kaomoji HUD**（如 `(・_・) NAVI // STANDBY`），不挤占下方监控与对话空间。
+  - 宽栏（侧栏内部宽度 `≥ 40` 列且高度充裕）展示 **24×24 纯平真彩半块像素头像（12 行 × 24 列，`▀`/`▄` 原生 24-bit 渲染，透明背景自动融入当前主题，运行时零 Pillow/NumPy 依赖；并在 WSL2 / Windows Terminal / 现代终端自动开启 24-bit TrueColor）** 与右侧居中对齐的状态 HUD。
+  - **本机 / SSH 固定角色映射**：本机工作区固定显示 **Lain Iwakura** 头像与 `NAVI` / `Talk TO Lain`；连接 `/ssh` 远端主机时，右侧面板自动切换为 **Muko Aoi（向日葵）** 粉色像素头像，且右侧面板所有与 Lain 相关的名称（顶部标题、HUD 前缀、聊天区标题、对话气泡署名及状态提示）同步切换为 `Muko Aoi` / `AOI`。
+  - 窄栏（内部宽度 `< 40` 列）或高度不足时，自动折叠为 **2 行纯文本 Kaomoji HUD**（如 `(・_・) NAVI // STANDBY` / `(・_・) AOI // STANDBY`），不挤占下方监控与对话空间。
 - **焦点切换与对话**：
   - 按 `Ctrl+→` 进入 Lain 输入框，`Enter` 发送问题，`Ctrl+←` 或 `Esc` 返回主输入框。
   - 在主输入框中直接运行 `/lain <问题>` 也可发起提问（例如 `/lain 最近的失败集中在哪些工具？`）。
@@ -41,7 +41,7 @@
 ### 1. 资源、Git 与服务采样
 
 - **采样频率**：本机 CPU / GPU / RAM / DISK 与单进程 4 维指标约每 2 秒采样一次（DISK 显示工作区所在文件系统的已用百分比），Git 复用已有 5 秒探针（顶部独占 1 行），运行中的服务拓扑变化独立入库（数值波动不刷屏日志与数据库）。
-- **远程 SSH 监控跟随**：连接到 `/ssh` 主机后，右侧面板顶部像素头像（`auto` 切为 `pink`）、状态、CPU / GPU / RAM / DISK、GIT 与 SERVICES 自动切到当前远端主机——远端 Worker 在独立后台线程中复用 `DEEP_AGENT_EXECUTION_OWNER`、进程树聚合与 `/proc` + `nvidia-smi` 采集远端服务 4 维指标及 `/watch` 外部进程（单飞不排队、不阻塞 `execute`/`write_stdin`）；已通过 `/ssh forward` 转发的远端端口在 SERVICES 中以 `:远端→本地` 标注；断线时暂停监控并标记 `OFFLINE`，不误报远端后台服务停止；SQLite timeline 样本附加 `target` 标识，`Talk To Lain` 的只读源码探针也透明代理到远端工作区（保留受限路径、私钥拦截与精确脱敏），并随提问附带实时主机与服务 4 维指标快照。
+- **远程 SSH 监控跟随**：连接到 `/ssh` 主机后，右侧面板顶部头像与角色名称自动切换为 **Muko Aoi（粉色向日葵像素头像）**，CPU / GPU / RAM / DISK、GIT 与 SERVICES 自动切到当前远端主机——远端 Worker 在独立后台线程中复用 `DEEP_AGENT_EXECUTION_OWNER`、进程树聚合与 `/proc` + `nvidia-smi` 采集远端服务 4 维指标及 `/watch` 外部进程（单飞不排队、不阻塞 `execute`/`write_stdin`）；已通过 `/ssh forward` 转发的远端端口在 SERVICES 中以 `:远端→本地` 标注；断线时暂停监控并标记 `OFFLINE`，不误报远端后台服务停止；SQLite timeline 样本附加 `target` 标识，`Talk TO Muko Aoi` 的只读源码探针也透明代理到远端工作区（保留受限路径、私钥拦截与精确脱敏），并随提问附带实时主机与服务 4 维指标快照。
 - **SQLite Timeline 存储**：按工作区分库、按会话过滤，采用 WAL 模式与批量事务。每分钟清理 14 天前的历史记录，并将时间序列裁剪至最近 `100,000` 条。
 - **运行状态 HUD**：`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK` 由宿主本地根据主 Agent 运行事件即时切换，不由模型控制；临时态（`SYNC OK` / `ANOMALY`）约 4.8 秒后自动回落为 `STANDBY`。
 
@@ -86,7 +86,7 @@ Tool Health 跨模型与推理档位统计当前会话最近 **60 次**明确完
 
 ## 自定义静态像素头像（离线烘焙）
 
-内置的两个 24×24 像素图标（`lain` 与 `pink`）已预烘焙至 `agent/companion/pixel_icon.py`，运行时无需 Pillow 或 NumPy，也不占用独立动画协程。如需离线将自己的像素画 PNG 转换为 24×24 调色板与像素网格以便二次定制，可运行附带的离线脚本（仅脚本本身依赖 Pillow）：
+内置的两个 24×24 纯平色板像素图标（`lain` 与 `aoi`）已预烘焙至 `agent/companion/pixel_icon.py`，运行时无需 Pillow 或 NumPy，也不占用独立动画协程。如需离线将自己的像素画 PNG 转换为 24×24 调色板与像素网格以便二次定制，可运行附带的离线脚本（仅脚本本身依赖 Pillow）：
 
 ```bash
 python examples/bake_companion_icon.py <image.png> 24 24

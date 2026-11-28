@@ -9,11 +9,7 @@ seamlessly with the active theme background.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Literal
 
-
-CompanionIconMode = Literal["auto", "lain", "pink", "none"]
-ICON_MODES: tuple[CompanionIconMode, ...] = ("auto", "lain", "pink", "none")
 
 ICON_WIDTH = 24
 ICON_HEIGHT = 12  # 24 pixel rows / 2 vertical pixels per terminal cell
@@ -71,11 +67,11 @@ LAIN_ICON = PixelIcon(
     ),
 )
 
-PINK_ICON = PixelIcon(
-    name="pink",
+AOI_ICON = PixelIcon(
+    name="aoi",
     palette={
         "K": "#2c161e",  # crisp dark outline / hair linework / eyelashes / mouth
-        "P": "#ffa5bc",  # clean flat sakura-pink hair
+        "P": "#ffa5bc",  # clean flat sakura-pink hair (Muko Aoi)
         "E": "#784129",  # warm chestnut eyes
         "S": "#fff5f0",  # clean skin / white collar
         "Y": "#faebb4",  # clean pale butter-yellow blouse
@@ -110,7 +106,7 @@ PINK_ICON = PixelIcon(
 
 PIXEL_ICONS: dict[str, PixelIcon] = {
     "lain": LAIN_ICON,
-    "pink": PINK_ICON,
+    "aoi": AOI_ICON,
 }
 
 
@@ -125,19 +121,9 @@ BEHAVIOR_HUD: dict[str, tuple[str, str, str]] = {
 }
 
 
-def parse_icon_mode(value: object) -> CompanionIconMode:
-    text = str(value or "auto").strip().lower()
-    if text in ICON_MODES:
-        return text  # type: ignore[return-value]
-    raise ValueError(f"companion.icon must be one of {', '.join(ICON_MODES)}, got {value!r}")
-
-
-def resolve_icon_name(mode: CompanionIconMode, *, is_ssh: bool) -> str | None:
-    if mode == "none":
-        return None
-    if mode == "auto":
-        return "pink" if is_ssh else "lain"
-    return mode if mode in PIXEL_ICONS else "lain"
+def icon_for_target(*, is_ssh: bool) -> str:
+    """Local workspace always renders Lain; remote SSH always renders Muko Aoi."""
+    return "aoi" if is_ssh else "lain"
 
 
 def _normalize_bg(bg: str) -> str:

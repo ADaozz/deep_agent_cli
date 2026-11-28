@@ -27,8 +27,8 @@ from agent.companion.pixel_icon import (
     ICON_HEIGHT,
     ICON_WIDTH,
     PIXEL_ICONS,
+    icon_for_target,
     render_pixel_icon,
-    resolve_icon_name,
 )
 from agent.execution.process import _run_process
 from agent.runtime.contracts import RunEvent
@@ -305,7 +305,7 @@ def test_mouse_drag_copies_lain_chat_and_preserves_scroll_and_input_focus(monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("name", ("lain", "pink"))
+@pytest.mark.parametrize("name", ("lain", "aoi"))
 def test_pixel_icons_render_truecolor_half_blocks_without_braille(name):
     rows = render_pixel_icon(name, bg="#16111e")
     assert len(rows) == ICON_HEIGHT
@@ -316,27 +316,58 @@ def test_pixel_icons_render_truecolor_half_blocks_without_braille(name):
         assert all(not (0x2800 <= ord(ch) <= 0x28FF) for ch in text)
     # Corners are transparent and inherit the active theme background.
     assert "bg:#16111e" in rows[0][0][0]
-    assert set(PIXEL_ICONS) == {"lain", "pink"}
+    assert set(PIXEL_ICONS) == {"lain", "aoi"}
 
 
-def test_pixel_icon_auto_switches_between_local_and_ssh(tmp_path):
-    assert resolve_icon_name("auto", is_ssh=False) == "lain"
-    assert resolve_icon_name("auto", is_ssh=True) == "pink"
-    assert resolve_icon_name("lain", is_ssh=True) == "lain"
-    assert resolve_icon_name("pink", is_ssh=False) == "pink"
-    assert resolve_icon_name("none", is_ssh=False) is None
+def test_local_shows_lain_and_ssh_switches_panel_to_muko_aoi(tmp_path):
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.layout import Window
+    from prompt_toolkit.layout.controls import BufferControl
+
+    from agent.cli.gitinfo import GitSummary
+    from agent.companion.panel import build_panel
+
+    assert icon_for_target(is_ssh=False) == "lain"
+    assert icon_for_target(is_ssh=True) == "aoi"
 
     c = companion(tmp_path, lambda: "session")
-    assert c.icon_mode == "auto"
     assert c.active_icon_name() == "lain"
+    assert c.persona_name() == "玲音"
+
     c.telemetry_target = "ssh:gpu-a100"
-    assert c.active_icon_name() == "pink"
-    c.set_icon_mode("lain")
-    assert c.active_icon_name() == "lain"
-    c.set_icon_mode("none")
-    assert c.active_icon_name() is None
-    with pytest.raises(ValueError, match="companion.icon"):
-        c.set_icon_mode("bogus")
+    assert c.active_icon_name() == "aoi"
+    assert c.persona_name() == "Muko Aoi"
+    c.log("显存负载正常。", speaker="Lain")
+
+    class _Chart:
+        def draw(self, w, h):
+            return [[("", "Tool Health")]]
+
+    panel = build_panel(
+        c,
+        lambda: GitSummary(branch="main", available=True),
+        _Chart(),
+        Window(BufferControl(Buffer()), height=1),
+        footer_rows=2,
+    )
+    content = panel.children[1]
+    header_ui = content.children[0].content.create_content(46, 2)
+    header_text = "\n".join("".join(t for _, t in header_ui.get_line(i)) for i in range(header_ui.line_count))
+    assert "Muko Aoi" in header_text
+    assert "Lain" not in header_text
+
+    banner_ui = content.children[2].content.create_content(46, 12)
+    banner_text = "\n".join("".join(t for _, t in banner_ui.get_line(i)) for i in range(banner_ui.line_count))
+    assert "AOI // STANDBY" in banner_text
+    assert "Lain" not in banner_text and "NAVI" not in banner_text
+
+    chat_hdr_ui = content.children[12].content.create_content(46, 1)
+    assert "".join(t for _, t in chat_hdr_ui.get_line(0)) == "Talk TO Muko Aoi"
+
+    chat_lines = panel.chat_rows.visible_lines(46, 6)
+    chat_text = "\n".join("".join(t for _, t in line) for line in chat_lines)
+    assert "Muko Aoi" in chat_text
+    assert "玲音" not in chat_text and "Lain" not in chat_text
 
 
 def test_cli_detects_truecolor_on_wsl_and_modern_terminals(monkeypatch):
@@ -741,7 +772,7 @@ def test_service_rows_click_expand_cap_two_and_sparkline(tmp_path):
     assert len(sparkline([10, 50, 100], 6)) == 6
 
 
-def test_watch_and_lain_icon_slash_commands(tmp_path):
+def test_watch_slash_command_and_lain_has_no_icon_switch(tmp_path):
     from prompt_toolkit.document import Document
 
     async def run():
@@ -763,22 +794,13 @@ def test_watch_and_lain_icon_slash_commands(tmp_path):
             await app.command_by_name["watch"].handler(app, "off")
             assert not app.companion.pinned_keys and not app.companion.watches
 
-            # /lain icon switches pixel icon mode cleanly.
-            await app.command_by_name["lain"].handler(app, "icon pink")
-            assert app.companion.icon_mode == "pink"
-            assert app.companion.active_icon_name() == "pink"
-            await app.command_by_name["lain"].handler(app, "icon none")
-            assert app.companion.active_icon_name() is None
-            await app.command_by_name["lain"].handler(app, "icon auto")
-            assert app.companion.active_icon_name() == "lain"
-
-            # Tab completion exposes /watch and /lain subcommands.
+            # Tab completion exposes /watch subcommands; /lain only exposes stats (no icon switch).
             app.slash_completer.subcommand_command = "watch"
             watch_comps = [item.text for item in app.slash_completer.get_completions(Document("/watch "), None)]
             assert "list" in watch_comps and "off" in watch_comps and "vllm-server" in watch_comps
             app.slash_completer.subcommand_command = "lain"
             lain_comps = [item.text for item in app.slash_completer.get_completions(Document("/lain "), None)]
-            assert "stats" in lain_comps and "icon" in lain_comps
+            assert lain_comps == ["stats"]
         runner.close()
 
     asyncio.run(run())

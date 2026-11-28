@@ -136,10 +136,6 @@ def test_companion_paths_resolve_relative_to_config_and_allow_partial_overrides(
         Settings.from_mapping({"companion": {"gifs": {"typo": "idle.gif"}}})
     with pytest.raises(ValueError, match="companion.persona_prompt"):
         Settings.from_mapping({"companion": {"persona_prompt": True}})
-    assert Settings.from_mapping({"companion": {"icon": "pink"}}).companion.icon == "pink"
-    assert Settings.from_mapping({"companion": {"icon": "none"}}).companion.icon == "none"
-    with pytest.raises(ValueError, match="companion.icon"):
-        Settings.from_mapping({"companion": {"icon": "invalid"}})
 
 
 @pytest.mark.parametrize("value", [0, -1, True, False, 3.5, "5", None])

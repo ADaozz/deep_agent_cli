@@ -34,7 +34,7 @@ from agent.companion.session_inspector import (
 )
 from agent.companion.diagnosis import reply_text
 from agent.companion.monitor import Resources, Service, ServiceMonitor, format_bytes, format_rate
-from agent.companion.pixel_icon import CompanionIconMode, parse_icon_mode, resolve_icon_name
+from agent.companion.pixel_icon import icon_for_target
 
 
 REPLY_TICK_SECONDS = 0.25
@@ -189,7 +189,6 @@ class Companion:
         self.connection = "STARTING"
         self.metrics = (None, None, None, None)
         self.services: tuple[Service, ...] = ()
-        self.icon_mode: CompanionIconMode = self.config.icon
         self.watches: list[str] = []
         self.pinned_keys: list[str] = []
         self._pending_watch_pins: list[str] = []
@@ -204,12 +203,26 @@ class Companion:
             import warnings
             warnings.warn("旧 Companion 凭据已停用，请配置 llm.models.deepseek.api_key", UserWarning, stacklevel=2)
 
+    def is_remote_ssh(self) -> bool:
+        if self.telemetry_target.startswith("ssh:"):
+            return True
+        override = self.target_header()
+        return bool(override and str(override[0]).startswith("SSH"))
+
+    def persona_name(self) -> str:
+        return "Muko Aoi" if self.is_remote_ssh() else "玲音"
+
+    def _reply_error(self, key: str) -> str:
+        msg = _REPLY_ERRORS.get(key, _REPLY_ERRORS["model_error"])
+        return msg.replace("玲音", self.persona_name())
+
     def ask(self, text):
         self.sync_session()
+        name = self.persona_name()
         if self.question:
             return "上一问还在看。"
         if self.connection == "OFFLINE" and not self.worker_ready:
-            return "玲音离线。请检查 Companion 密钥和连接。"
+            return f"{name}离线。请检查 Companion 密钥和连接。"
         text = text.strip()
         if not text or len(text) > QUESTION_LIMIT:
             return f"请输入问题，最多 {QUESTION_LIMIT} 字。"
@@ -220,7 +233,7 @@ class Companion:
         self.anchor = None
         self.log(text, speaker="You")
         self.changed.set()
-        return "已发给玲音。"
+        return f"已发给 {name}。" if self.is_remote_ssh() else "已发给玲音。"
 
     def _schedule_reply_refresh(self):
         try:
@@ -687,16 +700,8 @@ class Companion:
         except (OSError, sqlite3.Error):
             pass
 
-    def set_icon_mode(self, mode: str) -> CompanionIconMode:
-        self.icon_mode = parse_icon_mode(mode)
-        self.invalidate()
-        return self.icon_mode
-
-    def active_icon_name(self) -> str | None:
-        return resolve_icon_name(
-            self.icon_mode,
-            is_ssh=self.telemetry_target.startswith("ssh:"),
-        )
+    def active_icon_name(self) -> str:
+        return icon_for_target(is_ssh=self.is_remote_ssh())
 
     def _service_matches_spec(self, row: Service, spec: str) -> bool:
         clean_spec = spec.strip()
@@ -1207,7 +1212,7 @@ class Companion:
             try:
                 status = await self.worker_session()
             except (OSError, ValueError, TimeoutError, sqlite3.Error):
-                self.log("玲音的连接中断了。", "Status")
+                self.log(f"{self.persona_name()}的连接中断了。", "Status")
                 status = None
             if status in ("no key", "prompt error"):
                 return
@@ -1215,7 +1220,7 @@ class Companion:
                 failures = 0
             else:
                 failures += 1
-        self.log("玲音离线，本地监测继续。", "Status")
+        self.log(f"{self.persona_name()}离线，本地监测继续。", "Status")
 
     async def _exchange(self, process, identity, snapshot, current):
         async def send(payload):
@@ -1265,7 +1270,7 @@ class Companion:
                 self._clear_chat_reply()
                 return "no key"
             if hello.get("status") == "prompt error":
-                self.log(f"无法读取玲音提示词：{clean(hello.get('path', ''))}。", "Status")
+                self.log(f"无法读取{self.persona_name()}提示词：{clean(hello.get('path', ''))}。", "Status")
                 self._clear_chat_reply()
                 return "prompt error"
             if hello.get("status") != "ready":
@@ -1347,7 +1352,7 @@ class Companion:
                 except TimeoutError:
                     if current() and question:
                         self._clear_chat_reply()
-                        self.log(_REPLY_ERRORS["request_timeout"], "Status")
+                        self.log(self._reply_error("request_timeout"), "Status")
                     restart = True
                     return "request_timeout"
                 except asyncio.CancelledError:
@@ -1364,11 +1369,11 @@ class Companion:
                 if reply.get("status") == "ok":
                     self.log(reply_text(redact_diagnostic_text(str(reply.get("message") or ""), self.secrets)), stamp=stamp)
                 else:
-                    self.log(_REPLY_ERRORS.get(reply.get("status"), _REPLY_ERRORS["model_error"]), "Status")
+                    self.log(self._reply_error(reply.get("status")), "Status")
         finally:
             if not restart:
                 if self.question:
-                    self.log("玲音的 IPC 连接中断了。", "Status")
+                    self.log(f"{self.persona_name()}的 IPC 连接中断了。", "Status")
                 self._clear_chat_reply()
             self.worker_ready = False
             self.connection = "STARTING" if restart else "OFFLINE"

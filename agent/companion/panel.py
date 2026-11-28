@@ -408,6 +408,17 @@ class ServiceRows(UIControl):
         return None
 
 
+def _is_ssh_companion(companion) -> bool:
+    if hasattr(companion, "is_remote_ssh"):
+        return bool(companion.is_remote_ssh())
+    if str(getattr(companion, "telemetry_target", "local") or "").startswith("ssh:"):
+        return True
+    if hasattr(companion, "target_header"):
+        override = companion.target_header()
+        return bool(override and str(override[0]).startswith("SSH"))
+    return False
+
+
 class ChatRows(Rows):
     """Keep the first visible wrapped line anchored across appends, eviction, and resize.
 
@@ -438,24 +449,30 @@ class ChatRows(Rows):
         self._last_palette = None
 
     @staticmethod
-    def _prepare_entry(stamp, speaker, message, palette: CompanionPalette = _DEFAULT_COMPANION_PALETTE):
+    def _prepare_entry(
+        stamp,
+        speaker,
+        message,
+        palette: CompanionPalette = _DEFAULT_COMPANION_PALETTE,
+        companion_label: str = "玲音",
+    ):
         if speaker == "Status" or message is None:
-            return (stamp, speaker, message, None, palette)
+            return (stamp, speaker, message, None, palette, companion_label)
         user = speaker == "You"
         bubble = palette.user_bubble if user else palette.lain_bubble
         style = to_rich_style("", fg=palette.text, bg=bubble)
         renderable = Padding(Markdown(message), (0, 1), style=style)
-        return (stamp, speaker, message, renderable, palette)
+        return (stamp, speaker, message, renderable, palette, companion_label)
 
     @staticmethod
     def _rasterize_entry(prepared, width: int) -> RenderedUnit:
-        stamp, speaker, message, renderable, palette = prepared
+        stamp, speaker, message, renderable, palette, companion_label = prepared
         if speaker == "Status":
             text = "" if message is None else " ".join(message.split())
             rows = ChatRows._wrap_muted(f"{stamp} | INFO     | {text}", width, muted=palette.muted)
             return RenderedUnit([], len(rows), tuple(rows))
         user = speaker == "You"
-        name = {"You": "你", "Lain": "玲音"}.get(speaker, speaker)
+        name = {"You": "你", "Lain": companion_label}.get(speaker, speaker)
         suffix = stamp if stamp.startswith("·") else f"· {stamp[:5]}"
         label = [(palette.accent if speaker in ("You", "Lain") else palette.muted, f"{name} {suffix}")]
         rows = [aligned([], label, width) if user else label]
@@ -471,10 +488,11 @@ class ChatRows(Rows):
 
     def _build_units(self, preview, palette: CompanionPalette):
         c = self.companion
+        companion_label = "Muko Aoi" if _is_ssh_companion(c) else "玲音"
         if self._last_palette is not None and self._last_palette != palette:
             self._renderer.clear()
         self._last_palette = palette
-        key = (c.session_generation, c.log_sequence, len(c.logs), preview, palette)
+        key = (c.session_generation, c.log_sequence, len(c.logs), preview, palette, companion_label)
         if key == self._units_key:
             return self._units, self._sequences
         units: list[RenderUnit] = []
@@ -484,8 +502,8 @@ class ChatRows(Rows):
             est = 1 if speaker == "Status" or message is None else max(2, message.count("\n") + 2)
             units.append(RenderUnit(
                 key=("log", c.session_generation, sequence),
-                fingerprint=(stamp, speaker, message, palette),
-                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette: self._prepare_entry(st, sp, msg, pal),
+                fingerprint=(stamp, speaker, message, palette, companion_label),
+                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette, lbl=companion_label: self._prepare_entry(st, sp, msg, pal, lbl),
                 layout=lambda model, _w: model,
                 estimated_lines=est,
                 meta=sequence,
@@ -497,8 +515,8 @@ class ChatRows(Rows):
             est = 1 if message is None else max(2, message.count("\n") + 2)
             units.append(RenderUnit(
                 key=("preview", c.session_generation, preview_seq),
-                fingerprint=(stamp, speaker, message, palette),
-                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette: self._prepare_entry(st, sp, msg, pal),
+                fingerprint=(stamp, speaker, message, palette, companion_label),
+                prepare=lambda st=stamp, sp=speaker, msg=message, pal=palette, lbl=companion_label: self._prepare_entry(st, sp, msg, pal, lbl),
                 layout=lambda model, _w: model,
                 estimated_lines=est,
                 meta=preview_seq,
@@ -593,14 +611,14 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def muted_color() -> str:
         return pal().muted
 
-    def active_icon() -> str | None:
+    def active_icon() -> str:
         if hasattr(companion, "active_icon_name"):
-            return companion.active_icon_name()
-        return "lain"
+            return str(companion.active_icon_name())
+        return "aoi" if _is_ssh_companion(companion) else "lain"
 
     def banner_height() -> int:
         w, avail_h = companion.geometry()
-        if w >= NARROW_BANNER_THRESHOLD and avail_h >= ICON_HEIGHT and active_icon() is not None:
+        if w >= NARROW_BANNER_THRESHOLD and avail_h >= ICON_HEIGHT:
             return ICON_HEIGHT
         return 2
 
@@ -609,30 +627,34 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
             companion._advance_behavior()
         p = pal()
         kaomoji, hud_label, phrase = behavior_hud(getattr(companion, "behavior", "idle"))
+        is_ssh = _is_ssh_companion(companion)
         icon_name = active_icon()
         target = str(getattr(companion, "telemetry_target", "local") or "local")
         connected = bool(getattr(companion, "telemetry_connected", True))
-        is_ssh = target.startswith("ssh:")
-        alias = target.removeprefix("ssh:")
+        if target.startswith("ssh:"):
+            alias = target.removeprefix("ssh:")
+        elif is_ssh:
+            rt = current_header_env()[0]
+            alias = rt.removeprefix("SSH·").split()[0] if rt.startswith("SSH·") else "remote"
+        else:
+            alias = ""
         mode_text = f"SSH·{alias}" + ("" if connected else " [OFF]") if is_ssh else "LOCAL"
+        hud_prefix = "AOI" if is_ssh else "NAVI"
         items = getattr(companion, "services", ()) or ()
         expanded_n = len(companion.expanded_service_keys()) if hasattr(companion, "expanded_service_keys") else 0
         link_state = str(getattr(companion, "connection", "STARTING") or "STARTING")
 
-        # Wide banner: 24x24 TrueColor half-block pixel icon (12 rows) + vertically centered Navi HUD.
-        if icon_name is not None and w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
+        # Wide banner: 24x24 TrueColor half-block pixel icon (12 rows) + vertically centered HUD.
+        if w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
             icon_rows = render_pixel_icon(icon_name, bg=p.background)
             gap = "  " if w >= ICON_WIDTH + 18 else " "
             info_w = max(4, w - ICON_WIDTH - len(gap))
-            icon_mode = str(getattr(companion, "icon_mode", "auto") or "auto")
-            icon_tag = f"{icon_name} (auto)" if icon_mode == "auto" else icon_name
             proc_text = f"{len(items)} svc · {expanded_n}/2 pin" if items else "0 active"
             hud_core: list[list[tuple[str, str]]] = [
-                [(p.accent, _truncate_cells(f"NAVI // {hud_label}", info_w))],
+                [(p.accent, _truncate_cells(f"{hud_prefix} // {hud_label}", info_w))],
                 [(p.text, _truncate_cells(phrase, info_w))],
                 [(p.border, "╌" * min(info_w, 24))],
                 [(p.muted, "MODE "), (p.accent if is_ssh else p.text, _truncate_cells(mode_text, max(2, info_w - 5)))],
-                [(p.muted, "ICON "), (p.text, _truncate_cells(icon_tag, max(2, info_w - 5)))],
                 [(p.muted, "PROC "), (p.text, _truncate_cells(proc_text, max(2, info_w - 5)))],
                 [(p.muted, "LINK "), (p.accent if link_state == "CONNECTED" else p.muted, _truncate_cells(link_state, max(2, info_w - 5)))],
                 [(p.muted, _truncate_cells("click svc · /watch", info_w))],
@@ -646,9 +668,9 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
                 out.append([*left_spans, ("", gap), *right_spans])
             return out
 
-        # Narrow fallback (or companion.icon = none): compact 2-line Kaomoji HUD (Scheme A).
+        # Narrow fallback: compact 2-line Kaomoji HUD (Scheme A).
         top_right = [(p.accent if is_ssh else p.muted, mode_text)]
-        top_left = [(p.accent, _truncate_cells(f"{kaomoji} NAVI // {hud_label}", max(8, w - get_cwidth(mode_text) - 1)))]
+        top_left = [(p.accent, _truncate_cells(f"{kaomoji} {hud_prefix} // {hud_label}", max(8, w - get_cwidth(mode_text) - 1)))]
         svc_badge = f"{len(items)} svc" if items else link_state
         bot_left = [(p.text, _truncate_cells(phrase, max(6, w - get_cwidth(svc_badge) - 1)))]
         bot_right = [(p.muted, svc_badge)]
@@ -697,7 +719,8 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         return Window(width=1, char="│", style=lambda: pal().border)
 
     def chat_header(w, h):
-        return [[(pal().accent, "Talk TO Lain")]]
+        target_name = "Muko Aoi" if _is_ssh_companion(companion) else "Lain"
+        return [[(pal().accent, f"Talk TO {target_name}")]]
 
     local_runtime = detect_runtime_environment()
     local_distribution = host_distribution()
@@ -709,11 +732,17 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
             return override
         return local_runtime, local_distribution
 
+    def _persona_titles() -> tuple[str, str]:
+        if _is_ssh_companion(companion):
+            return "Muko Aoi", "Aoi"
+        return "Lain Iwakura", "Lain"
+
     def header_height():
         runtime, distribution = current_header_env()
+        full_name, _ = _persona_titles()
         suffix = f" · {distribution}" if distribution else ""
         full_width = (
-            get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
+            get_cwidth(f"Companion Agent [ {full_name} ]") + 1
             + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
         )
         return 2 if distribution and companion.geometry()[0] < full_width else 1
@@ -721,24 +750,25 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def header(w, h):
         p = pal()
         runtime, distribution = current_header_env()
+        full_name, short_name = _persona_titles()
         suffix = f" · {distribution}" if distribution else ""
         full_width = (
-            get_cwidth("Companion Agent [ Lain Iwakura ]") + 1
+            get_cwidth(f"Companion Agent [ {full_name} ]") + 1
             + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
         )
-        title = [(p.accent, "Companion Agent"), (p.text, " [ Lain Iwakura ]")]
+        title = [(p.accent, "Companion Agent"), (p.text, f" [ {full_name} ]")]
         now = datetime.now(companion.timezone).strftime("%Y-%m-%d %H:%M:%S")
         context = f"{now} · {runtime}"
         if w >= full_width:
             return [aligned(title, [(p.muted, context + suffix)], w)]
         rows = []
-        for heading in (title, [(p.accent, "Lain Iwakura")], [(p.accent, "Lain")]):
+        for heading in (title, [(p.accent, full_name)], [(p.accent, short_name)]):
             if sum(get_cwidth(text) for _, text in heading) + 1 + get_cwidth(context) <= w:
                 rows.append(aligned(heading, [(p.muted, context)], w))
                 break
         else:
             short_runtime = "容器" if runtime == "container" else runtime
-            rows.append(aligned([(p.accent, "Lain")], [(p.muted, f"{now}·{short_runtime}")], w))
+            rows.append(aligned([(p.accent, short_name)], [(p.muted, f"{now}·{short_runtime}")], w))
         if distribution:
             rows.append(aligned([], [(p.muted, _truncate_cells(distribution, w))], w))
         return rows

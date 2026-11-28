@@ -67,8 +67,6 @@ ui:
 companion:
   persona_prompt: companion/prompts/persona.md
   chat_prompt: companion/prompts/chat.md
-  # 右侧像素图标：auto（本地显示 lain，SSH 远端显示 pink）| lain | pink | none
-  icon: auto
 
 llm:
   default: deepseek/deepseek-flash

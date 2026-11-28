@@ -718,7 +718,7 @@ class CliApplication:
         @companion_keys.add("enter", filter=focused & available)
         def send_lain(event):
             result = self.companion.ask(self.lain_buffer.text)
-            if result == "已发给玲音。":
+            if result.startswith("已发给"):
                 self.lain_buffer.reset()
             else:
                 self.set_status(result)
@@ -1881,16 +1881,37 @@ class CliApplication:
             f"{ssh_status['alias']}:{ssh_status['remote_dir']}"
             if ssh_status.get("active") else format_workspace_path(self._workspace())
         )
+        companion_visible = bool(self._companion_geometry()[0])
+        git_label = "" if companion_visible else self._git_summary.label()
+        git_fit = ""
+        if git_label and width >= get_cwidth(resume_id) + 18:
+            git_max = max(0, min(get_cwidth(git_label), max(12, width - get_cwidth(resume_id) - 12)))
+            if git_max >= 8:
+                if self._git_summary.available and get_cwidth(git_label) > git_max:
+                    branch, _, state = git_label.rpartition(" · ")
+                    room = git_max - get_cwidth(state) - 3
+                    git_fit = f"{_truncate_cells(branch, room)} · {state}" if room > 2 else _truncate_cells(git_label, git_max)
+                else:
+                    git_fit = _truncate_cells(git_label, git_max)
         fragments = []
-        if width < get_cwidth(resume_id) + 8:
+        left_budget = width - (get_cwidth(git_fit) + 2 if git_fit else 0)
+        if left_budget < get_cwidth(resume_id) + 8:
             fragments.append(("class:footer-resume-id", _truncate_cells(resume_id, width)))
         else:
-            model_fit = _truncate_cells(model_label, width - get_cwidth(resume_id) - 7)
-            workspace_fit = _truncate_cells(workspace_display,
-                                            width - get_cwidth(model_fit) - get_cwidth(resume_id) - 7)
-            fragments.extend([("class:footer", " "), ("class:footer-workspace", workspace_fit),
-                              ("class:footer", " · "), ("class:footer-model", model_fit),
-                              ("class:footer", " · "), ("class:footer-resume-id", resume_id)])
+            model_fit = _truncate_cells(model_label, left_budget - get_cwidth(resume_id) - 7)
+            workspace_fit = _truncate_cells(
+                workspace_display,
+                left_budget - get_cwidth(model_fit) - get_cwidth(resume_id) - 7,
+            )
+            fragments.extend([
+                ("class:footer", " "), ("class:footer-workspace", workspace_fit),
+                ("class:footer", " · "), ("class:footer-model", model_fit),
+                ("class:footer", " · "), ("class:footer-resume-id", resume_id),
+            ])
+            if git_fit:
+                left_used = 1 + get_cwidth(workspace_fit) + 3 + get_cwidth(model_fit) + 3 + get_cwidth(resume_id)
+                pad = max(1, width - left_used - get_cwidth(git_fit))
+                fragments.append(("class:footer", " " * pad + git_fit))
         fragments.append(("class:footer", "\n"))
         fragments.append(("class:footer", _fit_footer_line(status, context, width)))
         return FormattedText(fragments)

@@ -791,6 +791,7 @@ def test_footer_puts_workspace_model_and_resume_id_on_first_line(monkeypatch) ->
     )
     with create_pipe_input() as pipe:
         app = CliApplication(runner, input=pipe, output=DummyOutput())
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (40, 12))
         monkeypatch.setattr(app, "_width", lambda: 140)
         footer = "".join(fragment[1] for fragment in app._footer_text())
         lines = footer.splitlines()
@@ -833,6 +834,7 @@ def test_footer_uses_terminal_palette_for_workspace_resume_id_and_model(monkeypa
     )
     with create_pipe_input() as pipe:
         app = CliApplication(runner, input=pipe, output=DummyOutput())
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (40, 12))
         monkeypatch.setattr(app, "_width", lambda: 140)
         fragments = list(app._footer_text())
         first_line = "".join(value for _, value in fragments).splitlines()[0]
@@ -865,7 +867,7 @@ def test_footer_keeps_the_right_side_in_narrow_terminal(monkeypatch) -> None:
         assert len(lines[1]) <= 20
 
 
-def test_footer_reports_workspace_git_and_context_usage() -> None:
+def test_footer_reports_workspace_git_and_context_usage(monkeypatch) -> None:
     settings = Settings.from_mapping({
         "llm": {
             "default": "local/metered",
@@ -885,10 +887,17 @@ def test_footer_reports_workspace_git_and_context_usage() -> None:
             type="usage",
             result={"input_tokens": 39_000, "output_tokens": 12, "total_tokens": 39_012},
         ))
+        # When Companion sidebar is collapsed (DummyOutput 80x40), git info is restored bottom-right on row 1.
         lines = "".join(fragment[1] for fragment in app._footer_text()).splitlines()
         assert len(lines) == FOOTER_LINES
-        assert "5 changed" not in lines[0]
+        assert lines[0].rstrip().endswith("⎇ main · 5 changed")
         assert lines[1].rstrip().endswith("1.0m Context · 3.9% used")
+
+        # When Companion sidebar is visible, git info moves to the sidebar and is omitted from the left footer.
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (45, 12))
+        wide_lines = "".join(fragment[1] for fragment in app._footer_text()).splitlines()
+        assert "⎇" not in wide_lines[0]
+        assert "5 changed" not in wide_lines[0]
 
 
 def test_footer_hides_context_meter_without_a_configured_window(monkeypatch) -> None:

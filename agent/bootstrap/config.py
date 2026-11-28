@@ -332,7 +332,6 @@ def _companion_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> Compa
     return CompanionConfig(
         persona_prompt=path(data.get("persona_prompt"), "persona_prompt") or defaults.persona_prompt,
         chat_prompt=path(data.get("chat_prompt"), "chat_prompt") or defaults.chat_prompt,
-        icon=data.get("icon", defaults.icon),
         gifs=gifs,
         rpc_timeout_seconds=data.get("rpc_timeout_seconds", defaults.rpc_timeout_seconds),
         question_timeout_seconds=data.get("question_timeout_seconds", defaults.question_timeout_seconds),

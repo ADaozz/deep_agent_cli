@@ -187,7 +187,7 @@ def test_two_stage_completer_suppresses_auto_subcommands_and_covers_all_subcomma
         "/sandbox ": ["mounts", "restricted", "full-access"],
         "/permission ": ["ask", "auto", "allow"],
         "/status ": ["details"],
-        "/lain ": ["icon", "stats"],
+        "/lain ": ["stats"],
         "/watch ": ["off", "list"],
         "/image ": ["clear", "clipboard"],
         "/attachments ": ["cleanup"],
