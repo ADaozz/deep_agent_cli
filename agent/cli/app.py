@@ -266,6 +266,7 @@ class CliApplication:
             active_executions=self.runner.list_active_executions,
             theme_entries=lambda: [(item.name, f"{item.label} · {item.description}") for item in self.theme_registry.list_themes()],
             ssh_entries=self._ssh_completion_entries,
+            watch_entries=self._watch_completion_entries,
         )
         self.buffer = Buffer(
             multiline=True,
@@ -818,7 +819,7 @@ class CliApplication:
             with self._capture_runtime_logs():
                 try:
                     await self.sessions.start()
-                    for job in (self.companion.monitor, self.companion.animate, self.companion.observe):
+                    for job in (self.companion.monitor, self.companion.observe):
                         self.lifecycle.spawn(job(), stop=TaskStop.CANCEL, name=f"companion-{job.__name__}")
                     await self.application.run_async(pre_run=self._before_ui)
                 finally:
@@ -1902,11 +1903,11 @@ class CliApplication:
         model = self.runner.current_model()
         return (model.id if model else "fixed model", self.runner.reasoning_effort())
 
-    def _remote_telemetry(self):
+    def _remote_telemetry(self, watches: tuple[str, ...] = ()):
         backend = self.runner.ssh.active_backend
         if backend is None or not self.runner.is_ssh_active():
             return None
-        return backend.target_key, backend.sample_telemetry()
+        return backend.target_key, backend.sample_telemetry(watches=watches)
 
     def _remote_target_header(self) -> tuple[str, str] | None:
         backend = self.runner.ssh.active_backend
@@ -1935,6 +1936,21 @@ class CliApplication:
             (item.alias, f"{item.display_target()} · {item.remote_dir} [{item.source}]")
             for item in profiles
         ]
+
+    def _watch_completion_entries(self) -> list[tuple[str, str]]:
+        entries: list[tuple[str, str]] = []
+        seen: set[str] = set()
+        for row in getattr(self.companion, "services", ()) or ():
+            ports = " ".join(f":{p}" for p in row.ports)
+            desc = f"PID {row.pid}" + (f" {ports}" if ports else "") + (" [ext]" if row.external else "")
+            if row.name not in seen:
+                entries.append((row.name, desc))
+                seen.add(row.name)
+            pid_text = str(row.pid)
+            if pid_text not in seen:
+                entries.append((pid_text, f"{row.name}" + (f" {ports}" if ports else "")))
+                seen.add(pid_text)
+        return entries
 
     def _on_event_thread(self, event: RunEvent) -> None:
         epoch = _RUN_EPOCH.get()

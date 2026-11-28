@@ -476,10 +476,16 @@ def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None
         footer_rows=2,
         theme_provider=lambda: TOKYO_NIGHT_THEME.companion,
     )
-    # Portrait window is child index 2 inside content (index 1 of outer VSplit).
-    portrait_ctrl = panel.children[1].children[2].content
-    rendered_portrait = portrait_ctrl.text()
-    assert rendered_portrait == [(TOKYO_NIGHT_THEME.companion.muted, "Animation unavailable")]
+    # Banner window is child index 2 inside content (index 1 of outer VSplit).
+    banner_ctrl = panel.children[1].children[2].content
+    banner_content = banner_ctrl.create_content(36, 8)
+    assert banner_content.line_count == 8
+    first_row = banner_content.get_line(0)
+    assert any(TOKYO_NIGHT_THEME.companion.background in style for style, _ in first_row)
+    assert any(
+        style == TOKYO_NIGHT_THEME.companion.accent and "NAVI // STANDBY" in text
+        for style, text in first_row
+    )
 
     # Direct PTK renderers match ANSI renderers line-for-line.
     ctrl = InteractionController.approval([

@@ -692,3 +692,36 @@ def test_ssh_ui_menu_add_remove_and_disconnect_modal(tmp_path: Path) -> None:
     asyncio.run(handle_ssh_command(app, "remove devbox"))
     saved2, _ = manager.store.load()
     assert "devbox" not in saved2
+
+
+def test_remote_worker_telemetry_supports_four_dim_metrics_and_external_watches(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    backend, _remote_dir, _ = _make_local_ssh_backend(tmp_path, alias="watchbox")
+    ext_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        # First sample discovers external PID and captures baseline ticks / RAM / I/O.
+        snap1 = backend.sample_telemetry(watches=(str(ext_proc.pid),), timeout=3.0)
+        assert snap1.connected and not snap1.busy
+        matched1 = [row for row in snap1.services if row.host_pid == ext_proc.pid]
+        assert len(matched1) == 1
+        assert matched1[0].external is True
+        assert matched1[0].target == "ssh:watchbox"
+        assert matched1[0].ram_bytes is not None and matched1[0].ram_bytes > 0
+        assert matched1[0].proc_count == 1
+
+        time.sleep(0.12)
+        # Second sample computes CPU% delta and Disk I/O rates.
+        snap2 = backend.sample_telemetry(watches=(str(ext_proc.pid),), timeout=3.0)
+        matched2 = [row for row in snap2.services if row.host_pid == ext_proc.pid]
+        assert len(matched2) == 1
+        assert matched2[0].cpu_pct is not None and matched2[0].cpu_pct >= 0.0
+    finally:
+        ext_proc.terminate()
+        try:
+            ext_proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            ext_proc.kill()
+        backend.close()

@@ -17,7 +17,6 @@ from uuid import uuid4
 
 from agent.companion import STATES
 from agent.companion.config import CompanionConfig
-from agent.companion.theme import MUTED
 from agent.companion.diagnostic_io import QueryBudget
 from agent.companion.timeline import (
     Timeline,
@@ -34,12 +33,15 @@ from agent.companion.session_inspector import (
     observation_views, result_status,
 )
 from agent.companion.diagnosis import reply_text
-from agent.companion.monitor import Resources, services
+from agent.companion.monitor import Resources, Service, ServiceMonitor, format_bytes, format_rate
+from agent.companion.pixel_icon import CompanionIconMode, parse_icon_mode, resolve_icon_name
 
 
 REPLY_TICK_SECONDS = 0.25
 QUESTION_LIMIT = 4000
 CONVERSATION_LIMIT = 4000
+MAX_EXPANDED_SERVICES = 2
+SERVICE_HISTORY_LEN = 16
 _REPLY_ERRORS = {
     "request_timeout": "这次问答已超时，可以重新提问。",
     "model_timeout": "模型响应超时，可以重新提问。",
@@ -48,13 +50,6 @@ _REPLY_ERRORS = {
     "recursion_limit": "玲音达到本轮工具调用上限，可以缩小问题范围再问。",
     "ipc_error": "玲音的进程通信出错，可以重新提问。",
 }
-
-
-def _frames(*key, path=None):
-    # Import NumPy and decode the first GIF on the background worker.
-    from agent.companion.animation import frames
-
-    yield from frames(*key, path=path)
 
 
 def clean(value):
@@ -193,11 +188,17 @@ class Companion:
         self.behavior_queue: deque[tuple[str, bool]] = deque()
         self.connection = "STARTING"
         self.metrics = (None, None, None, None)
-        self.services = ()
+        self.services: tuple[Service, ...] = ()
+        self.icon_mode: CompanionIconMode = self.config.icon
+        self.watches: list[str] = []
+        self.pinned_keys: list[str] = []
+        self._pending_watch_pins: list[str] = []
+        self.service_history: dict[str, deque[tuple[float | None, float | None, float | None]]] = {}
+        self._service_monitor = ServiceMonitor()
+        self._monitor_wakeup = asyncio.Event()
         self.logs = deque(maxlen=240)
         self.log_sequence = 0
         self.anchor = None
-        self.frame = []
         self.changed = asyncio.Event()
         if "COMPANION_DEEPSEEK_API_KEY" in os.environ or (config_dir / "companion.key").exists():
             import warnings
@@ -332,6 +333,8 @@ class Companion:
             self.turn = self.run
             self.turn_query = ""
             self.services = ()
+            self.service_history.clear()
+            self.pinned_keys.clear()
 
     def close_call(self, obs, outcome, wall, tick, error="", exit_code=None):
         if obs.finished_at is not None:
@@ -684,10 +687,259 @@ class Companion:
         except (OSError, sqlite3.Error):
             pass
 
+    def set_icon_mode(self, mode: str) -> CompanionIconMode:
+        self.icon_mode = parse_icon_mode(mode)
+        self.invalidate()
+        return self.icon_mode
+
+    def active_icon_name(self) -> str | None:
+        return resolve_icon_name(
+            self.icon_mode,
+            is_ssh=self.telemetry_target.startswith("ssh:"),
+        )
+
+    def _service_matches_spec(self, row: Service, spec: str) -> bool:
+        clean_spec = spec.strip()
+        if not clean_spec:
+            return False
+        if clean_spec.isdigit():
+            num = int(clean_spec)
+            return row.pid == num or row.host_pid == num
+        needle = clean_spec.lower()
+        return needle in row.name.lower() or needle in row.key.lower()
+
+    def _pin_key(self, service_key: str) -> None:
+        if service_key in self.pinned_keys:
+            self.pinned_keys.remove(service_key)
+        self.pinned_keys.append(service_key)
+        while len(self.pinned_keys) > MAX_EXPANDED_SERVICES:
+            self.pinned_keys.pop(0)
+        self.invalidate()
+
+    def toggle_expand(self, service_key: str) -> bool:
+        """Toggle expanded 4-dim card for ``service_key`` (up to MAX_EXPANDED_SERVICES)."""
+        if service_key in self.pinned_keys:
+            self.pinned_keys.remove(service_key)
+            self.invalidate()
+            return False
+        self._pin_key(service_key)
+        return True
+
+    def expanded_service_keys(self) -> tuple[str, ...]:
+        present = {row.key for row in self.services}
+        active_pins = [k for k in self.pinned_keys if k in present]
+        return tuple(active_pins[-MAX_EXPANDED_SERVICES:])
+
+    def watch_target(self, spec: str) -> str:
+        """Pin an active service or add an external process watch spec (locally or over SSH)."""
+        clean_spec = spec.strip()
+        if not clean_spec:
+            return "请指定 PID 或进程名，例如 /watch vllm 或 /watch 12345。"
+        matched = [row for row in self.services if self._service_matches_spec(row, clean_spec)]
+        if matched:
+            target = matched[0]
+            self._pin_key(target.key)
+            return (
+                f"已展开 4 维监控：{target.name}（PID {target.pid}，"
+                f"当前已展开 {len(self.expanded_service_keys())}/{MAX_EXPANDED_SERVICES}）"
+            )
+        if clean_spec not in self.watches:
+            self.watches.append(clean_spec)
+        if clean_spec not in self._pending_watch_pins:
+            self._pending_watch_pins.append(clean_spec)
+        self._monitor_wakeup.set()
+        self.invalidate()
+        scope = self.telemetry_target.removeprefix("ssh:") if self.telemetry_target.startswith("ssh:") else "本机"
+        return (
+            f"已添加外部进程监控 [{scope}]：{clean_spec}"
+            f"（命中后自动展开，最多同时展开 {MAX_EXPANDED_SERVICES} 个）"
+        )
+
+    def unwatch_target(self, spec: str = "") -> str:
+        """Unpin / remove one watch spec, or clear all when omitted or 'all'."""
+        clean_spec = spec.strip()
+        if not clean_spec or clean_spec.lower() == "all":
+            self.pinned_keys.clear()
+            self.watches.clear()
+            self._pending_watch_pins.clear()
+            self._monitor_wakeup.set()
+            self.invalidate()
+            return "已清除所有展开卡片与外部进程监控规则。"
+
+        removed_watch = False
+        lower = clean_spec.lower()
+        new_watches = [w for w in self.watches if w.lower() != lower]
+        if len(new_watches) != len(self.watches):
+            self.watches = new_watches
+            removed_watch = True
+        self._pending_watch_pins = [w for w in self._pending_watch_pins if w.lower() != lower]
+
+        unpinned = 0
+        for row in self.services:
+            if self._service_matches_spec(row, clean_spec) and row.key in self.pinned_keys:
+                self.pinned_keys.remove(row.key)
+                unpinned += 1
+
+        if removed_watch or unpinned:
+            self._monitor_wakeup.set()
+            self.invalidate()
+            parts = []
+            if unpinned:
+                parts.append(f"折叠 {unpinned} 个服务")
+            if removed_watch:
+                parts.append(f"移除外部规则 {clean_spec}")
+            return "已" + "并".join(parts) + "。"
+        return f"未找到匹配的展开服务或监控规则：{clean_spec}"
+
+    def watch_status_lines(self) -> list[str]:
+        expanded = set(self.expanded_service_keys())
+        scope = self.telemetry_target if self.telemetry_target.startswith("ssh:") else "local"
+        lines = [
+            f"Target: {scope} | Expanded: {len(expanded)}/{MAX_EXPANDED_SERVICES} | External watches: "
+            + (", ".join(self.watches) if self.watches else "none")
+        ]
+        if not self.services:
+            lines.append("No active or matched services.")
+            return lines
+        for row in self.services:
+            tag = "[PIN]" if row.key in expanded else "     "
+            ext = " [ext]" if row.external else ""
+            cnt = f"×{row.proc_count}" if row.proc_count > 1 else ""
+            cpu = f"{row.cpu_pct:.0f}%" if row.cpu_pct is not None else "…"
+            ram = format_bytes(row.ram_bytes)
+            gpu = (
+                f"GPU:{row.gpu_pct if row.gpu_pct is not None else '…'}% VRAM:{format_bytes(row.vram_bytes)}"
+                if row.vram_bytes is not None or row.gpu_pct is not None
+                else "GPU:--"
+            )
+            io_str = (
+                f"I/O:{format_rate(row.io_read_bps)}/{format_rate(row.io_write_bps)}"
+                if row.io_read_bps is not None or row.io_write_bps is not None
+                else "I/O:--"
+            )
+            ports = " " + " ".join(f":{p}" for p in row.ports) if row.ports else ""
+            lines.append(
+                f"{tag} {row.name}{cnt}{ext} (PID {row.pid}{ports})  CPU:{cpu}  {gpu}  RAM:{ram}  {io_str}"
+            )
+        return lines
+
+    def _record_service_history(self, current: tuple[Service, ...]) -> None:
+        present = {row.key for row in current}
+        for stale in list(self.service_history):
+            if stale not in present:
+                del self.service_history[stale]
+        for row in current:
+            hist = self.service_history.get(row.key)
+            if hist is None:
+                hist = deque(maxlen=SERVICE_HISTORY_LEN)
+                self.service_history[row.key] = hist
+            gpu_val: float | None = None
+            if row.gpu_pct is not None:
+                gpu_val = float(row.gpu_pct)
+            elif row.vram_bytes is not None and row.vram_total_bytes:
+                gpu_val = min(100.0, 100.0 * row.vram_bytes / row.vram_total_bytes)
+            io_val: float | None = None
+            if row.io_read_bps is not None or row.io_write_bps is not None:
+                io_val = (row.io_read_bps or 0.0) + (row.io_write_bps or 0.0)
+            hist.append((row.cpu_pct, gpu_val, io_val))
+
+        # Auto-pin newly matched external watch targets requested via /watch.
+        if self._pending_watch_pins and current:
+            remaining: list[str] = []
+            for spec in self._pending_watch_pins:
+                matched = next((r for r in current if self._service_matches_spec(r, spec)), None)
+                if matched is not None:
+                    self._pin_key(matched.key)
+                else:
+                    remaining.append(spec)
+            self._pending_watch_pins = remaining
+
+    def _apply_services_update(
+        self,
+        current: tuple[Service, ...],
+        *,
+        target_key: str,
+        prev_target: str,
+        prev_connected: bool,
+    ) -> None:
+        old_services = self.services
+        self.services = current
+        self._record_service_history(current)
+
+        def _topology(rows: tuple[Service, ...]) -> tuple[tuple[str, str, int, tuple[int, ...]], ...]:
+            return tuple((r.key, r.name, r.pid, r.ports) for r in rows)
+
+        is_remote = target_key.startswith("ssh:")
+        alias = target_key.removeprefix("ssh:")
+        if prev_target != target_key:
+            self.pinned_keys = [k for k in self.pinned_keys if any(r.key == k for r in current)]
+            sample_payload = (
+                dict(target=target_key, items=[(r.name, r.pid) for r in current])
+                if is_remote
+                else [(r.name, r.pid) for r in current]
+            )
+            self.timeline.sample("services", sample_payload, self.turn if self.turn_start is not None else "")
+            return
+
+        if _topology(current) == _topology(old_services):
+            return
+
+        old_by_key = {row.key: row for row in old_services}
+        for row in current:
+            if old_by_key.pop(row.key, None) is None:
+                if row.external:
+                    tag = f" [{alias}]" if is_remote else ""
+                    self.log(f"开始监控外部进程{tag}：{row.name}（PID {row.pid}）", "Status")
+                elif is_remote:
+                    self.log(f"远程服务已启动 [{alias}]：{row.name}（PID {row.pid}）", "Status")
+                else:
+                    self.log(f"服务已启动：{row.name}（PID {row.pid}）", "Status")
+        if prev_connected:
+            for row in old_by_key.values():
+                if row.external:
+                    tag = f" [{alias}]" if is_remote else ""
+                    self.log(f"外部监控进程已退出{tag}：{row.name}（PID {row.pid}）", "Status")
+                elif is_remote:
+                    self.log(f"远程服务已停止 [{alias}]：{row.name}（PID {row.pid}）", "Status")
+                else:
+                    self.log(f"服务已停止：{row.name}（PID {row.pid}）", "Status")
+
+        sample_payload = (
+            dict(target=target_key, items=[(r.name, r.pid) for r in current])
+            if is_remote
+            else [(r.name, r.pid) for r in current]
+        )
+        self.timeline.sample("services", sample_payload, self.turn if self.turn_start is not None else "")
+
+    async def _wait_monitor(self, seconds: float) -> None:
+        self._monitor_wakeup.clear()
+        sleep_task = asyncio.create_task(asyncio.sleep(seconds))
+        wake_task = asyncio.create_task(self._monitor_wakeup.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (sleep_task, wake_task),
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            if sleep_task in done and sleep_task.cancelled():
+                raise asyncio.CancelledError
+            for task in done:
+                if not task.cancelled():
+                    exc = task.exception()
+                    if exc is not None:
+                        raise exc
+        finally:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+
     async def monitor(self):
         sampler = Resources(self.workspace)
         while True:
             self.sync_session()
+            self._advance_behavior()
             try:
                 await self.save_statistics()
             except (OSError, sqlite3.Error):
@@ -701,10 +953,16 @@ class Companion:
 
             prev_target = self.telemetry_target
             prev_connected = self.telemetry_connected
+            watches_tuple = tuple(self.watches)
             remote_result = None
             if self._telemetry_provider is not None:
                 try:
-                    remote_result = await asyncio.to_thread(self._telemetry_provider)
+                    remote_result = await asyncio.to_thread(self._telemetry_provider, watches_tuple)
+                except TypeError:
+                    try:
+                        remote_result = await asyncio.to_thread(self._telemetry_provider)
+                    except Exception:  # noqa: BLE001
+                        remote_result = None
                 except Exception:  # noqa: BLE001
                     remote_result = None
 
@@ -714,17 +972,18 @@ class Companion:
                 self.telemetry_target = target_key
                 if getattr(snap, "busy", False):
                     self.invalidate()
-                    await asyncio.sleep(2)
+                    await self._wait_monitor(2)
                     continue
                 if not getattr(snap, "connected", True):
                     self.telemetry_connected = False
                     if prev_target != target_key:
                         self.services = ()
+                        self.service_history.clear()
                         self.metrics = (None, None, None, None)
                     if prev_connected or prev_target != target_key:
                         self.log(f"SSH 连接已断开（{alias}），远端监控暂停。", "Status")
                     self.invalidate()
-                    await asyncio.sleep(3)
+                    await self._wait_monitor(3)
                     continue
                 if prev_target == target_key and not prev_connected:
                     self.log(f"SSH 连接已恢复（{alias}）。", "Status")
@@ -737,30 +996,14 @@ class Companion:
                 )
                 if self.turn_start is not None:
                     self.turn_metrics[:] = self.turn_metrics[:1] + [self.metrics]
-                current = snap.services
-                if prev_target != target_key:
-                    self.services = current
-                    self.timeline.sample(
-                        "services",
-                        dict(target=target_key, items=[(r.name, r.pid) for r in current]),
-                        self.turn if self.turn_start is not None else "",
-                    )
-                elif current != self.services:
-                    old = {(row.target, row.host_pid, row.started): row for row in self.services}
-                    for row in current:
-                        if old.pop((row.target, row.host_pid, row.started), None) is None:
-                            self.log(f"远程服务已启动 [{alias}]：{row.name}（PID {row.pid}）", "Status")
-                    if prev_connected:
-                        for row in old.values():
-                            self.log(f"远程服务已停止 [{alias}]：{row.name}（PID {row.pid}）", "Status")
-                    self.services = current
-                    self.timeline.sample(
-                        "services",
-                        dict(target=target_key, items=[(r.name, r.pid) for r in current]),
-                        self.turn if self.turn_start is not None else "",
-                    )
+                self._apply_services_update(
+                    snap.services,
+                    target_key=target_key,
+                    prev_target=prev_target,
+                    prev_connected=prev_connected,
+                )
                 self.invalidate()
-                await asyncio.sleep(2)
+                await self._wait_monitor(2)
                 continue
 
             self.telemetry_target = "local"
@@ -774,40 +1017,22 @@ class Companion:
             if self.turn_start is not None:
                 self.turn_metrics[:] = self.turn_metrics[:1] + [self.metrics]
             try:
-                current = await asyncio.to_thread(services)
+                current = await asyncio.to_thread(self._service_monitor.sample, watches_tuple)
             except OSError:
                 current = self.services
-            if prev_target != "local":
-                self.services = current
-                self.timeline.sample(
-                    "services",
-                    [(r.name, r.pid) for r in current],
-                    self.turn if self.turn_start is not None else "",
-                )
-            elif current != self.services:
-                old = {(row.target, row.host_pid, row.started): row for row in self.services}
-                for row in current:
-                    if old.pop((row.target, row.host_pid, row.started), None) is None:
-                        self.log(f"服务已启动：{row.name}（PID {row.pid}）", "Status")
-                for row in old.values():
-                    self.log(f"服务已停止：{row.name}（PID {row.pid}）", "Status")
-                self.services = current
-                self.timeline.sample(
-                    "services",
-                    [(r.name, r.pid) for r in current],
-                    self.turn if self.turn_start is not None else "",
-                )
+            self._apply_services_update(
+                current,
+                target_key="local",
+                prev_target=prev_target,
+                prev_connected=prev_connected,
+            )
             self.invalidate()
-            await asyncio.sleep(2)
+            await self._wait_monitor(2)
 
     def queue_behavior(self, behavior: str, *, temporary: bool = False) -> None:
-        # Repeated tool events often ask for the same expression.
-        if self.behavior_queue and self.behavior_queue[-1][0] == behavior:
-            self.behavior_queue[-1] = (behavior, temporary)
-        elif not self.behavior_queue and self.behavior == behavior:
-            self.until = monotonic() + 4.8 if temporary else 0
-        else:
-            self.behavior_queue.append((behavior, temporary))
+        self.behavior = behavior
+        self.until = monotonic() + 4.8 if temporary else 0
+        self.behavior_queue.clear()
 
     def _advance_behavior(self) -> bool:
         if self.behavior_queue:
@@ -818,87 +1043,6 @@ class Companion:
             self.behavior, self.until = "idle", 0
             return True
         return False
-
-    async def animate(self):
-        clips = OrderedDict()
-        key = iterator = None
-        cache = []
-        index = 0
-        pending_geometry = None
-        geometry_changed_at = 0.0
-        geometry_debounce_seconds = 0.12
-        while True:
-            width, height = self.geometry()
-            if key is None or not width:
-                self._advance_behavior()
-            current = self.behavior, width, height
-            generation = self.session_generation
-            if width and self._is_resizing():
-                pending_geometry = (width, height)
-                geometry_changed_at = monotonic()
-                await asyncio.sleep(0.05)
-                continue
-            if (
-                width
-                and key is not None
-                and key[1:] != (width, height)
-                and current not in clips
-            ):
-                now = monotonic()
-                if pending_geometry != (width, height):
-                    pending_geometry = (width, height)
-                    geometry_changed_at = now
-                    await asyncio.sleep(0.05)
-                    continue
-                if now - geometry_changed_at < geometry_debounce_seconds:
-                    await asyncio.sleep(0.05)
-                    continue
-            pending_geometry = None
-            if current != key:
-                if key and iterator is not None:
-                    clips[key] = (iterator, cache)
-                    if len(clips) > 3:
-                        old, _ = clips.popitem(last=False)[1]
-                        old.close()
-                # Keep the last frame on screen while the next clip decodes.
-                iterator, cache = clips.pop(current, (None, []))
-                key, index = current, 0
-            delay = 0.2
-            if width:
-                try:
-                    if iterator is None:
-                        iterator = _frames(*current, path=self.config.gifs.get(self.behavior))
-                    if index == len(cache):
-                        item = await asyncio.to_thread(next, iterator, None)
-                        if item is not None:
-                            cache.append(item)
-                        if (
-                            generation != self.session_generation
-                            or (self.behavior, *self.geometry()) != current
-                        ):
-                            continue
-                        if item is None:
-                            # The last frame has already had its full display delay.
-                            if not cache:
-                                raise ValueError("Empty companion animation")
-                            if self._advance_behavior():
-                                continue
-                            index = 0
-                    self.frame, delay = cache[index]
-                    self.invalidate()
-                    index += 1
-                except Exception:
-                    if (
-                        generation != self.session_generation
-                        or (self.behavior, *self.geometry()) != current
-                    ):
-                        continue
-                    if self._advance_behavior():
-                        continue
-                    self.frame = [(MUTED, "Animation unavailable")]
-                    self.invalidate()
-                    delay = 1
-            await asyncio.sleep(max(0.04, delay))
 
     def session_evidence(self, kind, *, tool_name=None, turn_id=None):
         state = self.timeline
@@ -1149,7 +1293,38 @@ class Companion:
                     recent_errors=list(self.errors),
                     latest_review=self.session_evidence("turns")[-1:],
                     conversation=self.chat_history(question),
+                    host_metrics=dict(
+                        target=self.telemetry_target,
+                        connected=self.telemetry_connected,
+                        cpu=self.metrics[0],
+                        gpu=self.metrics[1],
+                        ram=self.metrics[2],
+                        disk=self.metrics[3],
+                    ),
                 )
+                if self.services:
+                    snapshot["services"] = [
+                        dict(
+                            name=r.name,
+                            pid=r.pid,
+                            target=r.target,
+                            external=r.external,
+                            proc_count=r.proc_count,
+                            ports=list(r.ports),
+                            cpu_pct=r.cpu_pct,
+                            gpu_pct=r.gpu_pct,
+                            vram=(
+                                f"{format_bytes(r.vram_bytes)}/{format_bytes(r.vram_total_bytes)}"
+                                if r.vram_bytes is not None and r.vram_total_bytes
+                                else (format_bytes(r.vram_bytes) if r.vram_bytes is not None else None)
+                            ),
+                            ram=format_bytes(r.ram_bytes) if r.ram_bytes is not None else None,
+                            ram_pct=r.ram_pct,
+                            io_read_bps=format_rate(r.io_read_bps) if r.io_read_bps is not None else None,
+                            io_write_bps=format_rate(r.io_write_bps) if r.io_write_bps is not None else None,
+                        )
+                        for r in self.services[:8]
+                    ]
                 self.request_version += 1
                 identity = dict(
                     session=self.thread, seq=self.request_version, token=uuid4().hex

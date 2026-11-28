@@ -328,19 +328,15 @@ def test_companion_chat_rows_uses_virtual_viewport_on_resize(tmp_path: Path, mon
     assert 0 < len(calls) <= 15
 
 
-def test_companion_animate_defers_gif_decoding_while_resizing(tmp_path: Path, monkeypatch) -> None:
-    """Companion.animate() does not decode intermediate drag sizes while is_resizing() is True."""
-    resizing = [False]
-    geom = [(40, 12)]
-    decoded: list[tuple[str, int, int]] = []
+def test_companion_banner_collapses_on_narrow_viewport_and_restores(tmp_path: Path) -> None:
+    """Companion banner renders 8-row pixel icon when wide and 2-row Kaomoji HUD when narrow."""
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.layout import Window
+    from prompt_toolkit.layout.controls import BufferControl
 
-    def fake_frames(state, width, height, *, path=None):
-        decoded.append((state, width, height))
-        while True:
-            yield [("", f"{state}:{width}x{height}")], 0.05
+    from agent.companion.panel import build_panel, geometry
 
-    monkeypatch.setattr("agent.companion.controller._frames", fake_frames)
-
+    geom = [(40, 8)]
     c = Companion(
         workspace=tmp_path,
         config_dir=tmp_path / "cfg",
@@ -348,31 +344,42 @@ def test_companion_animate_defers_gif_decoding_while_resizing(tmp_path: Path, mo
         geometry=lambda: geom[0],
         invalidate=lambda: None,
         timezone=timezone.utc,
-        is_resizing=lambda: resizing[0],
     )
 
-    async def driver() -> None:
-        task = asyncio.create_task(c.animate())
-        try:
-            async with asyncio.timeout(3):
-                while not c.frame:
-                    await asyncio.sleep(0.01)
-                assert decoded == [("idle", 40, 12)]
+    class _FakeChart:
+        def draw(self, w, h):
+            return [[("", "")]]
 
-                # Simulate active resize drag across intermediate geometries.
-                resizing[0] = True
-                for w in (38, 36, 34, 32):
-                    geom[0] = (w, 12)
-                    await asyncio.sleep(0.03)
-                assert decoded == [("idle", 40, 12)]  # Zero intermediate decodes!
+    class _FakeGit:
+        available = False
+        error = False
 
-                # Settle at final size 32x12.
-                resizing[0] = False
-                while c.frame != [("", "idle:32x12")]:
-                    await asyncio.sleep(0.02)
-                assert decoded == [("idle", 40, 12), ("idle", 32, 12)]
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        def label(self):
+            return ""
 
-    asyncio.run(driver())
+    panel = build_panel(
+        c,
+        lambda: _FakeGit(),
+        _FakeChart(),
+        Window(BufferControl(Buffer()), height=1),
+        footer_rows=2,
+    )
+    banner_window = panel.children[1].children[2]
+    assert geometry(160, 44, editor_bottom_rows=4) == (45, 8)
+    assert geometry(120, 32, editor_bottom_rows=4) == (34, 2)
+
+    wide = banner_window.content.create_content(40, 8)
+    assert wide.line_count == 8
+    assert "NAVI // STANDBY" in "".join(text for _, text in wide.get_line(0))
+
+    geom[0] = (30, 2)
+    narrow = banner_window.content.create_content(30, 2)
+    assert narrow.line_count == 2
+    assert "(・_・) NAVI // STANDBY" in "".join(text for _, text in narrow.get_line(0))
+
+    # Switching to icon=none collapses cleanly even on wide terminals.
+    geom[0] = (40, 8)
+    c.set_icon_mode("none")
+    assert banner_window.height() == 2
+    none_content = banner_window.content.create_content(40, 2)
+    assert none_content.line_count == 2

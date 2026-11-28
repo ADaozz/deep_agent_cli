@@ -30,6 +30,7 @@ class SlashCompleter(Completer):
         active_executions: Callable[[], list[dict[str, object]]] | None = None,
         theme_entries: Callable[[], list[tuple[str, str]]] | None = None,
         ssh_entries: Callable[[], list[tuple[str, str]]] | None = None,
+        watch_entries: Callable[[], list[tuple[str, str]]] | None = None,
     ) -> None:
         self.commands = commands
         self.model_profiles = model_profiles or (lambda: [])
@@ -38,6 +39,7 @@ class SlashCompleter(Completer):
         self.active_executions = active_executions or (lambda: [])
         self.theme_entries = theme_entries or (lambda: [])
         self.ssh_entries = ssh_entries or (lambda: [])
+        self.watch_entries = watch_entries or (lambda: [])
         self.accepted_text: str | None = None
         # Subcommand completions are not opened automatically while typing;
         # they activate only when explicitly requested via Tab for this command.
@@ -155,7 +157,16 @@ class SlashCompleter(Completer):
         elif name == "status":
             candidates.append(("details", "Show runtime, tools, and per-model TPS metrics"))
         elif name == "lain":
-            candidates.append(("stats", "Show last turn tool metrics without calling the model"))
+            candidates.extend((
+                ("stats", "Show last turn tool metrics without calling the model"),
+                ("icon", "Switch sidebar pixel icon mode (auto | lain | pink | none)"),
+            ))
+        elif name == "watch":
+            candidates.extend((
+                ("list", "Show expanded cards, external watch rules, and 4-dim process stats"),
+                ("off", "Collapse pinned cards or remove external watch rules (/watch off [target])"),
+            ))
+            candidates.extend(self.watch_entries())
         elif name == "image":
             candidates.extend((
                 ("clipboard", "Attach an image from the clipboard"),

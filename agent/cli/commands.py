@@ -21,7 +21,16 @@ class Command:
 def command_table() -> tuple[Command, ...]:
     return (
         Command("help", "Show commands and keyboard shortcuts", _help),
-        Command("lain", "Ask Lain (/lain <question>) or view local turn statistics (/lain stats)", _lain),
+        Command(
+            "lain",
+            "Ask Lain (/lain <question>), stats (/lain stats), or pixel icon (/lain icon [auto|lain|pink|none])",
+            _lain,
+        ),
+        Command(
+            "watch",
+            "Monitor process 4-dim metrics (/watch <pid|name>, /watch list, /watch off [target])",
+            _watch,
+        ),
         Command("clear", "Clear the visible transcript", _clear),
         Command("status", "Show runtime and sandbox status", _status),
         Command("pause", "Pause at the next model safe point", _pause),
@@ -72,7 +81,9 @@ async def _help(app: "CliApplication", _arg: str) -> None:
 
 
 async def _lain(app: "CliApplication", arg: str) -> None:
-    if arg.strip().casefold() == "stats":
+    stripped = arg.strip()
+    lower = stripped.casefold()
+    if lower == "stats":
         app.companion.sync_session()
         turns = app.companion.timeline.summaries
         lines = []
@@ -83,10 +94,39 @@ async def _lain(app: "CliApplication", arg: str) -> None:
                          f'{sum(row["outcomes"].values())} 次 · {row["duration_ms"]/1000:.2f}s · 成功 {success}')
         app.state.add_command_panel("/lain stats", "\n".join(lines) or "最近一轮没有工具记录。")
         return
+    if lower == "icon" or lower.startswith("icon "):
+        mode_arg = stripped[4:].strip()
+        if not mode_arg:
+            active = app.companion.active_icon_name() or "none"
+            app.set_status(
+                f"Companion 图标模式：{app.companion.icon_mode}（当前显示：{active}；可选 auto / lain / pink / none）"
+            )
+            return
+        try:
+            chosen = app.companion.set_icon_mode(mode_arg)
+        except ValueError:
+            app.set_status("用法：/lain icon [auto|lain|pink|none]")
+            return
+        active = app.companion.active_icon_name() or "none"
+        app.set_status(f"已切换 Companion 图标模式为 {chosen}（当前显示：{active}）")
+        return
     if not app._companion_geometry()[0]:
         app.set_status("玲音侧栏需要至少 120 列、32 行。")
         return
     app.set_status(app.companion.ask(arg))
+
+
+async def _watch(app: "CliApplication", arg: str) -> None:
+    stripped = arg.strip()
+    lower = stripped.casefold()
+    if not stripped or lower == "list":
+        app.state.add_command_panel("/watch", "\n".join(app.companion.watch_status_lines()))
+        return
+    if lower == "off" or lower.startswith("off "):
+        target = stripped[3:].strip()
+        app.set_status(app.companion.unwatch_target(target))
+        return
+    app.set_status(app.companion.watch_target(stripped))
 
 
 async def _clear(app: "CliApplication", _arg: str) -> None:

@@ -62,10 +62,10 @@
 
 ### Lain Companion
 
-宽终端（至少 120 列 × 32 行）下右侧显示 Lain Companion 侧栏，也可通过 `/lain` 手动开关或提问：
+宽终端（至少 120 列 × 32 行）下右侧显示 Lain Companion 侧栏，支持 `/lain` 提问与 `/watch` 单进程 4 维监控：
 
-- **本地监控与 Tool Health**：每 2 秒采样本机 CPU / GPU / RAM / DISK，每 5 秒检查 Git 状态，追踪运行中的服务，并以 60 次调用窗口展示 Tool Health 热力图，同时根据运行事件切换本地 Braille GIF 动画。这部分完全在本地运行，不消耗模型调用。
-- **只读伴随对话**：按 `Ctrl+→` 切换到侧栏或输入 `/lain <问题>`，Lain 使用独立模型与只读宿主 RPC 查询当前会话统计、近期工具明细、失败重试和工作区源码。Lain 不参与主 Agent 调度，也不能修改文件或执行命令；`/lain stats` 可在无模型情况下查看上一轮工具统计。
+- **本地与远程 4 维监控、像素 HUD 与 Tool Health**：顶部采用 16×16 真彩半块静态像素头像 + Navi HUD（本机/SSH 自动切换，窄栏折叠为 2 行 Kaomoji，零 Pillow/NumPy 依赖）；每 2 秒采样主机与进程树 CPU / GPU(+VRAM) / RAM / Disk I/O，支持鼠标单击或 `/watch <pid|进程名>` 展开最多 2 个进程卡片（含外部非 CLI 进程），并以 60 次调用窗口展示 Tool Health 热力图。这部分完全在本地/远端宿主运行，不消耗模型调用。
+- **只读伴随对话**：按 `Ctrl+→` 切换到侧栏或输入 `/lain <问题>`，Lain 使用独立模型与只读宿主 RPC 查询当前会话统计、近期工具明细、失败重试、主机/服务 4 维指标和工作区源码。Lain 不参与主 Agent 调度，也不能修改文件或执行命令；`/lain stats` 可在无模型情况下查看上一轮工具统计，`/lain icon` 可切换像素头像模式。
 
 ---
 
@@ -203,7 +203,7 @@ Terminal UI 与 Python API 共同调用 `AgentRunner`，运行状态通过 `RunE
 |---|---|---|
 | **使用与配置** | [配置参考](docs/configuration.md) | 模型来源、接口类型、沙箱挂载、UI、快捷键与环境变量 |
 | | [终端交互指南](docs/tui.md) | 斜杠命令、快捷键、队列介入、交互面板、图片与会话管理 |
-| | [Lain Companion](docs/companion.md) | 本地监控、Tool Health 热力图、只读对话与 GIF 渲染器 |
+| | [Lain Companion](docs/companion.md) | 像素 HUD、单进程 4 维资源监控（`/watch`）、Tool Health 热力图与只读对话 |
 | **机制与安全** | [沙箱与权限](docs/sandbox.md) | Bubblewrap 隔离、网络边界、Ask/Auto/Allow 与 WSL2 排查 |
 | | [交互式命令执行](docs/execution.md) | 持久 Worker、Pipe/PTY、前后台 `write_stdin` / `/stdin` 与代码搜索 |
 | | [安全凭据管理](docs/secrets.md) | 掩码录入、作用域隔离、Fernet 持久化、MCP 消费绑定与流式脱敏 |

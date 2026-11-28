@@ -62,18 +62,13 @@ ui:
   editor_max_lines: 5
   completion_menu_lines: 8
 
-# 首次启动会在配置目录下创建这些可编辑的 Lain 文件。
+# 首次启动会在配置目录下创建这些可编辑的 Lain 提示词文件。
 # 路径相对于本配置文件，也可填写绝对路径。null 使用内置文件。
 companion:
   persona_prompt: companion/prompts/persona.md
   chat_prompt: companion/prompts/chat.md
-  gifs:
-    idle: companion/gifs/lain_idle.gif
-    observing: companion/gifs/lain_observing.gif
-    curious: companion/gifs/lain_curious.gif
-    focused: companion/gifs/lain_focused.gif
-    concerned: companion/gifs/lain_concerned.gif
-    relieved: companion/gifs/lain_relieved.gif
+  # 右侧像素图标：auto（本地显示 lain，SSH 远端显示 pink）| lain | pink | none
+  icon: auto
 
 llm:
   default: deepseek/deepseek-flash

@@ -700,15 +700,34 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         for rport in ports:
             for lport in forwards_by_remote.get(rport, ()):
                 fwd_pairs.append((lport, rport))
+        host_pid = int(row.get("host_pid") or 0)
+        started = str(row.get("started") or "0")
+        root_pid = int(row.get("root_pid") or host_pid)
+        root_started = str(row.get("root_started") or started)
+        external = bool(row.get("external"))
+        key_prefix = f"{self.target_key}:ext" if external else self.target_key
         return Service(
-            host_pid=int(row.get("host_pid") or 0),
-            started=str(row.get("started") or "0"),
-            pid=int(row.get("pid") or 0),
+            host_pid=host_pid,
+            started=started,
+            pid=int(row.get("pid") or host_pid),
             name=str(row.get("name") or "process"),
             sandbox=False,
             ports=ports,
             target=self.target_key,
             forwarded_ports=tuple(fwd_pairs),
+            proc_count=max(1, int(row.get("proc_count") or 1)),
+            cpu_pct=float(row["cpu_pct"]) if row.get("cpu_pct") is not None else None,
+            ram_bytes=int(row["ram_bytes"]) if row.get("ram_bytes") is not None else None,
+            ram_pct=float(row["ram_pct"]) if row.get("ram_pct") is not None else None,
+            gpu_pct=int(row["gpu_pct"]) if row.get("gpu_pct") is not None else None,
+            vram_bytes=int(row["vram_bytes"]) if row.get("vram_bytes") is not None else None,
+            vram_total_bytes=int(row["vram_total_bytes"]) if row.get("vram_total_bytes") is not None else None,
+            io_read_bps=float(row["io_read_bps"]) if row.get("io_read_bps") is not None else None,
+            io_write_bps=float(row["io_write_bps"]) if row.get("io_write_bps") is not None else None,
+            io_read_total=int(row["io_read_total"]) if row.get("io_read_total") is not None else None,
+            io_write_total=int(row["io_write_total"]) if row.get("io_write_total") is not None else None,
+            external=external,
+            watch_key=f"{key_prefix}:{root_pid}:{root_started}",
         )
 
     def _forwards_by_remote_port(self) -> dict[int, tuple[int, ...]]:
@@ -717,7 +736,12 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             mapping.setdefault(remote_port, []).append(local_port)
         return {rport: tuple(sorted(lports)) for rport, lports in mapping.items()}
 
-    def sample_telemetry(self, *, timeout: float = 1.5) -> RemoteTelemetrySnapshot:
+    def sample_telemetry(
+        self,
+        *,
+        watches: Sequence[str] = (),
+        timeout: float = 1.5,
+    ) -> RemoteTelemetrySnapshot:
         """Non-blocking single-in-flight remote resource + service sample for Companion."""
         if self.disconnected or (not self._custom_pool and not self.connection.is_alive()):
             self.mark_disconnected(self.disconnect_reason or "connection lost")
@@ -725,7 +749,8 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         if not self._telemetry_in_flight.acquire(blocking=False):
             return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=True, busy=True)
         try:
-            reply = self._rpc("telemetry", {}, timeout=timeout, allow_reconnect=False)
+            payload = {"watches": list(watches)} if watches else {}
+            reply = self._rpc("telemetry", payload, timeout=timeout, allow_reconnect=False)
             if not reply.get("ok"):
                 return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=not self.disconnected)
             data = dict(reply.get("result") or {})

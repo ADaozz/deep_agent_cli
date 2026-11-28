@@ -16,6 +16,10 @@ _REMOTE_PATH_LOCKS_GUARD = threading.Lock()
 _REMOTE_PATH_LOCKS = {}
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_PREV_CPU = None
+_TELEMETRY_PREV_PROC = {}
+_TELEMETRY_GPU_TOTALS = None
+_REMOTE_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
+_REMOTE_MAX_EXTERNAL_WATCHES = 6
 
 _REPO_SOURCE_EXTS = frozenset({
     ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".c", ".h", ".cpp",
@@ -689,7 +693,125 @@ def _proc_listening_inodes(proc_pid_dir):
     return inodes
 
 
-def _scan_remote_services():
+def _read_remote_mem_total():
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    parts = line.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        return int(parts[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def _read_remote_proc_io(pdir):
+    read_bytes = None
+    write_bytes = None
+    try:
+        with open(os.path.join(pdir, "io"), "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("read_bytes:"):
+                    read_bytes = int(line.split(":", 1)[1].strip())
+                elif line.startswith("write_bytes:"):
+                    write_bytes = int(line.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None, None
+    return read_bytes, write_bytes
+
+
+def _read_remote_proc_name(pdir):
+    try:
+        with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="replace") as handle:
+            comm = handle.read().strip()
+    except OSError:
+        comm = ""
+    try:
+        with open(os.path.join(pdir, "cmdline"), "rb") as handle:
+            raw_argv = handle.read().decode("utf-8", errors="replace").split("\x00")
+    except OSError:
+        raw_argv = []
+    argv = [part for part in raw_argv if part]
+    name = comm or "process"
+    if comm.startswith(("python", "node")) and len(raw_argv) > 1:
+        if raw_argv[1] == "-m" and len(raw_argv) > 2 and raw_argv[2]:
+            name = raw_argv[2]
+        elif raw_argv[1] and not raw_argv[1].startswith("-"):
+            name = os.path.basename(raw_argv[1])
+    return name, comm, " ".join(argv)
+
+
+def _query_remote_nvidia_gpu():
+    global _TELEMETRY_GPU_TOTALS
+    exe = _shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    vram_by_pid = {}
+    sm_by_pid = {}
+    try:
+        res = subprocess.run(
+            [exe, "--query-compute-apps=gpu_uuid,pid,used_gpu_memory", "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=0.8, check=True,
+        )
+        for line in res.stdout.splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 3 or not parts[1].isdigit():
+                continue
+            uuid = parts[0]
+            pid = int(parts[1])
+            try:
+                vram_mib = float(parts[2])
+            except ValueError:
+                vram_mib = 0.0
+            vram_bytes = max(0, int(round(vram_mib * 1024 * 1024)))
+            prev_bytes, uuids = vram_by_pid.get(pid, (0, set()))
+            uuids.add(uuid)
+            vram_by_pid[pid] = (prev_bytes + vram_bytes, uuids)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+    if _TELEMETRY_GPU_TOTALS is None and vram_by_pid:
+        totals = {}
+        try:
+            res = subprocess.run(
+                [exe, "--query-gpu=uuid,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True, text=True, timeout=0.8, check=True,
+            )
+            for line in res.stdout.splitlines():
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) >= 2:
+                    try:
+                        totals[parts[0]] = max(0, int(round(float(parts[1]) * 1024 * 1024)))
+                    except ValueError:
+                        continue
+        except (OSError, ValueError, subprocess.SubprocessError):
+            totals = {}
+        _TELEMETRY_GPU_TOTALS = totals
+
+    if vram_by_pid:
+        try:
+            res = subprocess.run(
+                [exe, "pmon", "-c", "1", "-s", "u"],
+                capture_output=True, text=True, timeout=0.8, check=True,
+            )
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                cols = stripped.split()
+                if len(cols) >= 4 and cols[1].isdigit() and cols[3].isdigit():
+                    pid = int(cols[1])
+                    sm = int(cols[3])
+                    sm_by_pid[pid] = max(sm_by_pid.get(pid, 0), sm)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    return (vram_by_pid, sm_by_pid, _TELEMETRY_GPU_TOTALS or {})
+
+
+def _scan_remote_services(watches=()):
+    global _TELEMETRY_PREV_PROC
     proc_root = "/proc"
     if not os.path.isdir(proc_root) or not _REMOTE_OWNER_PREFIX:
         # Non-Linux fallback: report currently running commands tracked by Worker.
@@ -706,19 +828,48 @@ def _scan_remote_services():
                         "name": name[:64],
                         "sandbox": False,
                         "ports": [],
+                        "proc_count": 1,
+                        "external": False,
+                        "root_pid": int(process.pid),
+                        "root_started": str(req_id),
                     })
         return rows
+
+    now = time.monotonic()
+    try:
+        clk_tck = int(os.sysconf("SC_CLK_TCK")) or 100
+    except (AttributeError, ValueError, OSError):
+        clk_tck = 100
+    try:
+        page_size = int(os.sysconf("SC_PAGE_SIZE")) or 4096
+    except (AttributeError, ValueError, OSError):
+        page_size = 4096
+    mem_total = _read_remote_mem_total()
 
     with _running_lock:
         active = set(_active_owners.values())
     my_uid = os.getuid()
     my_pid = os.getpid()
-    owned = {}
-    listeners = {}
+
+    watch_pids = set()
+    watch_terms = []
+    for raw in (watches or ()):
+        spec = str(raw or "").strip()
+        if not spec:
+            continue
+        if spec.isdigit():
+            watch_pids.add(int(spec))
+        else:
+            watch_terms.append(spec.lower())
+    has_watches = bool(watch_pids or watch_terms)
+
     try:
         entries = os.listdir(proc_root)
     except OSError:
         return []
+
+    nodes = {}
+    children = {}
     for entry in entries:
         if not entry.isdigit():
             continue
@@ -727,61 +878,279 @@ def _scan_remote_services():
             continue
         pdir = os.path.join(proc_root, entry)
         try:
-            if os.stat(pdir).st_uid != my_uid:
+            same_uid = os.stat(pdir).st_uid == my_uid
+            if not same_uid and not has_watches:
                 continue
-            with open(os.path.join(pdir, "environ"), "rb") as handle:
-                env_bytes = handle.read()
-            marker = None
-            for item in env_bytes.split(b"\x00"):
-                if item.startswith(_REMOTE_OWNER_PREFIX):
-                    marker = item
-                    break
-            if marker is None:
-                continue
+            owner_val = None
+            if same_uid:
+                try:
+                    with open(os.path.join(pdir, "environ"), "rb") as handle:
+                        env_bytes = handle.read()
+                    for item in env_bytes.split(b"\x00"):
+                        if item.startswith(_REMOTE_OWNER_PREFIX):
+                            owner_val = item.split(b"=", 1)[1].decode("utf-8", errors="replace")
+                            break
+                except OSError:
+                    pass
             with open(os.path.join(pdir, "stat"), "r", encoding="utf-8", errors="replace") as handle:
                 stat_fields = handle.read().rsplit(")", 1)[1].split()
             if stat_fields[0] == "Z":
                 continue
-            ns = os.readlink(os.path.join(pdir, "ns", "net"))
-            if ns not in listeners:
-                listeners[ns] = _proc_listening_inodes(pdir)
-            sockets = listeners[ns]
-            ports = set()
-            for fd_name in os.listdir(os.path.join(pdir, "fd")):
-                try:
-                    port = sockets.get(os.readlink(os.path.join(pdir, "fd", fd_name)))
-                    if port is not None:
-                        ports.add(port)
-                except OSError:
-                    continue
-            with open(os.path.join(pdir, "comm"), "r", encoding="utf-8", errors="replace") as handle:
-                name = handle.read().strip()
-            with open(os.path.join(pdir, "cmdline"), "rb") as handle:
-                argv = handle.read().decode("utf-8", errors="replace").split("\x00")
-            if name.startswith(("python", "node")) and len(argv) > 1:
-                if argv[1] == "-m" and len(argv) > 2:
-                    name = argv[2]
-                elif argv[1] and not argv[1].startswith("-"):
-                    name = os.path.basename(argv[1])
-            owner_val = marker.split(b"=", 1)[1].decode("utf-8", errors="replace")
-            record = {
-                "host_pid": pid,
-                "started": stat_fields[19],
-                "pid": pid,
-                "name": name,
-                "sandbox": False,
-                "ports": sorted(ports),
-            }
-            owned[pid] = (int(stat_fields[1]), owner_val not in active, bool(ports), record)
+            ppid = int(stat_fields[1])
+            cpu_ticks = int(stat_fields[11]) + int(stat_fields[12])
+            started = stat_fields[19]
+            rss_bytes = max(0, int(stat_fields[21])) * page_size
         except (OSError, ValueError, IndexError):
             continue
-    parents = {parent for parent, _, _, _ in owned.values()}
-    selected = [
-        record for pid, (_, finished, listening, record) in owned.items()
-        if listening or (finished and pid not in parents)
-    ]
-    selected.sort(key=lambda row: row["host_pid"])
-    return selected
+        nodes[pid] = (ppid, started, cpu_ticks, rss_bytes, same_uid, owner_val, pdir)
+        children.setdefault(ppid, []).append(pid)
+
+    gpu_info = _query_remote_nvidia_gpu()
+    listeners = {}
+    details_cache = {}
+
+    def detail_of(pid):
+        cached = details_cache.get(pid)
+        if cached is not None:
+            return cached
+        _, _, _, _, same_uid, _, pdir = nodes[pid]
+        name, comm, cmdline = _read_remote_proc_name(pdir)
+        ports = []
+        if same_uid:
+            try:
+                ns = os.readlink(os.path.join(pdir, "ns", "net"))
+                if ns not in listeners:
+                    listeners[ns] = _proc_listening_inodes(pdir)
+                sockets = listeners[ns]
+                pset = set()
+                for fd_name in os.listdir(os.path.join(pdir, "fd")):
+                    try:
+                        port = sockets.get(os.readlink(os.path.join(pdir, "fd", fd_name)))
+                        if port is not None:
+                            pset.add(port)
+                    except OSError:
+                        continue
+                ports = sorted(pset)
+            except OSError:
+                ports = []
+        io_read, io_write = _read_remote_proc_io(pdir)
+        info = (name, comm, cmdline, ports, io_read, io_write)
+        details_cache[pid] = info
+        return info
+
+    def collect_subtree(root_pid, excluded):
+        seen = []
+        visited = set()
+        queue = [root_pid]
+        idx = 0
+        while idx < len(queue):
+            cur = queue[idx]
+            idx += 1
+            if cur in visited or cur in excluded or cur not in nodes:
+                continue
+            visited.add(cur)
+            seen.append(cur)
+            for child in children.get(cur, ()):
+                if child not in visited:
+                    queue.append(child)
+        return seen
+
+    next_prev = {}
+
+    def build_row(root_pid, tree_pids, external):
+        root_started = nodes[root_pid][1]
+        root_det = detail_of(root_pid)
+
+        ports_set = set()
+        total_ram = 0
+        cpu_sum = 0.0
+        has_cpu = False
+        io_r_total = 0
+        io_w_total = 0
+        has_io_total = False
+        io_r_bps = 0.0
+        io_w_bps = 0.0
+        has_io_rate = False
+        vram_sum = 0
+        vram_uuids = set()
+        has_vram = False
+        gpu_sm_max = None
+
+        vram_by_pid = gpu_info[0] if gpu_info else {}
+        sm_by_pid = gpu_info[1] if gpu_info else {}
+        gpu_totals = gpu_info[2] if gpu_info else {}
+
+        for pid in tree_pids:
+            _, started, cpu_ticks, rss_bytes, _, _, _ = nodes[pid]
+            _, _, _, ports, io_read, io_write = detail_of(pid)
+            ports_set.update(ports)
+            total_ram += rss_bytes
+
+            key = (pid, started)
+            prev = _TELEMETRY_PREV_PROC.get(key)
+            if prev is not None:
+                dt = now - prev[3]
+                if dt > 0.05:
+                    d_ticks = max(0, cpu_ticks - prev[0])
+                    cpu_sum += (d_ticks / clk_tck / dt) * 100.0
+                    has_cpu = True
+                    if io_read is not None and prev[1] is not None:
+                        io_r_bps += max(0, io_read - prev[1]) / dt
+                        has_io_rate = True
+                    if io_write is not None and prev[2] is not None:
+                        io_w_bps += max(0, io_write - prev[2]) / dt
+                        has_io_rate = True
+            next_prev[key] = (cpu_ticks, io_read, io_write, now)
+
+            if io_read is not None:
+                io_r_total += io_read
+                has_io_total = True
+            if io_write is not None:
+                io_w_total += io_write
+                has_io_total = True
+
+            v_entry = vram_by_pid.get(pid)
+            if v_entry is not None:
+                vram_sum += v_entry[0]
+                vram_uuids.update(v_entry[1])
+                has_vram = True
+            sm = sm_by_pid.get(pid)
+            if sm is not None:
+                gpu_sm_max = sm if gpu_sm_max is None else max(gpu_sm_max, sm)
+
+        rep_pid = root_pid
+        if len(tree_pids) > 1 and root_det[1] in _REMOTE_SHELL_NAMES and not root_det[3]:
+            candidates = [p for p in tree_pids if p != root_pid and detail_of(p)[1] not in _REMOTE_SHELL_NAMES]
+            if candidates:
+                rep_pid = max(
+                    candidates,
+                    key=lambda p: (
+                        1 if detail_of(p)[3] else 0,
+                        vram_by_pid.get(p, (0, set()))[0],
+                        nodes[p][3],
+                        -p,
+                    ),
+                )
+
+        rep_started = nodes[rep_pid][1]
+        rep_name = detail_of(rep_pid)[0]
+        vram_total = None
+        if has_vram and vram_uuids:
+            total_sum = sum(gpu_totals.get(u, 0) for u in vram_uuids)
+            vram_total = total_sum if total_sum > 0 else None
+        ram_pct = round(100.0 * total_ram / mem_total, 1) if mem_total > 0 else None
+
+        return {
+            "host_pid": rep_pid,
+            "started": rep_started,
+            "pid": rep_pid,
+            "name": rep_name,
+            "sandbox": False,
+            "ports": sorted(ports_set),
+            "proc_count": len(tree_pids),
+            "cpu_pct": round(cpu_sum, 1) if has_cpu else None,
+            "ram_bytes": total_ram,
+            "ram_pct": ram_pct,
+            "gpu_pct": gpu_sm_max,
+            "vram_bytes": vram_sum if has_vram else None,
+            "vram_total_bytes": vram_total,
+            "io_read_bps": round(io_r_bps, 1) if has_io_rate else None,
+            "io_write_bps": round(io_w_bps, 1) if has_io_rate else None,
+            "io_read_total": io_r_total if has_io_total else None,
+            "io_write_total": io_w_total if has_io_total else None,
+            "external": bool(external),
+            "root_pid": root_pid,
+            "root_started": root_started,
+        }
+
+    # 1) CLI-owned process trees.
+    cli_pids = {pid for pid, rec in nodes.items() if rec[5] is not None}
+    effective_cli = set()
+    for pid in cli_pids:
+        owner_val = nodes[pid][5]
+        det = detail_of(pid)
+        is_active_shell = (
+            owner_val in active
+            and not det[3]
+            and det[1] in _REMOTE_SHELL_NAMES
+            and any(c in cli_pids for c in children.get(pid, ()))
+        )
+        if not is_active_shell:
+            effective_cli.add(pid)
+
+    vram_map = gpu_info[0] if gpu_info else {}
+    cli_roots = sorted(p for p in effective_cli if nodes[p][0] not in effective_cli)
+    cli_rows = []
+    used_pids = set()
+    for root_pid in cli_roots:
+        tree = collect_subtree(root_pid, used_pids)
+        if not tree:
+            continue
+        has_finished = any(nodes[p][5] not in active for p in tree if nodes[p][5] is not None)
+        has_port = any(detail_of(p)[3] for p in tree)
+        has_gpu = any(p in vram_map for p in tree)
+        if not (has_finished or has_port or has_gpu):
+            continue
+        used_pids.update(tree)
+        cli_rows.append(build_row(root_pid, tree, False))
+
+    # 2) Explicitly watched external (non-CLI) process trees.
+    ext_rows = []
+    if has_watches:
+        matched_ext = set()
+        for pid, rec in nodes.items():
+            if pid in used_pids or pid in cli_pids:
+                continue
+            if pid in watch_pids:
+                matched_ext.add(pid)
+                continue
+            if watch_terms:
+                name, comm, cmdline = _read_remote_proc_name(rec[6])
+                if not cmdline and rec[3] == 0:
+                    continue
+                haystack = f"{comm} {name} {cmdline}".lower()
+                if any(term in haystack for term in watch_terms):
+                    matched_ext.add(pid)
+
+        ext_roots = []
+        for pid in sorted(matched_ext):
+            cur = nodes[pid][0]
+            depth = 0
+            has_matched_ancestor = False
+            while cur in nodes and depth < 32:
+                if cur in matched_ext:
+                    has_matched_ancestor = True
+                    break
+                nxt = nodes[cur][0]
+                if nxt == cur:
+                    break
+                cur = nxt
+                depth += 1
+            if not has_matched_ancestor:
+                ext_roots.append(pid)
+
+        ext_used = set(used_pids)
+        for root_pid in ext_roots:
+            tree = collect_subtree(root_pid, ext_used)
+            if not tree:
+                continue
+            ext_used.update(tree)
+            ext_rows.append(build_row(root_pid, tree, True))
+
+        ext_rows.sort(
+            key=lambda row: (
+                row.get("vram_bytes") or 0,
+                row.get("ram_bytes") or 0,
+                row.get("cpu_pct") or 0.0,
+                -int(row.get("host_pid") or 0),
+            ),
+            reverse=True,
+        )
+        ext_rows = ext_rows[:_REMOTE_MAX_EXTERNAL_WATCHES]
+
+    _TELEMETRY_PREV_PROC = next_prev
+    cli_rows.sort(key=lambda row: row["host_pid"])
+    return cli_rows + ext_rows
 
 
 def _sample_remote_resources():
@@ -832,13 +1201,14 @@ def _sample_remote_resources():
     return [cpu, gpu, ram, disk], disk_bytes
 
 
-def _op_telemetry(request_id, _message):
+def _op_telemetry(request_id, message):
     if not _TELEMETRY_LOCK.acquire(blocking=False):
         _rpc_reply(request_id, ok=True, result={"busy": True})
         return
     try:
+        watches = list(message.get("watches") or ()) if isinstance(message, dict) else []
         metrics, disk_bytes = _sample_remote_resources()
-        services = _scan_remote_services()
+        services = _scan_remote_services(watches=watches)
         _rpc_reply(
             request_id,
             ok=True,

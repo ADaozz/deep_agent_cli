@@ -18,30 +18,28 @@ CLI 按以下顺序查找主配置：
 
 ## Lain 侧栏（`companion`）
 
-安装后首次运行时，CLI 会在 `~/.deep-agent/companion/` 创建可编辑的提示词和 GIF，并写入 `~/.deep-agent/config.yaml`。已有配置和自定义文件会保留。相对路径以配置文件所在目录为准，也支持绝对路径和 `~`。提示词文件使用 UTF-8 Markdown。编辑文件或切换路径后重启 CLI。
+安装后首次运行时，CLI 会在 `~/.deep-agent/companion/prompts/` 创建可编辑的提示词文件，并写入 `~/.deep-agent/config.yaml`。已有配置和自定义文件会保留。相对路径以配置文件所在目录为准，也支持绝对路径和 `~`。提示词文件使用 UTF-8 Markdown。编辑文件或切换路径后重启 CLI。
 
 ```yaml
 companion:
   persona_prompt: companion/prompts/persona.md
-  # 表情状态由宿主本地完成，不再读取模型观察提示词。
   chat_prompt: companion/prompts/chat.md
   rpc_timeout_seconds: 3
   question_timeout_seconds: 60
   source_read_lines: 50
   follow_theme: true
-  gifs:
-    idle: companion/gifs/lain_idle.gif
+  icon: auto
 ```
 
 - `persona_prompt` 定义聊天使用的人设和语气。[`persona.md`](../agent/companion/persona.md)
-- 表情变化由宿主本地完成，不调用模型，也不再读取 `observation.md`。
+- 运行状态 HUD（`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK`）由宿主本地根据事件即时更新，不调用模型。
 - `chat_prompt` 定义聊天、回答项目问题和按用户要求复盘时的行为；内置约定可用 `inspect_current_session` 核对工具明细。[`chat.md`](../agent/companion/chat.md)
 - `rpc_timeout_seconds` 限制一次宿主只读查询。`question_timeout_seconds` 限制一轮问答。单次模型 HTTP 超时为 15 秒，源码搜索的扫描预算为 1.5 秒。
 - `source_read_lines` 设置源码读取的默认行数和单次行数上限，默认 50，可设为 1–200。工具可以请求更少的行数，返回内容也受字符数限制。
 - `follow_theme` 控制右侧栏是否跟随 `/theme` 主主题切换（默认 `true`）；设为 `false` 可锁定经典 Lain 紫粉配色。
-- `gifs` 独立配置 `idle`、`observing`、`curious`、`focused`、`concerned` 和 `relieved` 的动画。
+- `icon` 控制侧栏顶部的静态 16×16 真彩像素头像：`auto`（默认，本机显示 `lain`，连接 `/ssh` 时自动切换 `pink`）、`lain`、`pink` 或 `none`（始终折叠为 2 行 Kaomoji HUD）；运行中也可用 `/lain icon [auto|lain|pink|none]` 临时切换。（旧版 `gifs` 配置字段仍兼容解析但不再播放动画。）
 
-省略配置项会使用默认值。提示词和动画路径也可设为 `null` 以使用内置文件。侧栏交互、Markdown 渲染与诊断数据边界见 [终端界面 · Lain Companion](tui.md#lain-companion) 和 [Lain Companion](companion.md)。
+省略配置项会使用默认值。提示词路径也可设为 `null` 以使用内置文件。侧栏交互、4 维进程监控与诊断数据边界见 [终端界面 · Lain Companion](tui.md#lain-companion) 和 [Lain Companion](companion.md)。
 
 ## 全局网络环境（`trust_env`）
 

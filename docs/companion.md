@@ -12,25 +12,38 @@
 
 ## 显示与交互方式
 
-- **视口要求**：侧栏占终端总宽度的 `28%`，最低显示尺寸为 `120 列 × 32 行`；宽终端下自动显示，也可通过 `/lain` 命令手动开关。
+- **视口要求**：侧栏占终端总宽度的 `28%`，最低显示尺寸为 `120 列 × 32 行`；宽终端下自动显示。
+- **静态像素头像与窄栏自适配**：
+  - 宽栏（侧栏内部宽度 `≥ 34` 列且高度充裕）展示 **16×16 真彩半块像素头像（8 行 × 16 列，`▀`/`▄` 原生 24-bit 渲染，透明背景自动融入当前主题，运行时零 Pillow/NumPy 依赖）** 与右侧 Navi 状态 HUD。
+  - 默认模式 `companion.icon: auto` 按执行目标自动切换头像：本机工作区显示 `lain`，连接 `/ssh` 远端主机时切换为 `pink`；可通过 `/lain icon [auto|lain|pink|none]` 实时切换。
+  - 窄栏（内部宽度 `< 34` 列）或设为 `none` 时，自动折叠为 **2 行纯文本 Kaomoji HUD**（如 `(・_・) NAVI // STANDBY`），不挤占下方监控与对话空间。
 - **焦点切换与对话**：
   - 按 `Ctrl+→` 进入 Lain 输入框，`Enter` 发送问题，`Ctrl+←` 或 `Esc` 返回主输入框。
   - 在主输入框中直接运行 `/lain <问题>` 也可发起提问（例如 `/lain 最近的失败集中在哪些工具？`）。
   - 运行 `/lain stats` 直接查看最近一轮的工具次数、耗时与成功率，**无需调用模型**。
-- **界面体验**：聊天区支持鼠标滚轮，消息气泡与主转录区共用同一套 Markdown 渲染器；切换会话时会清空聊天草稿并恢复目标会话的统计数据。
+- **单进程 4 维监控展开与外部盯盘**：
+  - `SERVICES` 独占侧栏全宽，默认每条进程缩略为 **1 行**（优先显示监听端口与 GPU/VRAM 或 CPU/RAM 摘要）。
+  - **鼠标单击**侧栏中的任意进程行即可展开/折叠该进程的 **4 行 4 维监控卡片**（最多同时展开 **2** 个，超出按 FIFO 折叠最早项）：
+    1. **CPU%** + 近期走势火花线（`▁▂▃▄▅▆▇█`）
+    2. **GPU% + VRAM（已用/总量）** + 走势火花线（NVIDIA `nvidia-smi` 单次轻量查询）
+    3. **RAM（`VmRSS` 绝对值与占总内存比例）**
+    4. **Disk I/O（实时读写速率 + 累计读写总量，便于观察大模型权重冷加载）**
+  - **进程树聚合**：多进程推理/训练服务（如 `vllm`、`sglang`、`torchrun`、`uvicorn --workers`）按进程树自动聚合为单条记录（标注 `×N` 子进程数，累加 CPU / RAM / GPU VRAM / Disk I/O 并合并监听端口）。
+  - **`/watch` 盯盘外部进程**：支持 `/watch <pid|进程名>` 展开 CLI 服务或额外盯住**非 CLI 启动的外部进程**（如宿主机或远程服务器上独立运行的 `ollama`、`vllm`、容器服务等，本机与 `/ssh` 远端一致支持），`/watch list` 查看当前监控详情，`/watch off [target]` 折叠或移除规则。
+- **界面体验**：聊天区与服务列表均支持鼠标滚轮，消息气泡与主转录区共用同一套 Markdown 渲染器；切换会话时会清空聊天草稿并恢复目标会话的统计数据。
 
 ---
 
 ## 本地监控与 Tool Health（零模型开销）
 
-即使未配置 Companion 模型凭据，以下所有监控与动画功能仍完整可用：
+即使未配置 Companion 模型凭据，以下所有监控与像素 HUD 功能仍完整可用：
 
 ### 1. 资源、Git 与服务采样
 
-- **采样频率**：本机 CPU / GPU / RAM / DISK 约每 2 秒采样一次（DISK 显示工作区所在文件系统的已用百分比），Git 复用已有 5 秒探针，运行中的服务状态变化独立入库。
-- **远程 SSH 监控跟随**：连接到 `/ssh` 主机后，右侧面板顶部状态、CPU / GPU / RAM / DISK、GIT 与 SERVICES 自动切到当前远端主机——远端 Worker 在独立后台线程中复用 `DEEP_AGENT_EXECUTION_OWNER` 与 `/proc` 逻辑采集远端服务及监听端口（单飞不排队、不阻塞 `execute`/`write_stdin`）；已通过 `/ssh forward` 转发的远端端口在 SERVICES 中以 `:远端→本地` 标注；断线时暂停监控并标记 `OFFLINE`，不误报远端后台服务停止；SQLite timeline 样本附加 `target` 标识，`Talk To Lain` 的只读源码探针也透明代理到远端工作区（保留受限路径、私钥拦截与精确脱敏）。
+- **采样频率**：本机 CPU / GPU / RAM / DISK 与单进程 4 维指标约每 2 秒采样一次（DISK 显示工作区所在文件系统的已用百分比），Git 复用已有 5 秒探针（顶部独占 1 行），运行中的服务拓扑变化独立入库（数值波动不刷屏日志与数据库）。
+- **远程 SSH 监控跟随**：连接到 `/ssh` 主机后，右侧面板顶部像素头像（`auto` 切为 `pink`）、状态、CPU / GPU / RAM / DISK、GIT 与 SERVICES 自动切到当前远端主机——远端 Worker 在独立后台线程中复用 `DEEP_AGENT_EXECUTION_OWNER`、进程树聚合与 `/proc` + `nvidia-smi` 采集远端服务 4 维指标及 `/watch` 外部进程（单飞不排队、不阻塞 `execute`/`write_stdin`）；已通过 `/ssh forward` 转发的远端端口在 SERVICES 中以 `:远端→本地` 标注；断线时暂停监控并标记 `OFFLINE`，不误报远端后台服务停止；SQLite timeline 样本附加 `target` 标识，`Talk To Lain` 的只读源码探针也透明代理到远端工作区（保留受限路径、私钥拦截与精确脱敏），并随提问附带实时主机与服务 4 维指标快照。
 - **SQLite Timeline 存储**：按工作区分库、按会话过滤，采用 WAL 模式与批量事务。每分钟清理 14 天前的历史记录，并将时间序列裁剪至最近 `100,000` 条。
-- **表情状态**：GIF 表情动画由宿主本地根据主 Agent 运行事件切换，不由模型控制。
+- **运行状态 HUD**：`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK` 由宿主本地根据主 Agent 运行事件即时切换，不由模型控制；临时态（`SYNC OK` / `ANOMALY`）约 4.8 秒后自动回落为 `STANDBY`。
 
 ### 2. Tool Health 热力图
 
@@ -71,29 +84,12 @@ Tool Health 跨模型与推理档位统计当前会话最近 **60 次**明确完
 
 ---
 
-## GIF 渲染器对比
+## 自定义静态像素头像（离线烘焙）
 
-![相同 GIF 首帧：Braille、half-block、quarter-block](companion-renderers.png)
-
-以下是基于 Debian 13 x86-64、`timg 1.6.0` 与旧版 38 帧 `lain_idle.gif` 的单机实测对比（包含解码与冷启动，RSS 为渲染进程峰值）：
-
-| 视口 | 渲染器 | CPU 秒 | 峰值 MiB | 输出字节 | 绘制字符数 | 帧间隔中位 / P95（ms） |
-|---|---|---:|---:|---:|---:|---:|
-| 28×16 | Braille | 0.65 | 46.1 | 16,284 | 1,438 | 126 / 155 |
-| 28×16 | half | 1.08 | 201.8 | 129,311 | 4,356 | 120 / 121 |
-| 28×16 | quarter | 0.81 | 201.8 | 146,933 | 4,810 | 120 / 121 |
-| 21×12 | Braille | 0.56 | 45.8 | 10,721 | 843 | 126 / 137 |
-| 21×12 | half | 0.87 | 201.8 | 84,250 | 2,863 | 120 / 122 |
-| 21×12 | quarter | 0.58 | 201.7 | 99,371 | 3,245 | 120 / 124 |
-
-虽然 `quarter` 在边缘明暗上优于 `half`，但 `timg` 会直接向 stdout 输出隐藏光标与移动光标的全屏控制序列，与 `prompt_toolkit` 的差分重绘存在冲突。因此 Deep Agent CLI 默认使用纯 Python 的 **Braille** 渲染器，运行不依赖 `timg`，且更契合深黑粉点缀的终端视觉风格。
-
-如需在本机复现对比（需自行安装 `timg` 到 `PATH`）：
+内置的两个 16×16 像素图标（`lain` 与 `pink`）已预烘焙至 `agent/companion/pixel_icon.py`，运行时无需 Pillow 或 NumPy，也不占用独立动画协程。如需离线将自己的像素画 PNG 转换为 16×16 调色板与像素网格以便二次定制，可运行附带的离线脚本（仅脚本本身依赖 Pillow）：
 
 ```bash
-python examples/companion_renderers.py
-python examples/companion_renderers.py --benchmark
-python examples/companion_renderers.py --benchmark --width 21 --height 12
+python examples/bake_companion_icon.py <image.png> --name custom --colors 6
 ```
 
 Companion 配置项见 [配置参考](configuration.md#lain-侧栏companion)。

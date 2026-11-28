@@ -8,7 +8,6 @@ from pathlib import Path
 import tempfile
 
 from agent.bootstrap.config import default_skills_dir, require_outside_workspace
-from agent.companion import STATES
 
 
 def initialize_user_files(*, workspace: Path | None = None) -> Path | None:
@@ -25,8 +24,7 @@ def initialize_user_files(*, workspace: Path | None = None) -> Path | None:
     skills.mkdir(mode=0o700, exist_ok=True)
     if os.environ.get("DEEP_AGENT_CONFIG"):
         return None
-    # Creating config.yaml and filling missing companion prompts/GIFs are
-    # independent: an older config must still receive newly required assets.
+    # Creating config.yaml and filling missing companion prompts are independent.
     initialize_companion_files(root)
     if config.exists() or config.is_symlink():
         if not config.is_file():
@@ -40,16 +38,12 @@ def initialize_companion_files(config_dir: Path) -> None:
     source = files("agent.companion")
     companion_dir = config_dir / "companion"
     prompts = companion_dir / "prompts"
-    gifs = companion_dir / "gifs"
-    for directory in (companion_dir, prompts, gifs):
+    for directory in (companion_dir, prompts):
         if directory.is_symlink():
             raise ValueError(f"Companion directory must not be a symlink: {directory}")
         directory.mkdir(mode=0o700, exist_ok=True)
     for name in ("persona.md", "chat.md"):
         _write_default(prompts / name, source.joinpath(name))
-    for state in STATES:
-        name = f"lain_{state}.gif"
-        _write_default(gifs / name, source.joinpath("assets", name))
 
 
 def _write_default(destination: Path, source: abc.Traversable) -> bool:

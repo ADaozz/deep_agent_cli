@@ -1,11 +1,12 @@
 """Native prompt_toolkit layout for the auxiliary pane."""
 
+from __future__ import annotations
+
 from bisect import bisect_left
 from datetime import datetime
 
-from prompt_toolkit.formatted_text import FormattedText
-from prompt_toolkit.layout import HSplit, VSplit, Window, WindowAlign
-from prompt_toolkit.layout.controls import FormattedTextControl, UIContent, UIControl
+from prompt_toolkit.layout import HSplit, VSplit, Window
+from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.utils import get_cwidth
 from rich.markdown import Markdown
@@ -16,6 +17,13 @@ from agent.cli.theme import CompanionPalette, to_ptk_style, to_rich_style
 from agent.cli.viewport import RenderUnit, RenderedUnit, VirtualDocument, VirtualRenderer, render_rich_unit
 
 from agent.companion.chart import ACTIVITY_HEIGHT
+from agent.companion.monitor import format_bytes, format_rate, sparkline
+from agent.companion.pixel_icon import (
+    ICON_HEIGHT,
+    ICON_WIDTH,
+    behavior_hud,
+    render_pixel_icon,
+)
 from agent.companion.theme import (
     ACCENT,
     BACKGROUND,
@@ -27,6 +35,9 @@ from agent.companion.theme import (
 )
 from agent.execution.environment import detect_runtime_environment, host_distribution
 
+
+NARROW_BANNER_THRESHOLD = 34
+MAX_SERVICE_PANEL_ROWS = 12
 
 _DEFAULT_COMPANION_PALETTE = CompanionPalette(
     background=BACKGROUND,
@@ -40,17 +51,13 @@ _DEFAULT_COMPANION_PALETTE = CompanionPalette(
 
 
 def geometry(columns: int, rows: int, *, editor_bottom_rows: int = 0) -> tuple[int, int]:
-    """Return the auxiliary width and animation height in terminal cells."""
+    """Return the auxiliary width and banner height in terminal cells."""
     if columns < 120 or rows < 32:
         return 0, 0
     width = round(columns * 0.28)
-    capacity = rows - 25 - editor_bottom_rows
-    height = min(capacity, round((rows - 2) * 0.36))
-    if height >= 12:
-        height = min(height, capacity - 2)
-    # Leave room for the expanded service list, full heatmap, chat and editor padding.
-    detail_rows = 3 if capacity >= 7 else 2
-    return width, max(1, min(height - 1, capacity - detail_rows - 1))
+    inner_w = max(0, width - 4)
+    use_icon = inner_w >= NARROW_BANNER_THRESHOLD and (rows - editor_bottom_rows) >= 34
+    return width, ICON_HEIGHT if use_icon else 2
 
 
 class Rows(UIControl):
@@ -87,6 +94,318 @@ def aligned(left, right, width):
     if size > width:
         return left
     return [*left, ("", " " * (width - size)), *right]
+
+
+def _fit_cell_width(spans: list[tuple[str, str]], width: int) -> list[tuple[str, str]]:
+    """Truncate or right-pad a list of styled spans to exact terminal cell ``width``."""
+    if width <= 0:
+        return []
+    out: list[tuple[str, str]] = []
+    used = 0
+    for style, text in spans:
+        if used >= width:
+            break
+        w = get_cwidth(text)
+        if used + w <= width:
+            out.append((style, text))
+            used += w
+        else:
+            clipped = _truncate_cells(text, width - used)
+            if clipped:
+                out.append((style, clipped))
+                used += get_cwidth(clipped)
+            break
+    if used < width:
+        out.append(("", " " * (width - used)))
+    return out
+
+
+def _mini_bar(value: float | None, width: int) -> str:
+    if width <= 0:
+        return ""
+    if value is None:
+        return "░" * width
+    ratio = min(1.0, max(0.0, float(value) / 100.0))
+    filled = min(width, max(0, round(width * ratio)))
+    return "█" * filled + "░" * (width - filled)
+
+
+def _format_ports(row, *, include_forward: bool = True) -> str:
+    fwd_by_remote: dict[int, list[int]] = {}
+    for local_port, remote_port in getattr(row, "forwarded_ports", ()) or ():
+        fwd_by_remote.setdefault(int(remote_port), []).append(int(local_port))
+    tokens: list[str] = []
+    for port in getattr(row, "ports", ()) or ():
+        lports = fwd_by_remote.get(int(port)) if include_forward else None
+        if lports:
+            tokens.append(f":{port}→{lports[0]}")
+        else:
+            tokens.append(f":{port}")
+    return " ".join(tokens)
+
+
+def _service_key(row) -> str:
+    key = getattr(row, "key", None)
+    if isinstance(key, str) and key:
+        return key
+    target = getattr(row, "target", "local")
+    host_pid = getattr(row, "host_pid", getattr(row, "pid", 0))
+    started = getattr(row, "started", "0")
+    return f"{target}:{host_pid}:{started}"
+
+
+class ServiceRows(UIControl):
+    """Full-width clickable SERVICES list with compact rows and up to 2 expanded 4-dim cards."""
+
+    def __init__(self, companion, *, theme_provider=None):
+        self.companion = companion
+        self._theme_provider = theme_provider
+        self._row_keys: list[str | None] = []
+        self._scroll = 0
+        self._max_scroll = 0
+
+    def _palette(self) -> CompanionPalette:
+        return self._theme_provider() if self._theme_provider is not None else _DEFAULT_COMPANION_PALETTE
+
+    def _expanded_set(self) -> set[str]:
+        if hasattr(self.companion, "expanded_service_keys"):
+            return set(self.companion.expanded_service_keys())
+        return set()
+
+    def desired_height(self) -> int:
+        items = getattr(self.companion, "services", ()) or ()
+        if not items:
+            return 2
+        expanded = self._expanded_set()
+        body_rows = sum(4 if _service_key(r) in expanded else 1 for r in items)
+        return min(MAX_SERVICE_PANEL_ROWS, 1 + body_rows)
+
+    def _compact_row(self, row, width: int, p: CompanionPalette) -> list[tuple[str, str]]:
+        count = getattr(row, "proc_count", 1) or 1
+        ext = bool(getattr(row, "external", False))
+        cnt_tag = f"×{count}" if count > 1 else ""
+        ext_tag = "*" if ext else ""
+        ports = _format_ports(row, include_forward=True)
+
+        vram = getattr(row, "vram_bytes", None)
+        gpu_pct = getattr(row, "gpu_pct", None)
+        cpu_pct = getattr(row, "cpu_pct", None)
+        ram_bytes = getattr(row, "ram_bytes", None)
+
+        metric_parts: list[str] = []
+        if ports:
+            metric_parts.append(ports)
+        if vram is not None or gpu_pct is not None:
+            if gpu_pct is not None:
+                metric_parts.append(f"G{gpu_pct}%")
+            if vram is not None:
+                metric_parts.append(format_bytes(vram))
+            elif ram_bytes is not None:
+                metric_parts.append(format_bytes(ram_bytes))
+        else:
+            if cpu_pct is not None:
+                metric_parts.append(f"C{cpu_pct:.0f}%")
+            if ram_bytes is not None:
+                metric_parts.append(format_bytes(ram_bytes))
+            elif not ports:
+                is_ssh = str(getattr(row, "target", "local")).startswith("ssh:")
+                pid_str = f"ssh:{row.pid}" if is_ssh else (f"ns:{row.pid}" if row.sandbox else f"PID {row.pid}")
+                metric_parts.append(pid_str)
+
+        detail_raw = " ".join(metric_parts)
+        detail = _truncate_cells(detail_raw, max(6, width // 2 + 4))
+        name_budget = max(4, width - get_cwidth(detail) - 3)
+        name_text = _truncate_cells(f"{ext_tag}{row.name}{cnt_tag}", name_budget)
+        left = [(p.accent if ext else p.muted, "▸ "), (p.text, name_text)]
+        right = [(p.accent if vram is not None else p.muted, detail)] if detail else []
+        return aligned(left, right, width)
+
+    def _expanded_card(self, row, width: int, p: CompanionPalette) -> list[list[tuple[str, str]]]:
+        key = _service_key(row)
+        count = getattr(row, "proc_count", 1) or 1
+        ext = bool(getattr(row, "external", False))
+        cnt_tag = f"×{count}" if count > 1 else ""
+        ext_tag = "*" if ext else ""
+        is_ssh = str(getattr(row, "target", "local")).startswith("ssh:")
+        pid_str = f"ssh:{row.pid}" if is_ssh else (f"ns:{row.pid}" if row.sandbox else f"#{row.pid}")
+        ports = _format_ports(row, include_forward=True)
+        meta_raw = f"{pid_str} {ports}".strip()
+        badge = "[PIN]"
+        right_text = f"{meta_raw} {badge}".strip()
+        right_str = _truncate_cells(right_text, max(8, width - 8))
+        name_budget = max(4, width - get_cwidth(right_str) - 3)
+        head_left = [(p.accent, "▾ "), (p.text, _truncate_cells(f"{ext_tag}{row.name}{cnt_tag}", name_budget))]
+        head_right = [(p.muted, meta_raw + " "), (p.accent, badge)] if get_cwidth(right_text) <= width - 7 else [(p.accent, badge)]
+        line0 = aligned(head_left, head_right, width)
+
+        # Adaptive column split: left metric + bar + sparkline │ right companion metric
+        div_w = 3  # " │ "
+        right_w = max(11, min(17, (width - div_w) * 40 // 100))
+        left_w = max(14, width - div_w - right_w)
+        spark_w = 0 if left_w < 20 else (4 if left_w < 25 else (6 if left_w < 30 else 8))
+        bar_w = max(4, min(8, left_w - 11 - (spark_w + 1 if spark_w else 0)))
+
+        history_map = getattr(self.companion, "service_history", {}) or {}
+        hist = list(history_map.get(key, ()))
+        cpu_hist = [pt[0] for pt in hist]
+        gpu_hist = [pt[1] for pt in hist]
+
+        # Line 1: CPU + sparkline │ RAM
+        cpu_pct = getattr(row, "cpu_pct", None)
+        cpu_num = "  …" if cpu_pct is None else (f"{cpu_pct:3.0f}%" if cpu_pct < 1000 else f"{cpu_pct:.0f}%")
+        cpu_bar = _mini_bar(min(100.0, cpu_pct) if cpu_pct is not None else None, bar_w)
+        cpu_sp = f" {sparkline(cpu_hist, spark_w, ceiling=100.0)}" if spark_w else ""
+        left1: list[tuple[str, str]] = [
+            (p.accent, "CPU "),
+            (p.accent if cpu_pct is not None else p.muted, f"[{cpu_bar}]"),
+            (p.text, f" {cpu_num}"),
+        ]
+        if cpu_sp:
+            left1.append((p.muted, cpu_sp))
+
+        ram_bytes = getattr(row, "ram_bytes", None)
+        ram_pct = getattr(row, "ram_pct", None)
+        ram_val = format_bytes(ram_bytes)
+        if ram_pct is not None and right_w >= 14:
+            ram_val = f"{ram_val} {ram_pct:.0f}%"
+        right1 = [(p.accent, "RAM "), (p.text if ram_bytes is not None else p.muted, ram_val)]
+        line1 = _fit_cell_width(left1, left_w) + [(p.border, " │ ")] + _fit_cell_width(right1, right_w)
+
+        # Line 2: GPU + sparkline │ VRAM
+        gpu_pct = getattr(row, "gpu_pct", None)
+        vram = getattr(row, "vram_bytes", None)
+        vram_tot = getattr(row, "vram_total_bytes", None)
+        has_gpu = gpu_pct is not None or vram is not None
+        gpu_bar_val: float | None = float(gpu_pct) if gpu_pct is not None else (
+            100.0 * vram / vram_tot if (vram is not None and vram_tot) else None
+        )
+        gpu_num = " --" if not has_gpu else (f"{gpu_pct:3d}%" if gpu_pct is not None else "  …")
+        gpu_bar = _mini_bar(gpu_bar_val, bar_w)
+        gpu_sp = f" {sparkline(gpu_hist, spark_w, ceiling=100.0)}" if (spark_w and has_gpu) else ""
+        left2: list[tuple[str, str]] = [
+            (p.accent if has_gpu else p.muted, "GPU "),
+            (p.accent if gpu_bar_val is not None else p.muted, f"[{gpu_bar}]"),
+            (p.text if has_gpu else p.muted, f" {gpu_num}"),
+        ]
+        if gpu_sp:
+            left2.append((p.muted, gpu_sp))
+
+        if vram is not None and vram_tot:
+            full_vram = f"{format_bytes(vram)}/{format_bytes(vram_tot)}"
+            if get_cwidth(full_vram) + 4 <= right_w:
+                vram_text = full_vram
+            else:
+                used_g = vram / (1024**3)
+                tot_g = vram_tot / (1024**3)
+                vram_text = (
+                    f"{used_g:.0f}/{tot_g:.0f}G"
+                    if tot_g >= 1.0
+                    else f"{format_bytes(vram).rstrip('GMK')}/{format_bytes(vram_tot)}"
+                )
+        elif vram is not None:
+            vram_text = format_bytes(vram)
+        else:
+            vram_text = "--"
+        right2 = [(p.accent if has_gpu else p.muted, "VRM "), (p.text if vram is not None else p.muted, vram_text)]
+        line2 = _fit_cell_width(left2, left_w) + [(p.border, " │ ")] + _fit_cell_width(right2, right_w)
+
+        # Line 3: Disk I/O throughput │ Cumulative R/W
+        io_r = getattr(row, "io_read_bps", None)
+        io_w = getattr(row, "io_write_bps", None)
+        io_rt = getattr(row, "io_read_total", None)
+        io_wt = getattr(row, "io_write_total", None)
+        has_io = any(v is not None for v in (io_r, io_w, io_rt, io_wt))
+        if not has_io:
+            io_left_str = "N/A"
+            io_right_str = "--"
+        else:
+            if left_w >= 23:
+                io_left_str = f"R:{format_rate(io_r)} W:{format_rate(io_w)}"
+            else:
+                tot_bps = (io_r or 0.0) + (io_w or 0.0) if (io_r is not None or io_w is not None) else None
+                io_left_str = format_rate(tot_bps)
+            io_right_str = f"{format_bytes(io_rt)}/{format_bytes(io_wt)}"
+        left3 = [(p.accent if has_io else p.muted, "I/O "), (p.text if has_io else p.muted, io_left_str)]
+        right3 = [(p.muted, "Σ "), (p.text if has_io else p.muted, io_right_str)]
+        line3 = _fit_cell_width(left3, left_w) + [(p.border, " │ ")] + _fit_cell_width(right3, right_w)
+
+        return [line0, line1, line2, line3]
+
+    def draw(self, width: int, height: int) -> list[list[tuple[str, str]]]:
+        p = self._palette()
+        items = getattr(self.companion, "services", ()) or ()
+        connected = getattr(self.companion, "telemetry_connected", True)
+        watches = getattr(self.companion, "watches", ()) or ()
+        expanded = self._expanded_set()
+
+        heading = "SERVICES · OFFLINE" if not connected else "SERVICES"
+        if not connected:
+            subtitle = "SSH disconnected"
+        else:
+            pin_note = f" · {len(expanded)}/2 pin" if items else ""
+            subtitle = f"{len(items)} running{pin_note}"
+        header_line = aligned(
+            [(p.accent, _truncate_cells(heading, max(8, width - 10)))],
+            [(p.muted, _truncate_cells(subtitle, max(6, width - 10)))],
+            width,
+        )
+
+        body_lines: list[list[tuple[str, str]]] = []
+        body_keys: list[str | None] = []
+        if not items:
+            if not connected:
+                hint = "Remote monitoring paused"
+            elif watches:
+                hint = f"Watching: {', '.join(watches)} (waiting…)"
+            else:
+                hint = "No active services (/watch <pid|name>)"
+            body_lines.append([(p.muted, _truncate_cells(hint, width))])
+            body_keys.append(None)
+        else:
+            for row in items:
+                key = _service_key(row)
+                if key in expanded:
+                    card = self._expanded_card(row, width, p)
+                    body_lines.extend(card)
+                    body_keys.extend([key] * len(card))
+                else:
+                    body_lines.append(self._compact_row(row, width, p))
+                    body_keys.append(key)
+
+        body_capacity = max(0, height - 1)
+        self._max_scroll = max(0, len(body_lines) - body_capacity)
+        self._scroll = min(self._max_scroll, max(0, self._scroll))
+        visible_body = body_lines[self._scroll : self._scroll + body_capacity]
+        visible_keys = body_keys[self._scroll : self._scroll + body_capacity]
+
+        self._row_keys = [None, *visible_keys]
+        return [header_line, *visible_body]
+
+    def create_content(self, width, height):
+        try:
+            lines = self.draw(width, height)
+        except Exception:
+            lines = [[(self._palette().muted, "Unavailable")]]
+            self._row_keys = [None]
+        return UIContent(
+            get_line=lambda i: lines[i], line_count=len(lines), show_cursor=False
+        )
+
+    def mouse_handler(self, event):
+        if event.event_type in (MouseEventType.SCROLL_UP, MouseEventType.SCROLL_DOWN):
+            delta = -1 if event.event_type == MouseEventType.SCROLL_UP else 1
+            nxt = min(self._max_scroll, max(0, self._scroll + delta))
+            if nxt != self._scroll:
+                self._scroll = nxt
+                self.companion.invalidate()
+            return None
+        if event.event_type == MouseEventType.MOUSE_UP:
+            row_y = event.position.y
+            if 0 <= row_y < len(self._row_keys):
+                key = self._row_keys[row_y]
+                if key is not None and hasattr(self.companion, "toggle_expand"):
+                    self.companion.toggle_expand(key)
+        return None
 
 
 class ChatRows(Rows):
@@ -274,18 +593,72 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def muted_color() -> str:
         return pal().muted
 
-    def status(w, h):
-        return [[(pal().accent, companion.behavior.upper())]]
+    def active_icon() -> str | None:
+        if hasattr(companion, "active_icon_name"):
+            return companion.active_icon_name()
+        return "lain"
+
+    def banner_height() -> int:
+        w, avail_h = companion.geometry()
+        if w >= NARROW_BANNER_THRESHOLD and avail_h >= ICON_HEIGHT and active_icon() is not None:
+            return ICON_HEIGHT
+        return 2
+
+    def banner(w, h):
+        if hasattr(companion, "_advance_behavior"):
+            companion._advance_behavior()
+        p = pal()
+        kaomoji, hud_label, phrase = behavior_hud(getattr(companion, "behavior", "idle"))
+        icon_name = active_icon()
+        target = str(getattr(companion, "telemetry_target", "local") or "local")
+        connected = bool(getattr(companion, "telemetry_connected", True))
+        is_ssh = target.startswith("ssh:")
+        alias = target.removeprefix("ssh:")
+        mode_text = f"SSH·{alias}" + ("" if connected else " [OFF]") if is_ssh else "LOCAL"
+        items = getattr(companion, "services", ()) or ()
+        expanded_n = len(companion.expanded_service_keys()) if hasattr(companion, "expanded_service_keys") else 0
+        link_state = str(getattr(companion, "connection", "STARTING") or "STARTING")
+
+        # Wide banner: 16x16 TrueColor half-block pixel icon (8 rows) + side Navi HUD.
+        if icon_name is not None and w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
+            icon_rows = render_pixel_icon(icon_name, bg=p.background)
+            info_w = max(4, w - ICON_WIDTH - 2)
+            icon_mode = str(getattr(companion, "icon_mode", "auto") or "auto")
+            icon_tag = f"{icon_name} (auto)" if icon_mode == "auto" else icon_name
+            proc_text = f"{len(items)} svc · {expanded_n}/2 pin" if items else "0 active"
+            hud_lines: list[list[tuple[str, str]]] = [
+                [(p.accent, _truncate_cells(f"NAVI // {hud_label}", info_w))],
+                [(p.text, _truncate_cells(phrase, info_w))],
+                [(p.border, "╌" * min(info_w, 24))],
+                [(p.muted, "MODE "), (p.accent if is_ssh else p.text, _truncate_cells(mode_text, max(2, info_w - 5)))],
+                [(p.muted, "ICON "), (p.text, _truncate_cells(icon_tag, max(2, info_w - 5)))],
+                [(p.muted, "PROC "), (p.text, _truncate_cells(proc_text, max(2, info_w - 5)))],
+                [(p.muted, "LINK "), (p.accent if link_state == "CONNECTED" else p.muted, _truncate_cells(link_state, max(2, info_w - 5)))],
+                [(p.muted, _truncate_cells("click svc · /watch", info_w))],
+            ]
+            out: list[list[tuple[str, str]]] = []
+            for idx in range(ICON_HEIGHT):
+                left_spans = icon_rows[idx] if idx < len(icon_rows) else [("", " " * ICON_WIDTH)]
+                right_spans = hud_lines[idx] if idx < len(hud_lines) else []
+                out.append([*left_spans, ("", "  "), *right_spans])
+            return out
+
+        # Narrow fallback (or companion.icon = none): compact 2-line Kaomoji HUD (Scheme A).
+        top_right = [(p.accent if is_ssh else p.muted, mode_text)]
+        top_left = [(p.accent, _truncate_cells(f"{kaomoji} NAVI // {hud_label}", max(8, w - get_cwidth(mode_text) - 1)))]
+        svc_badge = f"{len(items)} svc" if items else link_state
+        bot_left = [(p.text, _truncate_cells(phrase, max(6, w - get_cwidth(svc_badge) - 1)))]
+        bot_right = [(p.muted, svc_badge)]
+        return [
+            aligned(top_left, top_right, w),
+            aligned(bot_left, bot_right, w),
+        ]
 
     def resource_width(index):
         # Three one-cell dividers, with one cell of padding on either side.
         width = max(0, companion.geometry()[0] - 9)
         base, remainder = divmod(width, 4)
         return base + (index < remainder)
-
-    def workspace_left_width():
-        # CPU, GPU, the first divider and the three spaces before the second divider.
-        return resource_width(0) + resource_width(1) + 4
 
     def resource(index, name):
         def draw(w, h):
@@ -306,60 +679,19 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
 
         return Window(Rows(draw, muted=muted_color), width=lambda: resource_width(index))
 
-    def git(w, h):
+    def git_line(w, h):
         p = pal()
         g = git_summary()
         detail = g.label().removeprefix("⎇ ") or "No repository"
-        if g.available and get_cwidth(detail) > w:
+        avail = max(4, w - 5)
+        if g.available and get_cwidth(detail) > avail:
             branch, _, state = detail.rpartition(" · ")
-            room = w - get_cwidth(state) - 3
+            room = avail - get_cwidth(state) - 3
             detail = f"{_truncate_cells(branch, room)} · {state}" if room > 0 else state
-        return [[(p.accent, "GIT")], [(p.muted if g.error else p.text, _truncate_cells(detail, w))]]
-
-    def service_rows(w, h):
-        p = pal()
-        items = companion.services
-        connected = getattr(companion, "telemetry_connected", True)
-        target = getattr(companion, "telemetry_target", "local")
-        heading = "SERVICES · OFFLINE" if not connected else "SERVICES"
-        subtitle = "SSH disconnected" if not connected else f"{len(items)} running"
-        lines = [[(p.accent, _truncate_cells(heading, w))], [(p.muted if not connected else p.text, _truncate_cells(subtitle, w))]]
-        for row in items[:max(0, h - 2)]:
-            is_ssh = str(getattr(row, "target", "local")).startswith("ssh:")
-            if is_ssh:
-                pid = f"ssh:{row.pid}"
-            else:
-                pid = f"{'ns:' if row.sandbox else 'PID '}{row.pid}"
-            fwd_by_remote: dict[int, list[int]] = {}
-            for local_port, remote_port in getattr(row, "forwarded_ports", ()) or ():
-                fwd_by_remote.setdefault(int(remote_port), []).append(int(local_port))
-            port_tokens = []
-            for port in row.ports:
-                lports = fwd_by_remote.get(int(port))
-                if lports:
-                    port_tokens.append(f" :{port}→{lports[0]}")
-                else:
-                    port_tokens.append(f" :{port}")
-            ports = "".join(port_tokens)
-            if not row.sandbox and get_cwidth(row.name + " " + pid + ports) > w:
-                pid = str(row.pid)
-            detail = _truncate_cells(pid + ports, w - 2)
-            label = _truncate_cells(row.name, w - get_cwidth(detail) - 1)
-            lines.append(aligned([(p.text, label)], [(p.muted, detail)], w))
-        return lines
+        return [[(p.accent, "GIT  "), (p.muted if g.error else p.text, _truncate_cells(detail, avail))]]
 
     def separator():
         return Window(width=1, char="│", style=lambda: pal().border)
-
-    workspace = VSplit(
-        [
-            Window(Rows(git, muted=muted_color), width=workspace_left_width),
-            separator(),
-            Window(width=1),
-            Window(Rows(service_rows, muted=muted_color)),
-        ],
-        height=lambda: 2 + min(len(companion.services), 3 if companion.geometry()[1] >= 5 else 2),
-    )
 
     def chat_header(w, h):
         return [[(pal().accent, "Talk TO Lain")]]
@@ -414,25 +746,14 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def heatmap_height():
         return len(chart.draw(companion.geometry()[0], ACTIVITY_HEIGHT))
 
-    def portrait_frame():
-        p = pal()
-        accent, muted = p.accent, p.muted
-        return FormattedText([
-            (accent if style == ACCENT else (muted if style == MUTED else style), text)
-            for style, text in companion.frame
-        ])
-
+    service_rows = ServiceRows(companion, theme_provider=theme_provider)
     chat_rows = ChatRows(companion, theme_provider=theme_provider)
 
     content = HSplit(
         [
             Window(Rows(header, muted=muted_color), height=header_height),
             rule(lambda: pal().accent),
-            Window(
-                FormattedTextControl(portrait_frame),
-                height=lambda: companion.geometry()[1],
-            ),
-            Window(Rows(status, muted=muted_color), height=1, align=WindowAlign.CENTER),
+            Window(Rows(banner, muted=muted_color), height=banner_height),
             rule(lambda: pal().accent),
             VSplit(
                 [
@@ -448,7 +769,9 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
                 padding=1,
             ),
             rule(lambda: pal().accent),
-            workspace,
+            Window(Rows(git_line, muted=muted_color), height=1),
+            rule(lambda: pal().border),
+            Window(service_rows, height=service_rows.desired_height),
             rule(lambda: pal().accent),
             Window(Rows(heatmap_rows, muted=muted_color), height=heatmap_height),
             rule(lambda: pal().accent),
@@ -464,4 +787,5 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         style=lambda: to_ptk_style("", bg=pal().background, fg=pal().text),
     )
     pane.chat_rows = chat_rows  # type: ignore[attr-defined]
+    pane.service_rows = service_rows  # type: ignore[attr-defined]
     return pane

@@ -22,13 +22,14 @@ deep-agent --version
 输入 `/` 后紧贴输入框下方显示无边框双列内联补全列表（左列命令名，右列对齐显示描述，选中项以 `>` 与当前主题强调色高亮——默认 `lain-violet` 为粉紫、`classic` 为青色，无整行背景填充；最大可见条数由 `ui.completion_menu_lines` 控制，超出时底部显示 `↓ N more` / `↑ A more`）。候选按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先：
 
 - 输入 `/` 后可直接按 `↑` / `↓` 选择第一层命令（首尾止步不循环），继续输入或退格实时过滤，`Tab` 或 `Enter` 填入当前命令并收起第一层列表，不自动弹出子命令。
-- 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/ssh`、`/stdin`、`/status`、`/lain`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
+- 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/ssh`、`/stdin`、`/status`、`/lain`、`/watch`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
 - `Esc` 关闭当前补全列表并保留输入框草稿。
 
 | 命令 | 作用 |
 |---|---|
 | `/help` | 命令和快捷键列表 |
-| `/lain [问题\|stats]` | 开关或向右侧 Lain Companion 提问；`/lain stats` 查看上轮工具明细（无需模型），见 [companion.md](companion.md) |
+| `/lain [问题\|stats\|icon]` | 向右侧 Lain Companion 提问；`/lain stats` 查看上轮工具明细（无需模型）；`/lain icon [auto\|lain\|pink\|none]` 切换像素头像，见 [companion.md](companion.md) |
+| `/watch [pid\|进程名\|list\|off]` | 展开指定服务的 4 维资源监控卡片（最多同时展开 2 个）或盯住非 CLI 启动的外部进程（本机与 `/ssh` 均支持），见 [companion.md](companion.md) |
 | `/status` | 查看模型、目录、权限、会话信息和上下文剩余量 |
 | `/status details` | 运行状态、模型与推理强度、输入能力、工具数及其名称、按模型与强度分组的会话 TPS 统计 |
 | `/new` | 继承当前模型、推理强度、权限和沙箱模式，新建空会话（首次发送消息后才保存） |
@@ -226,9 +227,9 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 
 ### Lain Companion
 
-终端至少 120 列、32 行时，右侧 28% 的区域显示六种 Lain 表情、CPU / GPU / RAM / DISK、Git、Services、Tool Health 工具调用热力图和聊天。DISK 显示工作区所在文件系统的使用率。Git 每 5 秒刷新，显示分支与状态。Services 无服务时显示 `0 running`，有服务时显示名称、PID 和监听端口，`ns:` 标记沙箱内 PID。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
+终端至少 120 列、32 行时，右侧 28% 的区域显示静态真彩像素头像与 Navi 状态 HUD（宽栏 8 行 16×16 半块像素，窄栏自动折叠为 2 行 Kaomoji）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
 
-按 `Ctrl+→` 进入玲音聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。完整统计口径、Tool Health 规则、只读 RPC 权限边界与 GIF 渲染器对比见 [Lain Companion](companion.md)。
+按 `Ctrl+→` 进入玲音聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细，`/lain icon [auto|lain|pink|none]` 切换头像模式。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Lain Companion](companion.md)。
 
 ### `/status details` 性能统计口径
 
