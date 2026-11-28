@@ -1,9 +1,9 @@
-"""Pre-baked 24x24 TrueColor half-block pixel icons (zero Pillow/NumPy at runtime).
+"""Pre-baked 24x24 flat-palette TrueColor half-block pixel icons (zero Pillow/NumPy at runtime).
 
-Each 24x24 sprite renders as 12 terminal rows x 24 columns using Unicode half-blocks
-(``▀`` / ``▄``) with 24-bit ``fg:#rrggbb bg:#rrggbb`` styles natively inside
-``prompt_toolkit``, seamlessly blending transparent pixels with the active theme's
-background color.
+Each 24x24 sprite uses only the source artwork's 4-5 pure flat colors (no muddy
+downsampling intermediates) and renders as 12 terminal rows x 24 columns via native
+``prompt_toolkit`` 24-bit half-blocks (``▀`` / ``▄``), blending transparent pixels
+seamlessly with the active theme background.
 """
 
 from __future__ import annotations
@@ -34,116 +34,77 @@ class PixelIcon:
         return (len(self.rows) + 1) // 2
 
 
-# 24x24 TrueColor pixel icons (baked from user sprites; '.' = transparent).
+# 24x24 flat-palette pixel icons (4-5 pure colors; '.' = transparent).
 LAIN_ICON = PixelIcon(
     name="lain",
     palette={
-        "A": "#ebdad6",
-        "B": "#6b555a",
-        "C": "#b49d9b",
-        "D": "#5e3431",
-        "E": "#32171d",
-        "F": "#826e70",
-        "G": "#c1afad",
-        "H": "#4e3441",
-        "I": "#2c141c",
-        "J": "#442b36",
-        "K": "#4a323c",
-        "L": "#fae9e4",
-        "M": "#341b25",
-        "N": "#3a222c",
-        "O": "#796568",
-        "P": "#6d585c",
-        "Q": "#867376",
-        "R": "#998687",
-        "S": "#c9b7b6",
-        "T": "#a99696",
-        "U": "#3e2530",
-        "V": "#5b454b",
-        "W": "#533b44",
-        "X": "#dac8c6",
+        "K": "#241218",  # crisp dark outline / eyelashes / mouth / shirt
+        "H": "#4e3542",  # clean flat plum-brown hair
+        "E": "#733f2d",  # warm chestnut eyes
+        "S": "#fcf0ec",  # clean skin / white hairpin / collar
     },
     rows=(
-        ".........IMMMMMI........",
-        ".......IMJHHHHKJII......",
-        "......EUKHHHHHHHKNI.....",
-        ".....IJHHHHWHHHHHHUI....",
-        "....IJHHHHHHHHHHHHHN....",
-        "....MHHHHMNKWHHHHHHKI...",
-        "...IJHHHHWRKHHKHHHHHN...",
-        "...IHHHNJBTKHJUHHJVJWM..",
-        "...JHJHNJOTJHJNKHKSOSN..",
-        "...JHMKJHTTMHJOUJNPAPI..",
-        "..IJHMKHVRTVHKTUJKSWSJ..",
-        "..MJKMKVQOROJWTPBBNKNI..",
-        "..MUJMKTAGSCBOAASRNKJI..",
-        "..INJMBOPPQLTAOPPQNUNM..",
-        "...MKFPSEEXLLLREDXNJVI..",
-        "...IBXOSDDXLLLCDDTBVQ...",
-        "...IKAPACCLLLLACSRCRW...",
-        ".....IIQLLLLSLLLABJI....",
-        "......UITLLLLLLLPIHI....",
-        "........MKCXASRN.IHI....",
-        "........PRKRROBQKIJ.....",
-        ".......QCVIOOVIOSKU.....",
-        "......OALXKIIIOLLRN.....",
-        "......PQQQOIIKQQQPK.....",
+        ".........KKKKKKK........",
+        ".......KKHHHHHHHKK......",
+        "......KHHHHHHHHHHKK.....",
+        ".....KHHHHHHHHHHHHHK....",
+        "....KHHHHHHHHHHHHHHK....",
+        "....KHHHHKKHHHHHHHHHK...",
+        "...KHHHHHKSHHHHHHHHHK...",
+        "...KHHHHHKSHHHHHHHKHKK..",
+        "...HHHHKHKSHHHKHHHSKSK..",
+        "...HHKHHHSSKHHKHHKKSKK..",
+        "..KHHKHHKSSKHHSHHKSKSK..",
+        "..KHHKHKKKSKHKSKKKKHKK..",
+        "..KHHKHSSSSSKKSSSSKHHK..",
+        "..KKHKHKKKSSSSKKKHKHHK..",
+        "...KKKKSKKSSSSKKKSKHKK..",
+        "...KKSKSEESSSSSEESKHK...",
+        "...KKSKSEESSSSSEESKHK...",
+        ".....KKKSSSSSSSSSKKHK...",
+        "......HKSSSSKSSSSKKHK...",
+        "........KKSSSSSK.KHK....",
+        ".........KKSSKKKKKH.....",
+        ".......KSSKKKKKKSSK.....",
+        "......KSSSKKKKKSSSK.....",
+        "......KKKKKKKKKKKKK.....",
     ),
 )
 
 PINK_ICON = PixelIcon(
     name="pink",
     palette={
-        "A": "#da98a2",
-        "B": "#8a6369",
-        "C": "#74595e",
-        "D": "#a89190",
-        "E": "#4b2b33",
-        "F": "#e0d5d3",
-        "G": "#5f3944",
-        "H": "#a48e7d",
-        "I": "#c87e90",
-        "J": "#a47d86",
-        "K": "#dac99e",
-        "L": "#974a33",
-        "M": "#3e202b",
-        "N": "#fea5bb",
-        "O": "#8b5665",
-        "P": "#945c6b",
-        "Q": "#fdf4f0",
-        "R": "#9b6271",
-        "S": "#a76979",
-        "T": "#b87485",
-        "U": "#764754",
-        "V": "#c37b8d",
-        "W": "#341923",
-        "X": "#e794a8",
+        "K": "#2c161e",  # crisp dark outline / hair linework / eyelashes / mouth
+        "P": "#ffa5bc",  # clean flat sakura-pink hair
+        "E": "#784129",  # warm chestnut eyes
+        "S": "#fff5f0",  # clean skin / white collar
+        "Y": "#faebb4",  # clean pale butter-yellow blouse
     },
     rows=(
-        ".........EUUUUE.........",
-        ".......WSANNNNASW.......",
-        ".....WONNNNNNNNNNOW.....",
-        "....MBNNNANNNNXNNNPW....",
-        "....ONNNTSNNNNSTNNNO....",
-        "...EANAANNNNNNNAAANAE...",
-        "...BNNAPNAVNNXANPANNB...",
-        "..WXNNTVNXPNNAINTTNNXW..",
-        "..WASNONXVPNNATXNONPAW..",
-        "..ONONONASPNNVPSNONPNB..",
-        "..RNONONRCPNNCCSNONPNR..",
-        "..RNOVTSBABSNBJBAONPNR..",
-        "..RTBTSBDFCSADFFSONOAR..",
-        "..ROBTPEEEFOVDEEEUNOOR..",
-        "..RDRTCBECFDBFCEBCNRJR..",
-        "..RDONBHLBQFDQBLHCAOJR..",
-        "..ROSNBABDQQQQDBAOXPOR..",
-        ".EXGAPVFQQQQQQQQAIRIGXE.",
-        ".PBUNUSCFQQFFQQFCSUNUOP.",
-        "..WTVOAUCDFQQFDCBVPXSW..",
-        "..CAOOATOBCDDCDBVVPSAG..",
-        "..GGPGICCBFDDFDCUVUPEG..",
-        "....GGOHKBCCBCBAAPGB....",
-        "......EAKDBGCCHKAG......",
+        ".........KKKKKK.........",
+        ".......KPPPPPPPPK.......",
+        ".....KKPPPPPPPPPPKK.....",
+        "....KPPPPPPPPPPPPPPK....",
+        "....KPPPPPPPPPPPPPPK....",
+        "...KPPPPPPPPPPPPPPPPK...",
+        "...KPPPKPPPPPPPPKPPPK...",
+        "..KPPPPPPPKPPKPPPPPPPK..",
+        "..KPPPKPPPKPPKPPPKPPPK..",
+        "..KPKPKPPPKPPKPPPKPKPK..",
+        "..PPKPKPKKKPPKKKPKPKPP..",
+        "..PPKPPKSPKPPKPSKPPKPP..",
+        "..PPKPPKSSKPPKSSKPPKPP..",
+        "..PKKPPKSSKPPKSSKPPKKP..",
+        "..PPKPKKKKSKKSKKKKPKPP..",
+        "..PPKPKSEESSSSEESKPKPP..",
+        "..PKPPKSEESSSSEESKPPKP..",
+        ".KPKPPPSSSSSSSSSSPPPKPK.",
+        ".PKKPKPKSSSKKSSSKPKPKKP.",
+        "..KPPKPKKSSSSSSKKPKPPK..",
+        "..KPKKPPKKKSSKKKPPKKPK..",
+        "..KKKKPKKKSSSSKKKPKKKK..",
+        "....KKKYYKKKKKKYYKKK....",
+        "......KYYYYKKYYYYK......",
     ),
 )
 
