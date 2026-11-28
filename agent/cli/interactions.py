@@ -14,7 +14,7 @@ from rich.text import Text
 from agent.cli.highlighting import CodeRenderer, code_renderer
 from agent.cli.previews import format_mcp_display_name
 from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_rich_style
-from agent.execution.mutations import group_same_file_edit_calls, normalize_edit_path
+from agent.execution.mutations import group_same_file_edit_calls, normalize_edit_path, parse_edit_op
 from agent.mcp.names import is_external_mcp_tool
 from agent.redaction import SecretRef, replace_known_secrets, sanitize_display_text
 from agent.secrets.store import ManagedStorage, SecretMetadata, SecretSubmission
@@ -489,13 +489,20 @@ class InteractionController:
         mcp_tool_lookup: Callable[[str], tuple[str, str] | None] | None = None,
     ) -> "InteractionController":
         edits_by_path, conflicting_paths = group_same_file_edit_calls(calls)
+        mergeable_paths = {
+            norm
+            for norm, path_calls in edits_by_path.items()
+            if norm not in conflicting_paths
+            and len(path_calls) >= 2
+            and all(parse_edit_op(item.get("args")) is not None for item in path_calls)
+        }
         entries: list[tuple[str, Any]] = []
         emitted_merged_paths: set[str] = set()
         for call in calls:
             if str(call.get("name") or "") == "edit":
                 args = call.get("args") if isinstance(call.get("args"), Mapping) else {}
                 norm = normalize_edit_path(args.get("file_path"))
-                if norm is not None and norm not in conflicting_paths and len(edits_by_path.get(norm, ())) >= 2:
+                if norm is not None and norm in mergeable_paths:
                     if norm in emitted_merged_paths:
                         continue
                     emitted_merged_paths.add(norm)

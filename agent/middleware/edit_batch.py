@@ -7,29 +7,16 @@ from dataclasses import dataclass, field
 import threading
 from typing import Any
 
-from deepagents.middleware.filesystem import EditFileSchema
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
-from pydantic import ValidationError
 
-from agent.execution.mutations import EditOp, group_same_file_edit_calls
+from agent.execution.mutations import EditOp, group_same_file_edit_calls, parse_edit_op
 
 
 EligibilityCheck = Callable[[AIMessage, Mapping[str, Any]], bool]
 
 
-def _parse_edit_op(args: Any) -> EditOp | None:
-    if not isinstance(args, Mapping):
-        return None
-    try:
-        validated = EditFileSchema.model_validate(dict(args))
-    except ValidationError:
-        return None
-    return EditOp(
-        old_string=validated.old_string,
-        new_string=validated.new_string,
-        replace_all=bool(validated.replace_all),
-    )
+_parse_edit_op = parse_edit_op
 
 
 @dataclass
@@ -62,6 +49,20 @@ class EditBatchCoordinator:
     def is_cancelled(self) -> bool:
         return bool(self._is_cancelled and self._is_cancelled())
 
+    def is_call_eligible(self, message: AIMessage, call: Mapping[str, Any]) -> bool:
+        if self._is_eligible is None:
+            return True
+        return bool(self._is_eligible(message, call))
+
+    def invalidate_plan(self, plan: MergedEditPlan) -> None:
+        """Remove an uncommitted plan so calls fall back to individual execution/blocking."""
+        with self._lock:
+            if plan.committed:
+                return
+            for cid in plan.call_ids:
+                if self._plans_by_call_id.get(cid) is plan:
+                    self._plans_by_call_id.pop(cid, None)
+
     def register_from_messages(self, messages: Sequence[BaseMessage]) -> None:
         """Build atomic merged edit plans for the latest assistant turn."""
         ai_message: AIMessage | None = None
@@ -81,6 +82,11 @@ class EditBatchCoordinator:
             call for call in ai_message.tool_calls
             if isinstance(call, Mapping) and str(call.get("id") or "") not in answered_ids
         ]
+        pending_ids = {str(call.get("id") or "") for call in pending if call.get("id")}
+        # Evict any orphaned plans from earlier turns that never completed delivery.
+        with self._lock:
+            for stale_cid in [cid for cid in self._plans_by_call_id if cid not in pending_ids]:
+                self._plans_by_call_id.pop(stale_cid, None)
         if len(pending) < 2:
             return
 
@@ -91,18 +97,21 @@ class EditBatchCoordinator:
                 continue
             call_ids: list[str] = []
             ops: list[EditOp] = []
+            has_invalid_eligible = False
             for call in path_calls:
                 cid = str(call.get("id") or "")
                 if not cid:
-                    continue
+                    has_invalid_eligible = True
+                    break
                 if self._is_eligible is not None and not self._is_eligible(ai_message, call):
                     continue
                 op = _parse_edit_op(call.get("args"))
                 if op is None:
-                    continue
+                    has_invalid_eligible = True
+                    break
                 call_ids.append(cid)
                 ops.append(op)
-            if len(call_ids) >= 2:
+            if not has_invalid_eligible and len(call_ids) >= 2:
                 new_plans.append(MergedEditPlan(
                     file_path=norm_path,
                     call_ids=tuple(call_ids),

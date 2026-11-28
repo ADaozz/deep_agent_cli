@@ -67,7 +67,12 @@ class SecretAccessError(PermissionError):
 
 
 def valid_secret_name(name: object) -> bool:
-    return isinstance(name, str) and valid_env_name(name) and name not in RESERVED_SECRET_NAMES
+    return (
+        isinstance(name, str)
+        and valid_env_name(name)
+        and name not in RESERVED_SECRET_NAMES
+        and not name.startswith("LC_")
+    )
 
 
 def validate_secret_name(name: object) -> str:
@@ -509,7 +514,14 @@ class SecretStore:
                         prev_session[name] = self._session_entries.get(session_id, {}).get(name)
                     elif storage == "persistent":
                         path = self._entry_path(name)
-                        prev_persistent_bytes[name] = path.read_bytes() if path.exists() else None
+                        if path.is_symlink():
+                            raise OSError(f"Refusing symlinked secret entry: {path}")
+                        if path.exists():
+                            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                            with os.fdopen(fd, "rb") as handle:
+                                prev_persistent_bytes[name] = handle.read()
+                        else:
+                            prev_persistent_bytes[name] = None
 
                 results: list[SecretMetadata] = []
                 written_persistent: list[str] = []
@@ -573,8 +585,23 @@ class SecretStore:
                                 path.unlink(missing_ok=True)
                                 self._persistent_cache.pop(name, None)
                             else:
-                                path.write_bytes(prior_bytes)
-                                os.chmod(path, 0o600)
+                                fd, temp_path = tempfile.mkstemp(
+                                    dir=self.entries_dir, prefix=f".{name}-rb-", suffix=".tmp",
+                                )
+                                try:
+                                    with os.fdopen(fd, "wb") as handle:
+                                        os.fchmod(handle.fileno(), 0o600)
+                                        handle.write(prior_bytes)
+                                        handle.flush()
+                                        os.fsync(handle.fileno())
+                                    os.replace(temp_path, path)
+                                    os.chmod(path, 0o600)
+                                except BaseException:
+                                    try:
+                                        os.unlink(temp_path)
+                                    except OSError:
+                                        pass
+                                    raise
                                 self._persistent_cache.pop(name, None)
                                 self._persistent_loaded = False
                         except OSError:

@@ -10,6 +10,7 @@ from deepagents.backends import CompositeBackend, FilesystemBackend, StateBacken
 from deepagents.backends.protocol import BackendProtocol
 from deepagents.backends.utils import file_data_to_string, update_file_data, validate_path
 from deepagents.middleware.filesystem import FilesystemMiddleware, _permission_error
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import BaseTool
 
@@ -153,8 +154,7 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
                 tool.description = tool.description.replace(native, name)
         return tools
 
-    @staticmethod
-    def _filesystem_request(request: Any) -> Any:
+    def _filesystem_request(self, request: Any) -> Any:
         """Adapt only the upstream filesystem hook's view of the current call.
 
         Pure same-path `edit` batches are allowed past upstream's duplicate-path
@@ -168,34 +168,53 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         call = {**request.tool_call, "name": _NATIVE_FILE_NAMES.get(name, name)}
         state = request.state
         if name in FILE_MUTATION_TOOLS and isinstance(state, Mapping):
-            current_id = request.tool_call.get("id")
+            current_id = str(request.tool_call.get("id") or "")
             current_path = normalize_edit_path((request.tool_call.get("args") or {}).get("file_path"))
             messages = list(state.get("messages", ()))
+            answered_ids: set[str] = set()
             for index in range(len(messages) - 1, -1, -1):
                 message = messages[index]
+                if isinstance(message, ToolMessage):
+                    if message.tool_call_id:
+                        answered_ids.add(str(message.tool_call_id))
+                    continue
                 if isinstance(message, AIMessage):
-                    omit_earlier_same_path_edits = False
+                    omit_ids: set[str] = set()
                     if name == "edit" and current_path is not None:
                         has_conflict = False
+                        earlier_same_path: list[Mapping[str, Any]] = []
                         for item in message.tool_calls:
-                            if item.get("id") == current_id:
+                            if str(item.get("id") or "") == current_id:
                                 break
                             item_name = str(item.get("name") or "")
                             if item_name not in FILE_MUTATION_TOOLS:
                                 continue
                             item_path = normalize_edit_path((item.get("args") or {}).get("file_path"))
-                            if item_path == current_path and item_name != "edit":
+                            if item_path != current_path:
+                                continue
+                            if item_name != "edit":
                                 has_conflict = True
                                 break
-                        omit_earlier_same_path_edits = not has_conflict
+                            earlier_same_path.append(item)
+                        if not has_conflict:
+                            in_merged_plan = bool(current_id and self._edit_coordinator.plan_for(current_id) is not None)
+                            current_ineligible = not self._edit_coordinator.is_call_eligible(message, request.tool_call)
+                            # Allow calls that belong to a coordinated MergedEditPlan or are ineligible (so inner
+                            # AutoApprovalMiddleware can return the real block/deny reason) past upstream's
+                            # parallel-same-path guard; for lone surviving edits, omit only answered/ineligible peers.
+                            for item in earlier_same_path:
+                                item_id = str(item.get("id") or "")
+                                if (
+                                    in_merged_plan
+                                    or current_ineligible
+                                    or item_id in answered_ids
+                                    or not self._edit_coordinator.is_call_eligible(message, item)
+                                ):
+                                    omit_ids.add(item_id)
                     calls = []
                     for item in message.tool_calls:
-                        if (
-                            omit_earlier_same_path_edits
-                            and item.get("id") != current_id
-                            and item.get("name") == "edit"
-                            and normalize_edit_path((item.get("args") or {}).get("file_path")) == current_path
-                        ):
+                        item_id = str(item.get("id") or "")
+                        if item_id and item_id in omit_ids:
                             continue
                         calls.append({**item, "name": _NATIVE_FILE_NAMES.get(item["name"], item["name"])})
                     messages[index] = message.model_copy(update={"tool_calls": calls})
@@ -314,7 +333,10 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         plan.outcome = self._build_batch_messages(plan, validated_path, result)
         plan.committed = result.error is None
 
-    def _execute_merged_edit(self, call_id: str, plan: MergedEditPlan) -> ToolMessage:
+    def plan_for(self, call_id: str) -> MergedEditPlan | None:
+        return self._edit_coordinator.plan_for(call_id)
+
+    def execute_merged_edit(self, call_id: str, plan: MergedEditPlan) -> ToolMessage:
         with plan.lock:
             self._run_merged_plan_sync(plan)
             assert plan.outcome is not None
@@ -322,21 +344,16 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         self._edit_coordinator.mark_delivered(plan, call_id)
         return message
 
-    async def _aexecute_merged_edit(self, call_id: str, plan: MergedEditPlan) -> ToolMessage:
+    async def aexecute_merged_edit(self, call_id: str, plan: MergedEditPlan) -> ToolMessage:
         # StateBackend uses LangGraph's ContextVar config and runs purely in memory;
         # disk backends offload I/O via asyncio.to_thread without blocking the loop.
         is_state = _resolve_state_backend_leaf(self.backend, plan.file_path) is not None
         if is_state:
-            return self._execute_merged_edit(call_id, plan)
-        return await asyncio.to_thread(self._execute_merged_edit, call_id, plan)
+            return self.execute_merged_edit(call_id, plan)
+        return await asyncio.to_thread(self.execute_merged_edit, call_id, plan)
 
     def wrap_tool_call(self, request: Any, handler: Any) -> Any:
         name = request.tool_call.get("name")
-        call_id = str(request.tool_call.get("id") or "")
-        if name in {"edit", "edit_file"} and call_id:
-            plan = self._edit_coordinator.plan_for(call_id)
-            if plan is not None:
-                return self._execute_merged_edit(call_id, plan)
         capture = EditPositionCapture()
         token = set_edit_capture(capture) if name in {"edit", "edit_file"} else None
         try:
@@ -349,11 +366,6 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         name = request.tool_call.get("name")
-        call_id = str(request.tool_call.get("id") or "")
-        if name in {"edit", "edit_file"} and call_id:
-            plan = self._edit_coordinator.plan_for(call_id)
-            if plan is not None:
-                return await self._aexecute_merged_edit(call_id, plan)
         capture = EditPositionCapture()
         token = set_edit_capture(capture) if name in {"edit", "edit_file"} else None
         try:
@@ -363,6 +375,7 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
                 reset_edit_capture(token)
         result = self._edit_artifact(result, capture)
         return self._name_result(result, request.tool_call["name"])
+
 
     @property
     def name(self) -> str:
@@ -385,3 +398,35 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
             # which makes that prompt empty.
             backend = self.backend.executor
         return unsupported, execution_active, backend
+
+
+class EditBatchExecuteMiddleware(AgentMiddleware):
+    """Innermost edit-batch executor placed AFTER AutoApproval and ToolCancel gates.
+
+    Because `create_deep_agent` splices `WorkspaceFilesystemMiddleware` at the
+    outermost `FilesystemMiddleware` slot (ahead of `AutoApprovalMiddleware` and
+    `ToolCancelMiddleware`), executing merged plans here ensures every call
+    passes approval, revocation, replay-claim, and cancellation gates first.
+    """
+
+    def __init__(self, filesystem: WorkspaceFilesystemMiddleware) -> None:
+        super().__init__()
+        self._filesystem = filesystem
+
+    def wrap_tool_call(self, request: Any, handler: Any) -> Any:
+        name = request.tool_call.get("name")
+        call_id = str(request.tool_call.get("id") or "")
+        if name in {"edit", "edit_file"} and call_id:
+            plan = self._filesystem.plan_for(call_id)
+            if plan is not None:
+                return self._filesystem.execute_merged_edit(call_id, plan)
+        return handler(request)
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        name = request.tool_call.get("name")
+        call_id = str(request.tool_call.get("id") or "")
+        if name in {"edit", "edit_file"} and call_id:
+            plan = self._filesystem.plan_for(call_id)
+            if plan is not None:
+                return await self._filesystem.aexecute_merged_edit(call_id, plan)
+        return await handler(request)

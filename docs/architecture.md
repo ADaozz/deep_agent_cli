@@ -157,6 +157,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 | `UsageIdentityMiddleware` | 模型响应进入 checkpoint 前标记来源 |
 | `SteeringMiddleware` | 注入运行中指令，必要时撤销尚未执行的工具提议并重新推理 |
 | `ToolCancelMiddleware` | 为工具传递可取消上下文 |
+| `EditBatchExecuteMiddleware` | 位于审批与取消门禁内层，执行已通过校验并原子预占的同文件 `edit` 合并计划 |
 | `ToolArgHintMiddleware` | 为工具参数校验错误提供提示 |
 | `WriteOperationMiddleware` | 标记 `write` 是新建还是覆盖 |
 | `AttachmentMaterializationMiddleware` | 仅请求模型时将图片引用展开为内容 |

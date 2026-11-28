@@ -124,12 +124,18 @@ class RunEventsController:
         if result.status in {"waiting_confirmation", "waiting_human", "paused"}:
             if self._allow_confirm_open():
                 self._note_interrupt_behind_allow_confirm(result.status)
-            elif result.status == "waiting_confirmation" and (
-                self.buffer.text or self.state.attachments or self.dialogs.current is not None
+            elif self.dialogs.current is not None or (
+                result.status == "waiting_confirmation" and (self.buffer.text or self.state.attachments)
             ):
-                # An asynchronous approval must not take over an editor or picker.
+                # An asynchronous interrupt must not silently hijack an open picker/dialog
+                # (or an active editor/attachment draft for tool approvals).
                 self.state.running = False
-                self.set_status("Approval still pending · F2 to decide", transient=False)
+                label = {
+                    "waiting_confirmation": "Approval",
+                    "waiting_human": "Input",
+                    "paused": "Pause",
+                }[result.status]
+                self.set_status(f"{label} still pending · F2 to decide", transient=False)
             else:
                 self._reopen_pending_interaction()
         elif self.dialogs.deferred is not None:

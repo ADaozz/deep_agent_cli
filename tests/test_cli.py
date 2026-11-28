@@ -1131,3 +1131,43 @@ def test_main_dies_from_terminating_signal_after_cleanup(
         "restore", "close", ("signal", sig, signal.SIG_DFL), ("kill", os.getpid(), sig),
     ]
     assert ("resume-hint" in capsys.readouterr().out) is prints_resume
+
+
+def test_help_shortcuts_status_hint_state_and_docs_mcp_schema_alignment(tmp_path) -> None:
+    from pathlib import Path
+    import re
+    from agent.mcp.config import load_mcp_file
+    from agent.tools.execute import _execute_description
+    from agent.runtime.permissions import PermissionMode
+
+    # 1. /help lists current shortcuts (Tab, Shift+Tab, Ctrl+Home/End, Ctrl+→/←, panel/queue scroll)
+    #    and set_status resets previous panel hints via state flag rather than English prefix matching.
+    runner = AgentRunner(model=scripted_model([AIMessage(content="done")]), backend=StateBackend())
+    with create_pipe_input() as pipe:
+        app = CliApplication(runner, input=pipe, output=DummyOutput())
+        app.show_help()
+        help_text = app.state.blocks[-1].content
+        for expected in ("Tab", "Shift+Tab", "Ctrl+Home / End", "Ctrl+→ / Ctrl+←", "overflowing panel"):
+            assert expected in help_text
+
+        app.set_status("任意语言的面板提示", transient=False, panel_hint=True)
+        assert app._status_is_panel_hint is True
+        app.set_status("Transient notice", transient=True)
+        assert app._status_before_notice == "Ready"
+    runner.close()
+
+    # 2. execute tool description reflects shared /tmp & /home with isolated PID/network namespaces.
+    desc = _execute_description(permission=PermissionMode.ASK, workspace_root="/ws")
+    assert "share the workspace (/ws), /tmp, /home" in desc
+    assert "separate PID and network namespaces" in desc
+
+    # 3. Every JSON example in docs/mcp.md parses cleanly through real load_mcp_file().
+    mcp_doc = (Path(__file__).resolve().parent.parent / "docs" / "mcp.md").read_text(encoding="utf-8")
+    json_blocks = re.findall(r"```json\n(.*?)\n```", mcp_doc, flags=re.DOTALL)
+    assert len(json_blocks) >= 2
+    for idx, block in enumerate(json_blocks):
+        sample = tmp_path / f"mcp_{idx}.json"
+        sample.write_text(block, encoding="utf-8")
+        parsed = load_mcp_file(sample)
+        assert parsed.fatal is None, (idx, parsed.fatal)
+        assert parsed.invalid == {}, (idx, parsed.invalid)

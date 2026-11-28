@@ -879,26 +879,56 @@ def _capture_renderables(items: Sequence[Any], width: int) -> list[str]:
     return lines
 
 
-def _strip_outer_blank_lines(lines: list[str]) -> list[str]:
+def _render_renderables_ptk(items: Sequence[Any], width: int) -> list[StyleAndTextTuples]:
+    if not items:
+        return []
+    unit = render_rich_unit(Group(*items), width)
+    lines = [list(unit.get_line(i)) for i in range(unit.line_count)]
+    if isinstance(items[-1], Text) and not items[-1].plain:
+        if len(lines) > 1 or (lines and any(text for _, text in lines[0])):
+            lines.append([])
+    return lines
+
+
+def _is_blank_str(line: str) -> bool:
+    return not line.strip()
+
+
+def _is_blank_ptk(line: StyleAndTextTuples) -> bool:
+    return not any(text.strip() for _, text in line)
+
+
+def _strip_outer_blank_lines(lines: list[Any], *, is_blank: Callable[[Any], bool] = _is_blank_str) -> list[Any]:
     start = 0
     end = len(lines)
-    while start < end and not lines[start].strip():
+    while start < end and is_blank(lines[start]):
         start += 1
-    while end > start and not lines[end - 1].strip():
+    while end > start and is_blank(lines[end - 1]):
         end -= 1
     return lines[start:end]
 
 
-def _body_scroll_indicator(above: int, below: int, width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
+def _body_scroll_indicator_label(above: int, below: int) -> str:
     if above > 0 and below > 0:
-        label = f"↑ {above} above · ↓ {below} below · PgUp/PgDn"
-    elif below > 0:
+        return f"↑ {above} above · ↓ {below} below · PgUp/PgDn"
+    if below > 0:
         unit = "line" if below == 1 else "lines"
-        label = f"↓ {below} more {unit} · PgDn"
-    else:
-        unit = "line" if above == 1 else "lines"
-        label = f"↑ {above} more {unit} above · PgUp"
+        return f"↓ {below} more {unit} · PgDn"
+    unit = "line" if above == 1 else "lines"
+    return f"↑ {above} more {unit} above · PgUp"
+
+
+def _body_scroll_indicator(above: int, below: int, width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
+    label = _body_scroll_indicator_label(above, below)
     return _capture(Text(label, style=to_rich_style(theme.tokens.muted_text)), width)
+
+
+def _body_scroll_indicator_ptk(
+    above: int, below: int, width: int, *, theme: TuiTheme = DEFAULT_THEME,
+) -> StyleAndTextTuples:
+    label = _body_scroll_indicator_label(above, below)
+    unit = render_rich_unit(Text(label, style=to_rich_style(theme.tokens.muted_text)), width)
+    return list(unit.get_line(0))
 
 
 def _update_body_scroll_state(controller: Any, scroll: int, max_scroll: int, page_size: int) -> None:
@@ -912,12 +942,13 @@ def _update_body_scroll_state(controller: Any, scroll: int, max_scroll: int, pag
 
 def _slice_scrollable_body(
     controller: Any,
-    body_lines: list[str],
+    body_lines: list[Any],
     room: int,
     width: int,
     *,
     theme: TuiTheme = DEFAULT_THEME,
-) -> list[str]:
+    make_indicator: Callable[[int, int], Any] | None = None,
+) -> list[Any]:
     if room <= 0 or not body_lines:
         _update_body_scroll_state(controller, 0, 0, max(1, room))
         return []
@@ -930,7 +961,11 @@ def _slice_scrollable_body(
         max_scroll = max(0, len(body_lines) - visible_rows)
         scroll = max(0, min(current_scroll, max_scroll))
         _update_body_scroll_state(controller, scroll, max_scroll, visible_rows)
-        indicator = _body_scroll_indicator(scroll, max_scroll - scroll, width, theme=theme)
+        indicator = (
+            make_indicator(scroll, max_scroll - scroll)
+            if make_indicator is not None
+            else _body_scroll_indicator(scroll, max_scroll - scroll, width, theme=theme)
+        )
         return [*body_lines[scroll : scroll + visible_rows], indicator]
     max_scroll = max(0, len(body_lines) - 1)
     scroll = max(0, min(current_scroll, max_scroll))
@@ -938,28 +973,36 @@ def _slice_scrollable_body(
     return body_lines[scroll : scroll + 1]
 
 
-def render_interaction_viewport(
-    controller: Any, width: int, height: int, offset: int, *, theme: TuiTheme = DEFAULT_THEME,
-) -> tuple[str, int]:
-    """Keep title, options, and hints visible; scroll overflowing bodies via controller.body_scroll."""
+def _layout_interaction_viewport(
+    controller: Any,
+    width: int,
+    height: int,
+    offset: int,
+    *,
+    theme: TuiTheme,
+    render_items: Callable[[Sequence[Any]], list[Any]],
+    render_option: Callable[[Any], list[Any]],
+    render_full: Callable[[], list[Any]],
+    is_blank: Callable[[Any], bool],
+    empty_line: Any,
+    make_indicator: Callable[[int, int], Any],
+) -> tuple[list[Any], int]:
+    """Shared viewport layout & scrolling engine for both ANSI-string and direct PTK outputs."""
     if controller is None or height <= 0:
-        return "", 0
+        return [], 0
     try:
         header, options, footer = controller.render_sections(theme=theme)
     except TypeError:
         header, options, footer = controller.render_sections()
-    title_lines = _capture_renderables(header[:1], width) if header else []
-    body_lines = _capture_renderables(header[1:], width) if len(header) > 1 else []
+    title_lines = render_items(header[:1]) if header else []
+    body_lines = render_items(header[1:]) if len(header) > 1 else []
     heading = [*title_lines, *body_lines]
-    hints = _capture_renderables(footer, width)
+    hints = render_items(footer)
     if not options:
-        full = render_interaction(controller, width, theme=theme)
-        full_lines = full.splitlines()
+        full_lines = render_full()
         if len(full_lines) <= height:
             _update_body_scroll_state(controller, 0, 0, height)
-            return full, 0
-        # Pin the keyboard hint (plus active validation error / custom prompt) at the bottom,
-        # and make the middle body (including credential purpose & storage notice) scrollable.
+            return full_lines, 0
         pinned_items = [footer[-1]] if footer else []
         extra_footer_items = list(footer[:-1]) if len(footer) > 1 else []
         if getattr(controller, "custom_entry", False) and extra_footer_items:
@@ -972,38 +1015,39 @@ def render_interaction_viewport(
                 extra_footer_items.pop()
             if extra_footer_items:
                 pinned_items.insert(0, extra_footer_items.pop())
-        pinned_hints = _capture_renderables(pinned_items, width)
+        pinned_hints = render_items(pinned_items)
         hint_budget = max(0, height - (1 if title_lines and height >= 3 else 0) - (1 if height >= 3 else 0))
         if len(pinned_hints) > hint_budget:
             pinned_hints = pinned_hints[-hint_budget:] if hint_budget else []
         title_take = title_lines[: max(1 if title_lines and height >= 2 else 0, height - len(pinned_hints))]
         if len(title_take) + len(pinned_hints) > height:
             title_take = title_take[: max(0, height - len(pinned_hints))]
-        scroll_body = _strip_outer_blank_lines(body_lines)
-        notice_lines = _strip_outer_blank_lines(_capture_renderables(extra_footer_items, width))
+        scroll_body = _strip_outer_blank_lines(body_lines, is_blank=is_blank)
+        notice_lines = _strip_outer_blank_lines(render_items(extra_footer_items), is_blank=is_blank)
         if notice_lines:
             if scroll_body:
-                scroll_body = [*scroll_body, "", *notice_lines]
+                scroll_body = [*scroll_body, empty_line, *notice_lines]
             else:
                 scroll_body = notice_lines
         body_room = max(0, height - len(title_take) - len(pinned_hints))
-        shown_body = _slice_scrollable_body(controller, scroll_body, body_room, width, theme=theme)
+        shown_body = _slice_scrollable_body(
+            controller, scroll_body, body_room, width, theme=theme, make_indicator=make_indicator,
+        )
         visible = [*title_take, *shown_body, *pinned_hints]
-        return "\n".join(visible[:height]), 0
+        return visible[:height], 0
 
-    rows = [_capture(option, width).splitlines() for option in options]
+    rows = [render_option(option) for option in options]
     option_rows = [line for option in rows for line in option]
     if len(heading) + len(option_rows) + len(hints) <= height:
         _update_body_scroll_state(controller, 0, 0, max(1, len(body_lines)))
-        return "\n".join([*heading, *option_rows, *hints][:height]), 0
+        return [*heading, *option_rows, *hints][:height], 0
 
-    # Drop decorative blank spacers first on tight terminals so content, options, and hints stay visible.
-    while body_lines and not body_lines[-1].strip():
+    while body_lines and is_blank(body_lines[-1]):
         body_lines = body_lines[:-1]
-    while hints and not hints[0].strip():
+    while hints and is_blank(hints[0]):
         hints = hints[1:]
     if len(title_lines) + len(body_lines) + len(option_rows) + len(hints) > height:
-        while body_lines and not body_lines[0].strip():
+        while body_lines and is_blank(body_lines[0]):
             body_lines = body_lines[1:]
     heading_min = min(len(title_lines), 1) if title_lines and height >= 3 else 0
     hint_height = min(len(hints), max(0, height - heading_min - 1))
@@ -1026,12 +1070,65 @@ def render_interaction_viewport(
     else:
         title_take = title_lines[:heading_height]
         body_room = max(0, heading_height - len(title_take))
-        shown_body = _slice_scrollable_body(controller, body_lines, body_room, width, theme=theme)
+        shown_body = _slice_scrollable_body(
+            controller, body_lines, body_room, width, theme=theme, make_indicator=make_indicator,
+        )
         visible_heading = [*title_take, *shown_body]
 
     shown_hints = hints[-hint_height:] if hint_height else []
     visible = [*visible_heading, *option_rows[offset : offset + list_height], *shown_hints]
-    return "\n".join(visible[:height]), offset
+    return visible[:height], offset
+
+
+def render_interaction_viewport(
+    controller: Any, width: int, height: int, offset: int, *, theme: TuiTheme = DEFAULT_THEME,
+) -> tuple[str, int]:
+    """Keep title, options, and hints visible; scroll overflowing bodies via controller.body_scroll."""
+    lines, new_offset = _layout_interaction_viewport(
+        controller,
+        width,
+        height,
+        offset,
+        theme=theme,
+        render_items=lambda items: _capture_renderables(items, width),
+        render_option=lambda option: _capture(option, width).splitlines(),
+        render_full=lambda: render_interaction(controller, width, theme=theme).splitlines(),
+        is_blank=_is_blank_str,
+        empty_line="",
+        make_indicator=lambda above, below: _body_scroll_indicator(above, below, width, theme=theme),
+    )
+    return "\n".join(lines), new_offset
+
+
+def render_interaction_viewport_lines(
+    controller: Any, width: int, height: int, offset: int, *, theme: TuiTheme = DEFAULT_THEME,
+) -> tuple[list[StyleAndTextTuples], int]:
+    """Direct Rich -> prompt_toolkit line renderer for `_InteractionControl` (zero ANSI roundtrip)."""
+    def _render_full_ptk() -> list[StyleAndTextTuples]:
+        try:
+            renderable = controller.render(theme=theme)
+        except TypeError:
+            renderable = controller.render()
+        unit = render_rich_unit(renderable, width)
+        return [list(unit.get_line(i)) for i in range(unit.line_count)]
+
+    def _render_option_ptk(option: Any) -> list[StyleAndTextTuples]:
+        unit = render_rich_unit(option, width)
+        return [list(unit.get_line(i)) for i in range(unit.line_count)]
+
+    return _layout_interaction_viewport(
+        controller,
+        width,
+        height,
+        offset,
+        theme=theme,
+        render_items=lambda items: _render_renderables_ptk(items, width),
+        render_option=_render_option_ptk,
+        render_full=_render_full_ptk,
+        is_blank=_is_blank_ptk,
+        empty_line=[],
+        make_indicator=lambda above, below: _body_scroll_indicator_ptk(above, below, width, theme=theme),
+    )
 
 
 def _diff_row(
@@ -1194,9 +1291,7 @@ class _UserMessagePreview:
             yield Text(hint, style=self.muted_style, no_wrap=True, overflow="ellipsis")
 
 
-def render_queued_messages(messages: list[str], width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
-    if not messages:
-        return ""
+def _queued_messages_renderable(messages: list[str], *, theme: TuiTheme = DEFAULT_THEME) -> Any:
     heading = Text(
         "Messages to be submitted after next tool call (press esc to restore to input, enter twice to interrupt and send immediately)",
         style=to_rich_style(theme.tokens.muted_text),
@@ -1206,7 +1301,19 @@ def render_queued_messages(messages: list[str], width: int, *, theme: TuiTheme =
         lines = message.splitlines() or [""]
         rows.append(Text("  ↳ " + lines[0]))
         rows.extend(Text("    " + line) for line in lines[1:])
-    return _capture(Padding(Group(*rows), (0, 1)), width)
+    return Padding(Group(*rows), (0, 1))
+
+
+def render_queued_messages(messages: list[str], width: int, *, theme: TuiTheme = DEFAULT_THEME) -> str:
+    if not messages:
+        return ""
+    return _capture(_queued_messages_renderable(messages, theme=theme), width)
+
+
+def render_queued_messages_unit(messages: list[str], width: int, *, theme: TuiTheme = DEFAULT_THEME) -> RenderedUnit:
+    if not messages:
+        return RenderedUnit([], 1, ([],))
+    return render_rich_unit(_queued_messages_renderable(messages, theme=theme), width)
 
 
 def _resolve_span_style(span_style: str, theme: TuiTheme) -> str:

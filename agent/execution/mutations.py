@@ -11,6 +11,8 @@ from typing import Any, Literal
 from weakref import WeakValueDictionary
 
 from deepagents.backends.utils import perform_string_replacement, validate_path
+from deepagents.middleware.filesystem import EditFileSchema
+from pydantic import ValidationError
 
 from agent.tools.catalog import FILE_MUTATION_TOOLS
 
@@ -44,6 +46,21 @@ class BatchEditResult:
     outcomes: tuple[EditOpOutcome, ...] = ()
     error: str | None = None
     failed_index: int | None = None
+
+
+def parse_edit_op(args: Any) -> EditOp | None:
+    """Validate `edit` tool arguments against upstream `EditFileSchema` (single source of truth)."""
+    if not isinstance(args, Mapping):
+        return None
+    try:
+        validated = EditFileSchema.model_validate(dict(args))
+    except ValidationError:
+        return None
+    return EditOp(
+        old_string=validated.old_string,
+        new_string=validated.new_string,
+        replace_all=bool(validated.replace_all),
+    )
 
 
 def normalize_edit_path(path: object) -> str | None:

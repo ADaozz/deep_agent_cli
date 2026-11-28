@@ -115,6 +115,8 @@ def create_bindings(
     def newline(event) -> None:  # type: ignore[no-untyped-def]
         if secret_input_active():
             return
+        if self.dialogs.current is not None and not self.dialogs.current.accepts_text:
+            return
         event.current_buffer.insert_text("\n")
 
     @bind("follow_up")
@@ -133,6 +135,8 @@ def create_bindings(
         if secret_input_active():
             sanitized = event.data.replace("\r\n", "").replace("\n", "").replace("\r", "")
             self.secret_buffer.insert_text(sanitized)
+            return
+        if self.dialogs.current is not None and not self.dialogs.current.accepts_text:
             return
         self.attachments_controller._handle_pasted_text(event.data.replace("\r\n", "\n").replace("\r", "\n"))
 
@@ -200,7 +204,7 @@ def create_bindings(
         assert self.dialogs.current
         if self.dialogs.current.current.get("type") == "multi_select" and not self.dialogs.current.accepts_text:
             self.dialogs.current.toggle()
-        else:
+        elif self.dialogs.current.accepts_text or self.dialogs.current.accepts_secret:
             event.current_buffer.insert_text(" ")
 
     @kb.add("tab", filter=interaction_active)
@@ -307,7 +311,7 @@ def create_bindings(
 
     @bind("dequeue")
     def dequeue(event) -> None:  # type: ignore[no-untyped-def]
-        restored = self._restore_queued_to_editor(event.current_buffer)
+        restored = self._restore_queued_to_editor(self.buffer)
         if not restored:
             self.set_status("No queued messages")
             return

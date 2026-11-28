@@ -56,7 +56,7 @@ class ThemeSelection:
             target = raw[len("export"):].strip() or f"{self.current_theme().name}-custom"
             try:
                 path = self.registry.export_theme(self.current_theme(), target)
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 self.state.add_system(str(exc), error=True)
                 self.invalidate()
                 return

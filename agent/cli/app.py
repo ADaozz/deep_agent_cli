@@ -103,7 +103,7 @@ from agent.cli.rendering import (
     TranscriptDocument,
     TranscriptRenderer,
     render_interaction,
-    render_queued_messages,
+    render_queued_messages_unit,
     spinner_frame,
 )
 from agent.cli.session_controller import SessionController
@@ -178,7 +178,8 @@ class CliApplication:
             self.state.usage = runner.latest_usage()
         self.commands = command_table()
         self.command_by_name = {item.name: item for item in self.commands}
-        keymap_path = (config_dir / "keybindings.json") if config_dir else None
+        effective_config_dir = config_dir or (runner.settings.config_dir if runner.settings is not None else None)
+        keymap_path = (effective_config_dir / "keybindings.json") if effective_config_dir else None
         self.keymap = Keymap.load(keymap_path)
         self.dialogs.current: InteractionController | None = None
         self.dialogs.deferred: InteractionController | None = None
@@ -221,7 +222,7 @@ class CliApplication:
         display_limits = runner.settings.ui_display_limits if runner.settings is not None else DEFAULT_UI_DISPLAY_LIMITS
         self._config_theme_default = runner.settings.ui_theme if runner.settings is not None else None
         self._companion_follow_theme = runner.settings.companion.follow_theme if runner.settings is not None else True
-        self.theme_registry = ThemeRegistry(config_dir)
+        self.theme_registry = ThemeRegistry(effective_config_dir)
         self.theme, theme_notices = self.theme_registry.resolve_startup_theme(self._config_theme_default)
         self._ptk_style_cache: tuple[Any, CompanionPalette, Style] | None = None
         self._renderer = TranscriptRenderer(
@@ -236,7 +237,7 @@ class CliApplication:
         if sandbox and sandbox.protected_config_dir:
             protected.append(sandbox.protected_config_dir)
         self.companion = Companion(
-            workspace=self._workspace(), config_dir=config_dir or default_config_dir(),
+            workspace=self._workspace(), config_dir=effective_config_dir or default_config_dir(),
             api_key=runner.prepared.spec.deepseek_api_key,
             protected=protected, secrets=runner.summary_secrets(), profile=self._companion_profile,
             config=runner.settings.companion if runner.settings is not None else None,
@@ -423,8 +424,13 @@ class CliApplication:
             on_select=self.transcript._select_transcript,
             selected_line=self.transcript._selected_transcript_line,
         )
+        select_only_dialog = Condition(
+            lambda: self.dialogs.current is not None
+            and not self.dialogs.current.accepts_text
+            and not self.dialogs.current.accepts_secret
+        )
         self.interaction_control = _InteractionControl(
-            text=self._interaction_text, focusable=False, on_scroll=self.transcript.scroll_transcript,
+            text=self._interaction_text, focusable=select_only_dialog, on_scroll=self.transcript.scroll_transcript,
             on_body_scroll=self._scroll_interaction_body,
             controller=lambda: self.dialogs.current,
             on_select_outside=self.transcript._select_below_transcript,
@@ -438,7 +444,7 @@ class CliApplication:
             text=self._footer_text, focusable=False, on_scroll=self.transcript.scroll_transcript,
             on_select_outside=self.transcript._select_below_transcript,
         )
-        messages_path = config_dir / "working_messages.yaml" if config_dir else None
+        messages_path = effective_config_dir / "working_messages.yaml" if effective_config_dir else None
         self._working_messages = WorkingMessageRotation(load_working_messages(messages_path))
         self.status_control = _ScrollableTextControl(
             text=self._status_text, focusable=False, on_scroll=self.transcript.scroll_transcript,
@@ -714,7 +720,11 @@ class CliApplication:
                 if app.layout.current_control is not self.secret_editor:
                     app.layout.focus(self.secret_editor)
                 return
-            if app.layout.current_control is self.secret_editor:
+            if select_only_dialog():
+                if app.layout.current_control is not self.interaction_control:
+                    app.layout.focus(self.interaction_control)
+                return
+            if app.layout.current_control in (self.secret_editor, self.interaction_control):
                 app.layout.focus(self.editor_control)
             if app.layout.current_control is self.lain_editor and not available():
                 app.layout.focus(self.editor_control)
@@ -780,9 +790,12 @@ class CliApplication:
         if hasattr(self._companion_panel, "chat_rows"):
             self._companion_panel.chat_rows.invalidate_theme()
         if persist:
-            self.theme_registry.save_persisted_theme_name(
-                resolved.name, config_default=self._config_theme_default,
-            )
+            try:
+                self.theme_registry.save_persisted_theme_name(
+                    resolved.name, config_default=self._config_theme_default,
+                )
+            except OSError as exc:
+                self.state.add_system(f"Could not save theme preference: {exc}", error=True)
         self.application.invalidate()
         return resolved
 
@@ -959,7 +972,7 @@ class CliApplication:
         if self._status_notice == previous:
             previous = self._status_before_notice
         if previous == "Reading clipboard…" or (
-            self.dialogs.current is None and previous.startswith(("Select ", "Type ALLOW", "Reviewing diff"))
+            self.dialogs.current is None and self._status_is_panel_hint
         ):
             previous = "Working…  Esc to cancel" if self.state.running else "Ready"
         if self._status_notice_handle is not None:
@@ -1013,10 +1026,14 @@ class CliApplication:
             ("Enter", "Submit"),
             ("Ctrl+J", "Insert a newline"),
             ("Alt+Enter", "Queue a follow-up"),
-            ("Esc", "Cancel or restore queued input"),
-            ("PgUp / PgDn", "Scroll the transcript"),
+            ("Tab", "Accept completion or open subcommand completions"),
+            ("Shift+Tab", "Step back in multi-step interactions"),
+            ("Esc", "Cancel, close completion/dialog, or restore queued input"),
+            ("PgUp / PgDn", "Scroll transcript, overflowing panel, or queue"),
+            ("Ctrl+Home / End", "Jump to top or bottom of transcript"),
             ("← / →", "Jump between turns with empty input"),
-            ("↑ / ↓", "Move the cursor by display row while editing"),
+            ("↑ / ↓", "Navigate completions/options or move cursor by display row"),
+            ("Ctrl+→ / Ctrl+←", "Switch focus to / from Lain Companion"),
             ("Ctrl+P / Alt+P", "Select the next or previous model"),
             ("Alt+Up", "Restore queued input"),
             ("Ctrl+O", "Expand tool output"),
@@ -1404,16 +1421,12 @@ class CliApplication:
         self.companion.sync_session()
         self.lain_buffer.reset()
         self.detach_process_input(announce=False, drop_pending=True)
+        self.interaction_flow.dismiss_current_dialog(clear_deferred=True)
         self._clear_secret_buffer()
         self._secret_draft = {}
+        self._mcp_draft = {}
         self.skills._clear_skill_draft()
         self.transcript.clear_transcript_selection()
-        if self.dialogs.current is not None:
-            self.dialogs.current.clear_secrets()
-        if self.dialogs.deferred is not None:
-            self.dialogs.deferred.clear_secrets()
-        self.dialogs.current = None
-        self.dialogs.deferred = None
         self._interaction_height_cache = None
         self.slash_completer.accepted_text = None
         self.slash_completer.subcommand_command = None
@@ -1576,7 +1589,12 @@ class CliApplication:
         self.detach_process_input(announce=False, drop_pending=True)
         self._clear_secret_buffer()
         self._secret_draft = {}
+        self._mcp_draft = {}
         if self.dialogs.current is not None:
+            if self.dialogs.current.source == "runtime_auth" and callable(self.dialogs.current.auth_callback):
+                callback = self.dialogs.current.auth_callback
+                self.dialogs.current.auth_callback = None
+                callback(None)
             self.dialogs.current.clear_secrets()
         if self.dialogs.deferred is not None:
             self.dialogs.deferred.clear_secrets()
@@ -1688,8 +1706,16 @@ class CliApplication:
     def _queue_text(self) -> FormattedText:
         key = (tuple(self.runner.control.pending_message_texts()), self._width(), self.theme.key)
         if self._queue_preview_cache is None or self._queue_preview_cache[0] != key:
-            text = render_queued_messages(list(key[0]), key[1], theme=self.theme) if key[0] else ""
-            self._queue_preview_cache = (key, to_formatted_text(ANSI(text)), text.count("\n") + 1)
+            if key[0]:
+                unit = render_queued_messages_unit(list(key[0]), key[1], theme=self.theme)
+                fragments: list[tuple[str, str]] = []
+                for idx in range(unit.line_count):
+                    if idx:
+                        fragments.append(("", "\n"))
+                    fragments.extend(unit.get_line(idx))
+                self._queue_preview_cache = (key, FormattedText(fragments), unit.line_count)
+            else:
+                self._queue_preview_cache = (key, FormattedText([]), 1)
             self._queue_scroll = 0
         return self._queue_preview_cache[1]
 

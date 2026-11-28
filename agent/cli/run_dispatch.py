@@ -170,6 +170,12 @@ class RunDispatch:
                 self.interaction_flow()._finish_interaction()
             self.invalidate()
             return
+        if self.dialogs.current is not None and not self.dialogs.current.accepts_text:
+            complete = self.dialogs.current.accept("")
+            if complete:
+                self.interaction_flow()._finish_interaction()
+            self.invalidate()
+            return
         displayed = self.buffer.text.strip()
         if self.drafts.skill.has_invalid_marker(displayed):
             self.state.add_system("A skill marker was edited. Restore it or remove it before submitting.", error=True)

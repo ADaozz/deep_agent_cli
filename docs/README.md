@@ -20,7 +20,7 @@
 | 文档 | 内容摘要 |
 |---|---|
 | [配置参考](configuration.md) | `config.yaml` 完整结构、多来源模型与推理强度、沙箱挂载、UI 配置、`keybindings.json`、工作提示语与环境变量 |
-| [终端交互指南](tui.md) | 启动参数、全部 18 个斜杠命令、快捷键、运行中介入队列、交互式面板、`/stdin` 接管、Skills、图片粘贴与会话恢复 |
+| [终端交互指南](tui.md) | 启动参数、全部 19 个斜杠命令、快捷键、运行中介入队列、交互式面板、`/stdin` 接管、Skills、图片粘贴与会话恢复 |
 | [Lain Companion](companion.md) | 本地资源/Git/服务采样、Tool Health 60 次窗口热力图、本地 GIF 表情状态、Talk To Lain 只读对话与渲染器对比 |
 | [MCP 集成](mcp.md) | `~/.deep-agent/mcp.json` 配置、全局开关、stdio 与 Streamable HTTP、Bearer/OAuth 认证、`/mcp` 命令与宿主运行边界 |
 

@@ -289,3 +289,211 @@ def test_live_theme_switch_on_long_session_stays_o_viewport() -> None:
         for style, _ in doc2.get_line(row)
     ]
     assert any("#f6c177" in style.lower() for style in bottom_styles)
+
+
+def test_theme_registry_refuses_symlinks_oversized_files_and_silent_export_overwrite(tmp_path: Path) -> None:
+    import stat
+
+    themes_dir = tmp_path / "themes"
+    themes_dir.mkdir()
+    outside = tmp_path / "outside.yaml"
+    outside.write_text("name: evil\npalette:\n  accent: '#ff0000'\n", encoding="utf-8")
+    (themes_dir / "link.yaml").symlink_to(outside)
+    (themes_dir / "huge.yaml").write_text("name: huge\n# " + ("x" * (300 * 1024)), encoding="utf-8")
+
+    registry = ThemeRegistry(tmp_path)
+    assert "evil" not in registry.names()
+    assert "huge" not in registry.names()
+    assert any("symlink" in w.lower() for w in registry.warnings)
+    assert any("limit" in w.lower() for w in registry.warnings)
+
+    # Export writes with 0600 and refuses silent overwrite.
+    exported = registry.export_theme(LAIN_VIOLET_THEME, "safe-copy")
+    assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+    with pytest.raises(FileExistsError):
+        registry.export_theme(LAIN_VIOLET_THEME, "safe-copy")
+
+    # Symlinked ui_state.json is ignored on read and rejected on save.
+    state_target = tmp_path / "real_state.json"
+    state_target.write_text(json.dumps({"theme": "tokyo-night"}), encoding="utf-8")
+    (tmp_path / "ui_state.json").symlink_to(state_target)
+    assert registry.load_persisted_theme_name() is None
+    with pytest.raises(OSError):
+        registry.save_persisted_theme_name("classic")
+
+
+def test_theme_preview_reverts_on_reopen_or_reset_and_select_dialog_isolates_buffer(tmp_path: Path) -> None:
+    from prompt_toolkit.keys import Keys
+    from agent.cli.interactions import InteractionController
+    from agent.runtime.contracts import RunResult
+
+    async def driver() -> None:
+        config_dir = tmp_path / "cfg"
+        config_dir.mkdir()
+        runner = AgentRunner(
+            model=scripted_model([
+                AIMessage(content="", tool_calls=[{"id": "t1", "name": "edit", "args": {"file_path": "/a.py", "old_string": "x", "new_string": "y"}}]),
+                AIMessage(content="done"),
+            ]),
+            backend=StateBackend(),
+            settings=Settings(config_dir=config_dir),
+        )
+        with create_pipe_input() as pipe:
+            # Even without explicit config_dir arg, CliApplication inherits Settings.config_dir.
+            app = CliApplication(runner, input=pipe, output=DummyOutput())
+            assert app.theme_registry.config_dir == config_dir.resolve()
+
+            # Existing editor draft must stay intact while a select-only dialog (/theme) is open.
+            app.buffer.text = "keep my draft"
+            app.theme_selection.handle_command("")
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "theme"
+
+            # before_render shifts focus from editor_control to interaction_control (non-buffer).
+            app.application.before_render.fire()
+            assert app.application.layout.current_control is app.interaction_control
+
+            # Live preview moves to classic.
+            app.dialogs.current.move(1)
+            assert app.theme.name == "classic"
+
+            # Space, Ctrl+J, and bracketed paste during select-only dialog do NOT mutate app.buffer.
+            class _Ev:
+                def __init__(self, data: str = "") -> None:
+                    self.data = data
+                    self.current_buffer = app.buffer
+
+            space_b = next(b for b in app.bindings.bindings if b.keys == (" ",))
+            paste_b = next(b for b in app.bindings.bindings if b.keys == (Keys.BracketedPaste,))
+            nl_b = next(b for b in app.bindings.bindings if b.keys == ("c-j",))
+            space_b.handler(_Ev())
+            nl_b.handler(_Ev())
+            paste_b.handler(_Ev("stray pasted text"))
+            assert app.buffer.text == "keep my draft"
+            assert not app.drafts.pasted.has_blocks
+
+            # Async waiting_human / paused result must NOT hijack open /theme dialog.
+            app.run_events._handle_result(RunResult(status="waiting_human"))
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "theme"
+            assert app.state.status == "Input still pending · F2 to decide"
+
+            # reset_session_view reverts live preview cleanly back to lain-violet and restores editor focus.
+            app.reset_session_view()
+            assert app.dialogs.current is None
+            assert app.theme.name == "lain-violet"
+            app.application.before_render.fire()
+            assert app.application.layout.current_control is app.editor_control
+
+            # Reopen /theme, preview tokyo-night, then press F2 with a real pending approval -> preview reverts!
+            waiting = runner.invoke("edit a.py")
+            assert waiting.status == "waiting_confirmation"
+            app.theme_selection.handle_command("")
+            app.dialogs.current.move(2)
+            assert app.theme.name == "tokyo-night"
+            assert app.interaction_flow._reopen_pending_interaction() is True
+            assert app.theme.name == "lain-violet"
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "approval"
+
+            # Confirming a select-only dialog (/theme) does not wipe or pollute buffer history.
+            app.interaction_flow._finish_interaction(cancelled=True)
+            app.buffer.text = "keep my draft"
+            history_before = list(app.buffer.history.get_strings())
+            app.theme_selection.handle_command("")
+            app.dialogs.current.move(1)
+            app.run_dispatch._submit_buffer("steer")
+            assert app.dialogs.current is None
+            assert app.theme.name == "classic"
+            assert app.buffer.text == "keep my draft"
+            assert list(app.buffer.history.get_strings()) == history_before
+
+            # /theme export duplicate name surfaces clean error instead of raising.
+            app.theme_selection.handle_command("export dup-theme")
+            app.theme_selection.handle_command("export dup-theme")
+            assert app.state.blocks[-1].is_error
+            assert "already exists" in app.state.blocks[-1].content
+
+            runner.close()
+
+    asyncio.run(driver())
+
+
+def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None:
+    from agent.cli.interactions import InteractionController
+    from agent.cli.rendering import (
+        render_interaction_viewport,
+        render_interaction_viewport_lines,
+        render_queued_messages,
+        render_queued_messages_unit,
+    )
+    from agent.companion.panel import Rows, build_panel
+    from agent.companion.theme import MUTED
+
+    # Rows exception fallback uses dynamic muted palette instead of hardcoded constant.
+    def boom(_w, _h):
+        raise RuntimeError("broken")
+
+    rows = Rows(boom, muted=lambda: TOKYO_NIGHT_THEME.companion.muted)
+    content = rows.create_content(40, 2)
+    assert content.get_line(0) == [(TOKYO_NIGHT_THEME.companion.muted, "Unavailable")]
+
+    # Companion portrait_frame maps MUTED ("Animation unavailable") to active theme muted color.
+    class _FakeCompanion:
+        behavior = "idle"
+        frame = [(MUTED, "Animation unavailable")]
+        metrics = (None, None, None, None)
+        services = ()
+        logs = ()
+        log_sequence = 0
+        session_generation = 0
+        anchor = None
+        timezone = timezone.utc
+
+        def geometry(self):
+            return (36, 10)
+
+        def chat_preview(self):
+            return None
+
+    class _FakeChart:
+        def draw(self, w, h):
+            return [[("", "")]]
+
+    class _FakeGit:
+        available = False
+        error = False
+
+        def label(self):
+            return ""
+
+    from prompt_toolkit.layout.controls import BufferControl
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.layout import Window
+
+    panel = build_panel(
+        _FakeCompanion(),
+        lambda: _FakeGit(),
+        _FakeChart(),
+        Window(BufferControl(Buffer()), height=1),
+        footer_rows=2,
+        theme_provider=lambda: TOKYO_NIGHT_THEME.companion,
+    )
+    # Portrait window is child index 2 inside content (index 1 of outer VSplit).
+    portrait_ctrl = panel.children[1].children[2].content
+    rendered_portrait = portrait_ctrl.text()
+    assert rendered_portrait == [(TOKYO_NIGHT_THEME.companion.muted, "Animation unavailable")]
+
+    # Direct PTK renderers match ANSI renderers line-for-line.
+    ctrl = InteractionController.approval([
+        {"toolCallId": "1", "name": "execute", "args": {"command": "echo hi\n" * 12}},
+    ])
+    ansi_str, off1 = render_interaction_viewport(ctrl, 60, 10, 0, theme=LAIN_VIOLET_THEME)
+    ptk_lines, off2 = render_interaction_viewport_lines(ctrl, 60, 10, 0, theme=LAIN_VIOLET_THEME)
+    assert off1 == off2
+    assert [plain(line) for line in ansi_str.splitlines()] == [
+        "".join(text for _, text in row) for row in ptk_lines
+    ]
+
+    q_ansi = render_queued_messages(["first task", "second\nmultiline"], 60, theme=TOKYO_NIGHT_THEME)
+    q_unit = render_queued_messages_unit(["first task", "second\nmultiline"], 60, theme=TOKYO_NIGHT_THEME)
+    assert [plain(line) for line in q_ansi.splitlines()] == [
+        "".join(text for _, text in q_unit.get_line(i)) for i in range(q_unit.line_count)
+    ]

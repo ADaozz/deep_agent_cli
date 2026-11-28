@@ -216,8 +216,7 @@ class SessionController:
             return
         self._wait_target = target_id
         self._wait_cancelled = False
-        self.dialogs.current = None
-        self.dialogs.deferred = None
+        self.interaction_flow().dismiss_current_dialog(clear_deferred=True)
         self.state.add_system(
             f"Session {target_id[:8]} is open in another window; waiting for it to be released."
         )

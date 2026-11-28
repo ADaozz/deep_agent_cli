@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from agent.companion import STATES
 from agent.companion.config import CompanionConfig
+from agent.companion.theme import MUTED
 from agent.companion.diagnostic_io import QueryBudget
 from agent.companion.timeline import (
     Timeline,
@@ -801,7 +802,7 @@ class Companion:
                         continue
                     if self._advance_behavior():
                         continue
-                    self.frame = [("#777777", "Animation unavailable")]
+                    self.frame = [(MUTED, "Animation unavailable")]
                     self.invalidate()
                     delay = 1
             await asyncio.sleep(max(0.04, delay))

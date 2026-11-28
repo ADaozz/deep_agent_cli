@@ -318,6 +318,38 @@ class InteractionFlow:
             self.drafts.skill = SkillDraft()
             self.buffer.reset()
 
+    def dismiss_current_dialog(self, *, clear_deferred: bool = False) -> None:
+        """Close any active dialog cleanly (revert theme preview, wipe secrets/drafts, unblock auth)."""
+        current = self.dialogs.current
+        if current is not None:
+            if current.kind == "theme" and self.theme_selection is not None:
+                self.theme_selection().finish_interaction(current, cancelled=True)
+            elif current.kind.startswith("secret_"):
+                if self.finish_secrets is not None:
+                    self.finish_secrets(current, cancelled=True)
+                else:
+                    current.clear_secrets()
+                    self._clear_secret_buffer()
+                    self.dialogs.current = None
+            elif current.kind.startswith("mcp_"):
+                self.finish_mcp(current, cancelled=True)
+            elif current.kind == "skill":
+                self.skills().finish_interaction(current, cancelled=True)
+            elif current.source == "runtime_auth":
+                callback = current.auth_callback
+                current.clear_secrets()
+                self._clear_secret_buffer()
+                self.dialogs.current = None
+                if callable(callback):
+                    callback(None)
+            else:
+                current.clear_secrets()
+                self._clear_secret_buffer()
+                self.dialogs.current = None
+        if clear_deferred and self.dialogs.deferred is not None:
+            self.dialogs.deferred.clear_secrets()
+            self.dialogs.deferred = None
+
     def _reopen_pending_interaction(self, *, notify_missing: bool = True) -> bool:
         try:
             interrupt = self.runner.current_interrupt()
@@ -331,12 +363,14 @@ class InteractionFlow:
                 self.set_status("No pending interaction")
             return False
         if interrupt.kind is InterruptKind.RUNTIME_CONFIG_BOUNDARY:
+            self.dismiss_current_dialog()
             self.state.add_system("Completing a pending runtime config switch before the next model call.")
             self.run_dispatch()._start_run("", resume_call=partial(
                 self.runner.resume_runtime_config, on_event=self._on_event_thread,
             ))
             return True
         if interrupt.kind is InterruptKind.WAITING_CONFIRMATION:
+            self.dismiss_current_dialog()
             if self.dialogs.current is None and self.dialogs.deferred is None and self.dialogs.approval_draft is None:
                 self.dialogs.approval_draft = (self.buffer.document, self.drafts.pasted, self.drafts.skill)
                 self.drafts.pasted = PastedContentDraft()
@@ -350,6 +384,7 @@ class InteractionFlow:
             )
             self.set_status("Waiting for input", transient=False)
         elif interrupt.kind is InterruptKind.WAITING_HUMAN:
+            self.dismiss_current_dialog()
             self._save_editor_draft_if_present()
             self.dialogs.current = InteractionController.human(
                 interrupt.payload,
@@ -357,6 +392,7 @@ class InteractionFlow:
             )
             self.set_status("Waiting for input", transient=False)
         elif interrupt.kind is InterruptKind.PAUSED:
+            self.dismiss_current_dialog()
             self.dialogs.current = InteractionController.pause()
             self.set_status("Paused", transient=False)
         else:

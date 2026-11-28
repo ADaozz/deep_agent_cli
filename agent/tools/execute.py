@@ -22,9 +22,9 @@ _SYNC_COMMON = (
     "Files persist across calls, but running processes do not survive sandbox restarts. "
     "In restricted mode system directories are read-only. In full-access mode the real filesystem is writable, "
     "except the agent install and configuration directories. "
-    "Networked and offline commands run in separate sandboxes that share the workspace ({workspace_root}) "
-    "and declared extra mounts. Commands that depend on each other's /tmp files or running processes "
-    "must use the same network value."
+    "Networked and offline commands run in separate sandboxes that share the workspace ({workspace_root}), "
+    "/tmp, /home, and declared extra mounts, but have separate PID and network namespaces. "
+    "Commands that depend on each other's running processes must use the same network value."
 )
 _INTERACTIVE_GUIDANCE = (
     " Use yield_time for long-running or interactive commands. "

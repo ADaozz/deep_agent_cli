@@ -765,3 +765,106 @@ def test_cli_app_runtime_auth_callback_and_secrets_command(tmp_path: Path) -> No
         asyncio.run(scenario())
     finally:
         runner.close()
+
+
+def test_valid_secret_name_matches_validate_secret_name_and_atomic_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import stat
+    from agent.secrets.store import valid_secret_name, validate_secret_name
+
+    # valid_secret_name must reject LC_* just like validate_secret_name.
+    for bad in ("LC_ALL", "LC_CTYPE", "LC_MESSAGES", "PATH", "LD_PRELOAD"):
+        assert valid_secret_name(bad) is False
+        with pytest.raises(ValueError):
+            validate_secret_name(bad)
+
+    store = SecretStore(tmp_path)
+    store.set_secret("FIRST_KEY", "orig-value", scope="host", storage="persistent")
+
+    # Symlinked entry must be refused during overwrite snapshot in set_secrets_atomic.
+    decoy = tmp_path / "decoy.enc"
+    decoy.write_bytes(b"decoy")
+    link_entry = store.entries_dir / "LINK_KEY.enc"
+    link_entry.symlink_to(decoy)
+    with pytest.raises(OSError, match="symlink"):
+        store.set_secrets_atomic(
+            [("LINK_KEY", "new-val", "host", "persistent", ())],
+            overwrite=True,
+        )
+    link_entry.unlink()
+
+    # Failure on second persistent entry atomically rolls back FIRST_KEY with 0600 mode.
+    real_write = store._write_persistent_locked
+    calls = 0
+
+    def fail_on_second(record, fernet=None):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("simulated disk full")
+        return real_write(record, fernet)
+
+    monkeypatch.setattr(store, "_write_persistent_locked", fail_on_second)
+    with pytest.raises(OSError, match="simulated disk full"):
+        store.set_secrets_atomic(
+            [
+                ("FIRST_KEY", "updated-value", "host", "persistent", ()),
+                ("SECOND_KEY", "second-value", "host", "persistent", ()),
+            ],
+            overwrite=True,
+        )
+    resolved = store.resolve_secret("FIRST_KEY", scope="host", consumer=None)
+    assert resolved is not None and resolved.value == "orig-value"
+    assert stat.S_IMODE((store.entries_dir / "FIRST_KEY.enc").stat().st_mode) == 0o600
+    assert store.resolve_secret("SECOND_KEY", scope="host", consumer=None) is None
+
+
+def test_f2_reopen_interrupt_clears_active_secret_dialog_and_buffer(tmp_path: Path) -> None:
+    from deepagents.backends import StateBackend
+    from langchain_core.messages import AIMessage
+    from prompt_toolkit.input.defaults import create_pipe_input
+    from prompt_toolkit.output import DummyOutput
+    from agent.bootstrap.config import Settings
+    from agent.cli.app import CliApplication
+    from agent.cli.secrets_ui import handle_secrets_command
+    from agent.runtime.runner import AgentRunner
+    from tests.conftest import scripted_model
+
+    runner = AgentRunner(
+        model=scripted_model([
+            AIMessage(content="", tool_calls=[{"id": "e1", "name": "edit", "args": {"file_path": "/a.py", "old_string": "x", "new_string": "y"}}]),
+            AIMessage(content="done"),
+        ]),
+        backend=StateBackend(),
+        settings=Settings(config_dir=tmp_path),
+    )
+
+    async def scenario() -> None:
+        waiting = runner.invoke("edit a.py")
+        assert waiting.status == "waiting_confirmation"
+        with create_pipe_input() as pipe:
+            app = CliApplication(runner, input=pipe, output=DummyOutput(), config_dir=tmp_path)
+            await handle_secrets_command(app, "set API_SECRET")
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "secret_scope"
+            # Advance to secret_value step
+            app.dialogs.current.accept("")
+            app.interaction_flow._finish_interaction()
+            app.dialogs.current.accept("")
+            app.interaction_flow._finish_interaction()
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "secret_value"
+            secret_dialog = app.dialogs.current
+            secret_dialog._secret_values["value"] = "super-sensitive-token"
+            app.secret_buffer.text = "in-progress-typing"
+
+            # F2 reopens pending approval: old secret dialog values, secret_buffer, and _secret_draft must be wiped!
+            assert app.interaction_flow._reopen_pending_interaction() is True
+            assert app.dialogs.current is not None and app.dialogs.current.kind == "approval"
+            assert secret_dialog._secret_values == {}
+            assert app.secret_buffer.text == ""
+            assert app._secret_draft == {}
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        runner.close()

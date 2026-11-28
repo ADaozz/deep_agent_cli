@@ -40,7 +40,7 @@ from agent.middleware.steering import SteeringMiddleware
 from agent.middleware.tool_arg_hints import ToolArgHintMiddleware
 from agent.middleware.edit_batch import EditBatchCoordinator, EditBatchPlanMiddleware
 from agent.middleware.write_operation import WriteOperationMiddleware
-from agent.middleware.workspace_filesystem import WorkspaceFilesystemMiddleware
+from agent.middleware.workspace_filesystem import EditBatchExecuteMiddleware, WorkspaceFilesystemMiddleware
 from agent.runtime.permissions import (
     AUTO_FALLBACK_REASON,
     PermissionMode,
@@ -394,6 +394,13 @@ def build_agent(
         is_eligible=(auto_guard.is_call_approved_for_batch if auto_guard is not None else None),
         is_cancelled=lambda: run_controller.cancel_requested,
     )
+    if auto_guard is not None:
+        auto_guard.set_edit_coordinator(edit_coordinator)
+    workspace_fs_middleware = WorkspaceFilesystemMiddleware(
+        backend=fs_backend,
+        tools=filesystem_tools,
+        edit_coordinator=edit_coordinator,
+    )
     try:
         graph = create_deep_agent(
             model=model,
@@ -410,15 +417,12 @@ def build_agent(
                 UsageIdentityMiddleware(),
                 SteeringMiddleware(run_controller),
                 ToolCancelMiddleware(run_controller, is_committed=edit_coordinator.has_committed),
+                EditBatchExecuteMiddleware(workspace_fs_middleware),
                 ToolArgHintMiddleware(),
                 WriteOperationMiddleware(fs_backend),
                 AttachmentMaterializationMiddleware(),
                 PayloadRecoveryMiddleware(),
-                WorkspaceFilesystemMiddleware(
-                    backend=fs_backend,
-                    tools=filesystem_tools,
-                    edit_coordinator=edit_coordinator,
-                ),
+                workspace_fs_middleware,
                 *([SkillsMiddleware(
                     backend=fs_backend, sources=skill_sources,
                     system_prompt=SKILLS_SYSTEM_PROMPT.replace("read_file", "read"),

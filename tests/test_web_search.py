@@ -288,8 +288,10 @@ def test_web_search_tui_collapses_to_result_count() -> None:
         ]},
         status="completed",
     )
-    collapsed = _capture(_tool(block, False), 100)
-    expanded = _capture(_tool(block, True), 100)
+    from tests.cli_support import plain
+
+    collapsed = plain(_capture(_tool(block, False), 100))
+    expanded = plain(_capture(_tool(block, True), 100))
     assert 'Searched Web "python release"' in collapsed
     assert "… 2 results · Ctrl+O to expand" in collapsed
     assert "https://example.com/first" not in collapsed
@@ -297,6 +299,8 @@ def test_web_search_tui_collapses_to_result_count() -> None:
 
 
 def test_web_search_preview_uses_artifact() -> None:
+    from tests.cli_support import plain
+
     block = ToolBlock(
         tool_call_id="call-2", name="web_search", arguments={"query": "deepagents"},
         output="Web search results for: deepagents\n5 results\n\n1. Deep Agents\n   URL: https://example.com/a",
@@ -314,7 +318,7 @@ def test_web_search_preview_uses_artifact() -> None:
         },
         status="completed",
     )
-    collapsed = _capture(_tool(block, False), 100)
+    collapsed = plain(_capture(_tool(block, False), 100))
     assert 'Searched Web "deepagents"' in collapsed
     assert "5 results" in collapsed
     assert "0.42" in collapsed

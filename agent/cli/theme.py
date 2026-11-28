@@ -19,6 +19,8 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
+import tempfile
 from typing import Any, Literal, Mapping
 
 from prompt_toolkit.styles import Style as PtkStyle
@@ -57,6 +59,7 @@ AppearanceMode = Literal["dark", "light", "ansi"]
 
 UI_STATE_FILENAME = "ui_state.json"
 THEMES_DIRNAME = "themes"
+_MAX_THEME_FILE_BYTES = 256 * 1024
 
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -1365,8 +1368,56 @@ def _merge_theme(
     )
 
 
+def _read_regular_text(path: Path, *, max_bytes: int = _MAX_THEME_FILE_BYTES) -> str:
+    """Read a bounded UTF-8 regular file without following symlinks."""
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked file: {path.name}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"Refusing non-regular file: {path.name}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds {max_bytes} byte limit: {path.name}")
+        raw = handle.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"File exceeds {max_bytes} byte limit: {path.name}")
+    return raw.decode("utf-8")
+
+
+def _atomic_write_text(path: Path, text: str, *, mode: int = 0o600) -> None:
+    """Atomically write a UTF-8 file using mkstemp + fchmod + fsync + replace; refuses symlinks."""
+    if path.parent.is_symlink():
+        raise OSError(f"Refusing symlinked directory: {path.parent}")
+    if path.is_symlink():
+        raise OSError(f"Refusing symlinked target file: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_path = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            try:
+                os.fchmod(handle.fileno(), mode)
+            except OSError:
+                pass
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp_path, path)
+        try:
+            os.chmod(path, mode)
+        except OSError:
+            pass
+    except BaseException:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _read_template_file(path: Path) -> Mapping[str, Any]:
-    text = path.read_text(encoding="utf-8")
+    text = _read_regular_text(path)
     if path.suffix.lower() == ".json":
         parsed = json.loads(text)
     else:
@@ -1428,13 +1479,18 @@ class ThemeRegistry:
         }
         self.warnings = []
         directory = self.themes_dir
-        if directory is None or not directory.is_dir():
+        if directory is None:
+            return self.warnings
+        if directory.is_symlink():
+            self.warnings.append(f"Skipped themes directory {directory}: refusing symlinked directory")
+            return self.warnings
+        if not directory.is_dir():
             return self.warnings
 
         raw_entries: dict[str, tuple[Path, Mapping[str, Any]]] = {}
         files = sorted(
             path for path in directory.iterdir()
-            if path.is_file() and path.suffix.lower() in {".yaml", ".yml", ".json"}
+            if (path.is_symlink() or path.is_file()) and path.suffix.lower() in {".yaml", ".yml", ".json"}
         )
         for path in files:
             try:
@@ -1488,17 +1544,24 @@ class ThemeRegistry:
 
         return self.warnings
 
-    def export_theme(self, source_theme: TuiTheme, target_name: str) -> Path:
+    def export_theme(self, source_theme: TuiTheme, target_name: str, *, overwrite: bool = False) -> Path:
         """Write a customizable YAML template to ``<config_dir>/themes/<target_name>.yaml``."""
         if self.themes_dir is None:
             raise ValueError("No config directory available for exporting themes")
         cleaned = target_name.strip()
         if not cleaned or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", cleaned):
             raise ValueError("Theme name must use letters, digits, '.', '_' or '-' (1-64 chars)")
+        if self.themes_dir.is_symlink():
+            raise OSError(f"Refusing symlinked themes directory: {self.themes_dir}")
         self.themes_dir.mkdir(parents=True, exist_ok=True)
-        dest = (self.themes_dir / f"{cleaned}.yaml").resolve()
+        raw_dest = self.themes_dir / f"{cleaned}.yaml"
+        if raw_dest.is_symlink():
+            raise OSError(f"Refusing symlinked theme target: {raw_dest.name}")
+        dest = raw_dest.resolve()
         if dest.parent != self.themes_dir.resolve():
             raise ValueError("Invalid theme target path")
+        if dest.exists() and not overwrite:
+            raise FileExistsError(f"Theme template already exists: {dest.name}")
         payload = source_theme.to_template_dict()
         payload["name"] = cleaned
         payload["label"] = cleaned.replace("-", " ").replace("_", " ").title()
@@ -1509,19 +1572,17 @@ class ThemeRegistry:
             "# Tip: you can also use `extends: lain-violet` and override only a few keys.\n\n"
         )
         content = header + yaml.safe_dump(payload, sort_keys=False, allow_unicode=True)
-        tmp = dest.with_suffix(".yaml.tmp")
-        tmp.write_text(content, encoding="utf-8")
-        tmp.replace(dest)
+        _atomic_write_text(dest, content, mode=0o600)
         self.reload()
         return dest
 
     def load_persisted_theme_name(self) -> str | None:
         """Read saved theme preference from ``ui_state.json`` without touching ``config.yaml``."""
         path = self.ui_state_path
-        if path is None or not path.is_file():
+        if path is None or path.is_symlink() or not path.is_file():
             return None
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = json.loads(_read_regular_text(path))
         except Exception:  # noqa: BLE001
             return None
         if not isinstance(data, Mapping):
@@ -1540,10 +1601,12 @@ class ThemeRegistry:
         path = self.ui_state_path
         if path is None:
             return None
+        if path.is_symlink():
+            raise OSError(f"Refusing symlinked UI state file: {path.name}")
         existing: dict[str, Any] = {}
         if path.is_file():
             try:
-                loaded = json.loads(path.read_text(encoding="utf-8"))
+                loaded = json.loads(_read_regular_text(path))
                 if isinstance(loaded, dict):
                     existing = dict(loaded)
             except Exception:  # noqa: BLE001
@@ -1555,14 +1618,7 @@ class ThemeRegistry:
             existing.pop("theme", None)
         else:
             existing["theme"] = name.strip()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(existing, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        tmp.replace(path)
+        _atomic_write_text(path, json.dumps(existing, indent=2, ensure_ascii=False) + "\n", mode=0o600)
         return path
 
     def resolve_startup_theme(self, configured_theme: str | None) -> tuple[TuiTheme, list[str]]:

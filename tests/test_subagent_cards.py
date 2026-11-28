@@ -108,11 +108,15 @@ def test_parallel_tasks_update_separately_and_keep_running_spinner(monkeypatch):
     assert text.count('Running SubAgent') == 1 and 'All median tests passed' in text
     assert '└ result' not in text
     assert state.subagent_count == 1
+    from agent.cli.theme import DEFAULT_THEME, to_rich_style
+
+    running_color = to_rich_style(DEFAULT_THEME.tokens.status_running)
+    completed_color = to_rich_style(DEFAULT_THEME.tokens.status_completed)
     monkeypatch.setattr('agent.cli.rendering._spinner_tick', lambda: 0)
-    assert _tool_status_marker('running') == ('⠋', 'green')
+    assert _tool_status_marker('running') == ('⠋', running_color)
     monkeypatch.setattr('agent.cli.rendering._spinner_tick', lambda: 1)
-    assert _tool_status_marker('running') == ('⠙', 'green')
-    assert _tool_status_marker('completed') == ('•', 'green')
+    assert _tool_status_marker('running') == ('⠙', running_color)
+    assert _tool_status_marker('completed') == ('•', completed_color)
 
 
 @pytest.mark.parametrize('status,card_status', [

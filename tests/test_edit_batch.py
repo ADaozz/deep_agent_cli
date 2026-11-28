@@ -421,3 +421,166 @@ def test_different_files_edit_in_parallel_without_blocking(tmp_path: Path) -> No
     prepared.graph.invoke({"messages": [{"role": "user", "content": "edit both"}]}, {"configurable": {"thread_id": "par-files"}})
     assert (tmp_path / "a.txt").read_text(encoding="utf-8") == "a = 2\n"
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "b = 2\n"
+
+
+def test_auto_mode_merged_edit_passes_journal_claim_and_blocks_stale_peer_before_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Merged edits must pass through AutoApprovalMiddleware (journal claim/finish + stale gate)."""
+    from tests.host_command import HostCommandBackend
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    executor = HostCommandBackend(workspace)
+    composite = WorkspaceCompositeBackend(executor, skills_dir=None)
+
+    model = scripted_model([
+        AIMessage(content="", tool_calls=[
+            {"id": "j1", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "a = 1", "new_string": "a = 10"}},
+            {"id": "j2", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "b = 2", "new_string": "b = 20"}},
+        ]),
+        AIMessage(content="done"),
+    ])
+    with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(composite, ExecutionMode.SANDBOXED)):
+        runner = AgentRunner(
+            model=model,
+            settings=Settings(resolved_deepseek_api_key="test", sandbox=SandboxConfig(workspace=workspace)),
+            thread_id="auto-journal-finish",
+        )
+        try:
+            runner.set_permission_mode("auto")
+            result = runner.invoke("update app.py")
+            assert result.status == "completed"
+            assert target.read_text(encoding="utf-8") == "a = 10\nb = 20\n"
+            journal = runner.prepared.graph.checkpointer._auto_approval_journal
+            rows = journal.conn.execute("SELECT execution FROM auto_approval").fetchall()
+            assert len(rows) == 2
+            assert all(row[0] == "finished" for row in rows)
+        finally:
+            runner.close()
+
+    # Now mutate one peer's journal fingerprint right after planning so claim_batch rejects atomically
+    # BEFORE any byte is written for that stale peer.
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    model2 = scripted_model([
+        AIMessage(content="", tool_calls=[
+            {"id": "s1", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "a = 1", "new_string": "a = 10"}},
+            {"id": "s2", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "b = 2", "new_string": "b = 20"}},
+        ]),
+        AIMessage(content="done"),
+    ])
+    with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(composite, ExecutionMode.SANDBOXED)):
+        runner2 = AgentRunner(
+            model=model2,
+            settings=Settings(resolved_deepseek_api_key="test", sandbox=SandboxConfig(workspace=workspace)),
+            thread_id="auto-stale-peer",
+        )
+        try:
+            runner2.set_permission_mode("auto")
+            assert runner2.apply_pending_config_if_idle() is True
+            journal2 = runner2.prepared.graph.checkpointer._auto_approval_journal
+            real_claim_batch = journal2.claim_batch
+
+            def corrupt_second_and_claim(items, fingerprint):
+                # Corrupt second peer's policy_fingerprint in SQLite right before atomic batch claim.
+                if len(items) == 2:
+                    with journal2.lock, journal2.conn:
+                        journal2.conn.execute(
+                            "UPDATE auto_approval SET policy_fingerprint='stale-fp' WHERE call_key=?",
+                            (items[1][0],),
+                        )
+                return real_claim_batch(items, fingerprint)
+
+            monkeypatch.setattr(journal2, "claim_batch", corrupt_second_and_claim)
+            res2 = runner2.invoke("update with stale peer")
+            assert res2.status == "completed"
+            messages = runner2.prepared.graph.get_state(runner2._thread_config()).values["messages"]
+            msgs = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+            # Stale peer s2 was blocked and NEVER written to disk!
+            assert msgs["s2"].status == "error"
+            assert "审批环境已变化" in msgs["s2"].content
+            assert "b = 2\n" in target.read_text(encoding="utf-8")
+        finally:
+            runner2.close()
+
+
+def test_auto_mode_merged_edit_cancel_after_commit_still_delivers_peer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If Esc/cancel arrives after edit #1 commits the merged batch, edit #2 still receives its committed result."""
+    from tests.host_command import HostCommandBackend
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    target = workspace / "app.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    executor = HostCommandBackend(workspace)
+    composite = WorkspaceCompositeBackend(executor, skills_dir=None)
+
+    model = scripted_model([
+        AIMessage(content="", tool_calls=[
+            {"id": "c1", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "a = 1", "new_string": "a = 10"}},
+            {"id": "c2", "name": "edit", "args": {"file_path": f"{composite.workspace_root}/app.py", "old_string": "b = 2", "new_string": "b = 20"}},
+        ]),
+        AIMessage(content="done"),
+    ])
+    with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(composite, ExecutionMode.SANDBOXED)):
+        runner = AgentRunner(
+            model=model,
+            settings=Settings(resolved_deepseek_api_key="test", sandbox=SandboxConfig(workspace=workspace)),
+            thread_id="auto-cancel-after-commit",
+        )
+        try:
+            runner.set_permission_mode("auto")
+            assert runner.apply_pending_config_if_idle() is True
+            real_edit_batch = composite.edit_batch
+
+            def commit_then_cancel(file_path, ops):
+                res = real_edit_batch(file_path, ops)
+                # User presses Esc right after disk write commits, before c2 enters AutoApproval._before_tool.
+                runner.request_cancel()
+                return res
+
+            monkeypatch.setattr(composite, "edit_batch", commit_then_cancel)
+            # Run serially (max_concurrency=1) so c2 deterministically arrives AFTER commit_then_cancel.
+            cfg = {**runner._thread_config(), "max_concurrency": 1}
+            runner.prepared.run_controller.begin_run()
+            runner.prepared.graph.invoke({"messages": [{"role": "user", "content": "edit"}]}, cfg)
+            messages = runner.prepared.graph.get_state(runner._thread_config()).values["messages"]
+            msgs = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}
+            assert target.read_text(encoding="utf-8") == "a = 10\nb = 20\n"
+            assert msgs["c1"].status == "success"
+            assert msgs["c2"].status == "success"
+            assert "Cancelled by user" not in msgs["c2"].content
+            journal = runner.prepared.graph.checkpointer._auto_approval_journal
+            rows = journal.conn.execute("SELECT execution FROM auto_approval").fetchall()
+            assert len(rows) == 2 and all(row[0] == "finished" for row in rows)
+        finally:
+            runner.close()
+
+
+def test_invalid_edit_args_prevents_merging_in_approval_and_coordinator() -> None:
+    """Same-file edits with any schema-invalid call stay unmerged in both approval UI and EditBatchCoordinator."""
+    from agent.middleware.edit_batch import EditBatchCoordinator
+
+    approval_calls = [
+        {"toolCallId": "ok1", "name": "edit", "args": {"file_path": "/app.py", "old_string": "a", "new_string": "b"}},
+        {"toolCallId": "bad2", "name": "edit", "args": {"file_path": "/app.py", "old_string": "c"}},  # missing new_string
+        {"toolCallId": "ok3", "name": "edit", "args": {"file_path": "/app.py", "old_string": "d", "new_string": "e"}},
+    ]
+    ctrl = InteractionController.approval(approval_calls)
+    assert "merged edits" not in ctrl.question
+    assert ctrl.title == "Approval required (3 actions)"
+
+    ai_calls = [
+        {"id": "ok1", "name": "edit", "args": {"file_path": "/app.py", "old_string": "a", "new_string": "b"}},
+        {"id": "bad2", "name": "edit", "args": {"file_path": "/app.py", "old_string": "c"}},
+        {"id": "ok3", "name": "edit", "args": {"file_path": "/app.py", "old_string": "d", "new_string": "e"}},
+    ]
+    coordinator = EditBatchCoordinator()
+    coordinator.register_from_messages([AIMessage(content="", tool_calls=ai_calls)])
+    assert coordinator.plan_for("ok1") is None
+    assert coordinator.plan_for("bad2") is None
+    assert coordinator.plan_for("ok3") is None

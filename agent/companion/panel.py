@@ -54,15 +54,17 @@ def geometry(columns: int, rows: int, *, editor_bottom_rows: int = 0) -> tuple[i
 
 
 class Rows(UIControl):
-    def __init__(self, draw, scroll=None):
+    def __init__(self, draw, scroll=None, *, muted=None):
         self.draw = draw
         self.scroll = scroll
+        self._muted = muted
 
     def create_content(self, width, height):
         try:
             lines = self.draw(width, height)
         except Exception:
-            lines = [[(MUTED, "Unavailable")]]
+            color = self._muted() if callable(self._muted) else (self._muted or MUTED)
+            lines = [[(color, "Unavailable")]]
         return UIContent(
             get_line=lambda i: lines[i], line_count=len(lines), show_cursor=False
         )
@@ -96,7 +98,7 @@ class ChatRows(Rows):
     """
 
     def __init__(self, companion, *, theme_provider=None):
-        super().__init__(self.visible_lines, self.scroll_lines)
+        super().__init__(self.visible_lines, self.scroll_lines, muted=lambda: self._palette().muted)
         self.companion = companion
         self._theme_provider = theme_provider
         self._renderer = VirtualRenderer(render_fn=self._rasterize_entry)
@@ -269,6 +271,9 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     def pal() -> CompanionPalette:
         return theme_provider() if theme_provider is not None else _DEFAULT_COMPANION_PALETTE
 
+    def muted_color() -> str:
+        return pal().muted
+
     def status(w, h):
         return [[(pal().accent, companion.behavior.upper())]]
 
@@ -299,7 +304,7 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
                 return [[(color, name)], [(p.text, percent)]]
             return [aligned([(color, name)], [(p.text, percent)], w), [(color, bar)]]
 
-        return Window(Rows(draw), width=lambda: resource_width(index))
+        return Window(Rows(draw, muted=muted_color), width=lambda: resource_width(index))
 
     def git(w, h):
         p = pal()
@@ -330,10 +335,10 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
 
     workspace = VSplit(
         [
-            Window(Rows(git), width=workspace_left_width),
+            Window(Rows(git, muted=muted_color), width=workspace_left_width),
             separator(),
             Window(width=1),
-            Window(Rows(service_rows)),
+            Window(Rows(service_rows, muted=muted_color)),
         ],
         height=lambda: 2 + min(len(companion.services), 3 if companion.geometry()[1] >= 5 else 2),
     )
@@ -379,9 +384,10 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         return len(chart.draw(companion.geometry()[0], ACTIVITY_HEIGHT))
 
     def portrait_frame():
-        accent = pal().accent
+        p = pal()
+        accent, muted = p.accent, p.muted
         return FormattedText([
-            (accent if style == ACCENT else style, text)
+            (accent if style == ACCENT else (muted if style == MUTED else style), text)
             for style, text in companion.frame
         ])
 
@@ -389,13 +395,13 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
 
     content = HSplit(
         [
-            Window(Rows(header), height=header_height),
+            Window(Rows(header, muted=muted_color), height=header_height),
             rule(lambda: pal().accent),
             Window(
                 FormattedTextControl(portrait_frame),
                 height=lambda: companion.geometry()[1],
             ),
-            Window(Rows(status), height=1, align=WindowAlign.CENTER),
+            Window(Rows(status, muted=muted_color), height=1, align=WindowAlign.CENTER),
             rule(lambda: pal().accent),
             VSplit(
                 [
@@ -413,9 +419,9 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
             rule(lambda: pal().accent),
             workspace,
             rule(lambda: pal().accent),
-            Window(Rows(heatmap_rows), height=heatmap_height),
+            Window(Rows(heatmap_rows, muted=muted_color), height=heatmap_height),
             rule(lambda: pal().accent),
-            Window(Rows(chat_header), height=1),
+            Window(Rows(chat_header, muted=muted_color), height=1),
             Window(chat_rows),
             editor,
             Window(height=footer_rows),

@@ -22,7 +22,7 @@ from agent.cli.completion import format_completion_menu
 from agent.cli.pasted_content import PastedContentDraft
 from agent.cli.skills import SkillDraft
 from agent.cli.formatting import _truncate_cells
-from agent.cli.rendering import render_interaction_viewport
+from agent.cli.rendering import render_interaction_viewport_lines
 from agent.cli.text_selection import TextSelection
 from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_ptk_style
 
@@ -222,10 +222,9 @@ class _InteractionControl(_ScrollableTextControl):
             lines = cached[1]
             self._option_offset = cached[2]
         else:
-            rendered, self._option_offset = render_interaction_viewport(
+            lines, self._option_offset = render_interaction_viewport_lines(
                 controller, width, height or 1, self._option_offset, theme=theme,
             )
-            lines = list(split_lines(to_formatted_text(ANSI(rendered))))
             final_key = interaction_render_key(controller, width, height or 1, self._option_offset, theme_key=theme.key)
             self._render_cache = (final_key, lines, self._option_offset)
         return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
