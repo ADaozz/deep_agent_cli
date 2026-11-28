@@ -153,7 +153,7 @@ PY
 
 - **全量切换远端**：`execute`、`write_stdin`、文件读写与搜索工具及 SubAgent 全部切到远端主机执行；本地 MCP 与本地只读 `/skills` 保留在宿主机。
 - **受控文件传输与动态端口转发**：
-  - 提供受 `/permission` 审批门禁保护的 `ssh_upload` / `ssh_download` Agent 工具与 `/ssh upload` / `/ssh download` 子命令（基于 `ControlMaster` 复用的 SFTP 通道，本地路径限制在不越出本地工作区及受保护配置目录，远端路径统一由远端 Worker 经 `realpath` 与符号链接边界校验；`ssh_upload` 采用同目录临时文件暂存与原子替换，避免在 `restricted` 模式下透过符号链接越界写入）。
-  - 支持 `/ssh forward [local:]remote` 与 `/ssh unforward <local>`（默认绑定 `127.0.0.1`，取消转发会校验 OpenSSH 退出状态并在失败时保留记录与报错，断开连接自动清理）。
-- **诚实安全边界与状态收敛**：远程 SSH 主机**没有本地 Bubblewrap 沙箱隔离**，命令直接以远端 SSH 用户实际权限运行；切入 SSH 时若本机处于 `allow` 模式会自动安全降级为 `ask`，且 `auto` 模式下远端命令、远端文件变更与文件传输均不会静默放行。连接准备与 Backend 激活分离，由 `AgentRunner` 在安全点统一提交切换并在重建失败时原子回滚，避免后台任务运行期间出现活动执行目标分裂。
-- **断线失败关闭与断开清理**：SSH 意外断开时**绝不静默回退到本地执行**（仅在发送前已失活或只读幂等 RPC 上尝试 1 次免交互有界重连；`write`/`edit`/`edit_batch`/`delete`/`execute` 等有副作用操作在发出后断线绝不自动重放，直接返回执行结果未知并进入 `DISCONNECTED` 等待 `/ssh reconnect` 或 `/ssh disconnect`）。`/ssh disconnect` 会清理未结束的前台命令组并关闭 `ControlMaster`；若检测到远端仍有本次 CLI 启动的脱离后台服务，则弹窗由用户选择保留运行（默认）或全部停止。
+  - 提供受 `/permission` 审批门禁保护的 `ssh_upload` / `ssh_download` Agent 工具与 `/ssh upload` / `/ssh download` 子命令（基于 `ControlMaster` 复用的 SFTP 通道，本地路径限制在不越出本地工作区及受保护配置目录，远端路径统一由远端 Worker 经 `realpath` 与符号链接边界校验；`ssh_upload` 采用同目录临时文件暂存与原子替换，覆盖已有文件时保留原权限，新建文件遵循远端默认权限策略）。
+  - 支持 `/ssh forward [local:]remote` 与 `/ssh unforward <local>`（默认绑定 `127.0.0.1`，取消转发会校验 OpenSSH 退出状态并在失败时保留记录与报错；`/ssh reconnect` 在旧 `ControlMaster` 释放端口后再恢复已有转发并显式报告恢复失败的端口，断开连接自动清理）。
+- **诚实安全边界与状态收敛**：远程 SSH 主机**没有本地 Bubblewrap 沙箱隔离**，命令直接以远端 SSH 用户实际权限运行；切入 SSH 时若本机处于 `allow` 模式会自动安全降级为 `ask`，且 `auto` 模式下远端命令、远端文件变更与文件传输均不会静默放行。连接准备与 Backend 激活分离，由 `AgentRunner` 在安全点统一提交切换并在提交前失败时原子回滚；提交后辅助元数据/缓存异常不再破坏已提交的活动 Backend。
+- **断线失败关闭与断开清理**：SSH 意外断开时**绝不静默回退到本地执行**（仅在发送前已失活或只读幂等 RPC 上尝试 1 次免交互有界重连；`write`/`edit`/`edit_batch`/`delete`/`execute`/上传等有副作用操作在发出后遇到断线或响应超时均绝不自动重放，统一返回远端执行结果未知）。`/ssh disconnect` 会清理未结束的前台命令组并关闭 `ControlMaster`；若检测到远端仍有本次 CLI 启动的脱离后台服务，则弹窗由用户选择保留运行（默认）或全部停止。

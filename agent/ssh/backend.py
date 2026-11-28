@@ -105,15 +105,18 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         self._reconnect_callback = reconnect_callback
         self._reconnect_lock = threading.Lock()
         self._reconnect_attempted = False
+        self._restore_forwards_on_activate: bool = False
+        self._saved_forwards_for_restore: dict[int, int] = {}
         self._telemetry_in_flight = threading.Lock()
         self._redaction_provider: Callable[[], Iterable[SecretRef]] | None = None
         self._redaction_hold_hooks: tuple[Callable[[], None], Callable[[], Any]] | None = None
         self._custom_pool = worker_pool_override is not None
         self.pool = worker_pool_override or self._make_pool()
 
-    def _make_pool(self) -> SandboxPool:
+    def _make_pool(self, conn: SSHConnection | None = None) -> SandboxPool:
+        target_conn = conn or self.connection
         return SandboxPool(
-            lambda _network: self.connection.worker_launch_args(len(self._bootstrap)),
+            lambda _network: target_conn.worker_launch_args(len(self._bootstrap)),
             bootstrap_provider=lambda _network: self._bootstrap,
             id_prefix=f"ssh-{self.profile.alias}",
             start_timeout=20.0,
@@ -141,17 +144,29 @@ class SSHExecutionBackend(SandboxBackendProtocol):
 
     def initialize(self) -> dict[str, Any]:
         """Start the remote Worker, resolve remote_dir, and probe remote OS/runtime details."""
+        if not self._custom_pool and not self.connection.is_alive():
+            self.mark_disconnected(self.connection.last_error or "SSH connection is not alive")
+            raise SSHDisconnectedError(self._disconnected_error_text())
         owner_prefix = f"{OWNER_VARIABLE}={OWNER}:"
-        reply = self._rpc(
-            "init_remote",
-            {
-                "remote_dir": self.profile.remote_dir,
-                "scope": self.scope,
-                "owner_prefix": owner_prefix,
-            },
-            timeout=15.0,
-            allow_reconnect=False,
-        )
+        try:
+            reply = self.pool.run(
+                True,
+                lambda worker: worker.rpc(
+                    "init_remote",
+                    {
+                        "remote_dir": self.profile.remote_dir,
+                        "scope": self.scope,
+                        "owner_prefix": owner_prefix,
+                    },
+                    timeout=15.0,
+                ),
+            )
+        except (SandboxLostError, SandboxStartError) as exc:
+            self.mark_disconnected(str(exc))
+            raise SSHDisconnectedError(self._disconnected_error_text()) from exc
+        except TimeoutError as exc:
+            self.mark_disconnected(str(exc))
+            raise SSHError(f"Remote SSH worker initialization timed out for {self.profile.alias}: {exc}") from exc
         if not reply.get("ok"):
             raise SSHError(reply.get("error") or "Failed to initialize remote SSH worker")
         info = dict(reply.get("result") or {})
@@ -198,12 +213,18 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                 self.mark_disconnected(str(exc))
                 return False
             if new_conn is None or not new_conn.is_alive():
+                if new_conn is not None:
+                    try:
+                        new_conn.close()
+                    except Exception:  # noqa: BLE001
+                        pass
                 self.mark_disconnected("reconnect unavailable")
                 return False
             old_conn = self.connection
             old_pool = self.pool
+            new_pool = self._make_pool(new_conn)
             self.connection = new_conn
-            self.pool = self._make_pool()
+            self.pool = new_pool
             try:
                 old_pool.shutdown("ssh reconnecting")
             except Exception:  # noqa: BLE001
@@ -214,14 +235,29 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                 pass
             try:
                 self.initialize()
-            except Exception as exc:  # noqa: BLE001
+            except BaseException as exc:
+                try:
+                    new_pool.shutdown("ssh reconnect init failed")
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    new_conn.close()
+                except Exception:  # noqa: BLE001
+                    pass
                 self.mark_disconnected(str(exc))
-                return False
+                if isinstance(exc, Exception):
+                    return False
+                raise
             for local_port, remote_port in saved_forwards.items():
                 try:
                     self.connection.forward_port(local_port, remote_port)
-                except Exception:  # noqa: BLE001
-                    LOG.warning("Failed to restore SSH forward %s->%s after reconnect", local_port, remote_port)
+                except Exception as exc:  # noqa: BLE001
+                    LOG.warning(
+                        "Failed to restore SSH forward 127.0.0.1:%s->remote:%s after silent reconnect: %s",
+                        local_port,
+                        remote_port,
+                        exc,
+                    )
             return True
 
     def _ensure_connected(self, *, allow_reconnect: bool = True) -> None:
@@ -246,8 +282,17 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         idempotent: bool = False,
     ) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=allow_reconnect)
+        action_label = f"{op}:{payload.get('action')}" if isinstance(payload, dict) and payload.get("action") else op
         try:
             return self.pool.run(True, lambda worker: worker.rpc(op, payload, timeout=timeout))
+        except TimeoutError as exc:
+            if not idempotent:
+                raise TimeoutError(
+                    f"Error: SSH request '{action_label}' to {self.profile.alias} timed out after {timeout:g}s "
+                    "(remote outcome unknown; side-effecting operation was NOT automatically replayed). "
+                    "Verify remote state before retrying."
+                ) from exc
+            raise
         except (SandboxLostError, SandboxStartError, SSHDisconnectedError) as exc:
             self.mark_disconnected(str(exc))
             if idempotent and allow_reconnect and self._attempt_silent_reconnect():
@@ -257,7 +302,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                     self.mark_disconnected(str(retry_exc))
                     raise SSHDisconnectedError(self._disconnected_error_text()) from retry_exc
             if not idempotent:
-                action_label = f"{op}:{payload.get('action')}" if isinstance(payload, dict) and payload.get("action") else op
                 raise SSHDisconnectedError(
                     f"Error: SSH connection to {self.profile.alias} dropped after sending '{action_label}' "
                     "(remote outcome unknown; side-effecting operation was NOT automatically replayed). "

@@ -839,10 +839,9 @@ def test_rpc_never_replays_side_effecting_mutations_but_retries_reads(tmp_path: 
             worker_pool_override=_FakePool(),
             reconnect_callback=lambda: (reconnects.append(1) or new_conn),
         )
-        # Allow silent reconnect path while keeping fake pool replacement.
+        # Allow silent reconnect path while keeping fake pool replacement (real initialize() runs!).
         backend._custom_pool = False
-        backend._make_pool = lambda: _FakePool()  # type: ignore[method-assign]
-        backend.initialize = lambda: {"workspace": "/srv/app"}  # type: ignore[method-assign]
+        backend._make_pool = lambda _conn=None: _FakePool()  # type: ignore[method-assign]
         backend.workspace_root = "/srv/app"
         return backend, reconnects
 
@@ -866,10 +865,12 @@ def test_rpc_never_replays_side_effecting_mutations_but_retries_reads(tmp_path: 
         assert backend.disconnected is True
         assert res.error and "NOT automatically replayed" in res.error
 
-    # Case 2: Read-only operation drops mid-flight -> silent reconnect retries ONCE and succeeds!
+    # Case 2: Read-only operation drops mid-flight -> silent reconnect runs REAL initialize() & retries ONCE!
     read_calls = []
 
     def drop_once_then_ok(op, payload):
+        if op == "init_remote":
+            return {"ok": True, "result": {"workspace": "/srv/app", "os_name": "Linux", "user": "neo"}}
         read_calls.append((op, payload))
         if len(read_calls) == 1:
             raise SandboxLostError("transient drop")
@@ -879,6 +880,7 @@ def test_rpc_never_replays_side_effecting_mutations_but_retries_reads(tmp_path: 
     res = read_backend.read("a.txt")
     assert res.error is None
     assert res.file_data is not None and res.file_data["content"] == "ok-data"
+    assert read_backend.disconnected is False
     assert len(read_calls) == 2
     assert len(read_reconnects) == 1
 
@@ -1149,3 +1151,398 @@ def test_real_openssh_binary_invocation_cleans_socket_dir_on_unreachable_port(tm
         conn.start(askpass=None, timeout=4.0)
     assert conn.closed is True
     assert conn.socket_path is None
+
+
+def test_silent_reconnect_runs_real_worker_initialize_and_cleans_up_on_init_failure(tmp_path: Path) -> None:
+    """P1 (Round 2): Silent reconnect must execute REAL initialize() on a real Worker and clean up on init failure."""
+    remote_dir = tmp_path / "remote"
+    local_dir = tmp_path / "local"
+    remote_dir.mkdir()
+    local_dir.mkdir()
+    (remote_dir / "note.txt").write_text("reconnected-ok", encoding="utf-8")
+
+    def _make_worker_conn(*, broken_worker: bool = False, forwards: dict[int, int] | None = None) -> MagicMock:
+        conn = MagicMock(spec=SSHConnection)
+        state = {"alive": True, "closed": False, "forwards": dict(forwards or {})}
+        conn.is_alive.side_effect = lambda: state["alive"] and not state["closed"]
+        conn.last_error = ""
+        conn.list_forwards.side_effect = lambda: dict(state["forwards"])
+
+        def _close() -> None:
+            state["closed"] = True
+            state["alive"] = False
+            state["forwards"].clear()
+
+        def _forward(lp: int, rp: int, **_kw) -> None:
+            state["forwards"][lp] = rp
+
+        conn.close.side_effect = _close
+        conn.forward_port.side_effect = _forward
+        if broken_worker:
+            conn.worker_launch_args.side_effect = lambda _n: [sys.executable, "-c", "import sys; sys.exit(1)"]
+        else:
+            conn.worker_launch_args.side_effect = lambda n: [sys.executable, "-u", "-c", _BOOTSTRAP_LOADER, str(n)]
+        conn._state = state
+        return conn
+
+    conn1 = _make_worker_conn(forwards={8080: 8080})
+    conn2 = _make_worker_conn()
+    conn3_broken = _make_worker_conn(broken_worker=True)
+    next_conns = iter([conn2, conn3_broken])
+
+    profile = SSHHostProfile(alias="realreconn", host="10.0.0.10", remote_dir=str(remote_dir))
+    # Notice: NO worker_pool_override, NO mocked initialize(), NO mocked _make_pool()!
+    backend = SSHExecutionBackend(
+        profile,
+        conn1,
+        local_workspace=local_dir,
+        reconnect_callback=lambda: next(next_conns),
+    )
+    try:
+        info = backend.initialize()
+        assert info["workspace"] == str(remote_dir.resolve())
+        assert backend.read("note.txt").file_data["content"] == "reconnected-ok"  # type: ignore[index]
+
+        # Part A: Simulate disconnect (disconnected=True + old transport dead) -> silent reconnect runs REAL initialize()!
+        conn1._state["alive"] = False
+        backend.mark_disconnected("simulated transport drop")
+        assert backend.disconnected is True
+
+        res = backend.read("note.txt")
+        assert res.error is None
+        assert res.file_data is not None and res.file_data["content"] == "reconnected-ok"
+        assert backend.disconnected is False
+        assert backend.connection is conn2
+        assert conn1.close.call_count == 1
+        conn2.forward_port.assert_called_once_with(8080, 8080)
+        assert backend.connection.list_forwards() == {8080: 8080}
+
+        # Part B: Simulate disconnect where new worker fails REAL initialize() -> new_conn & new_pool MUST be cleaned up!
+        conn2._state["alive"] = False
+        backend.mark_disconnected("second drop")
+        res_fail = backend.read("note.txt")
+        assert res_fail.error is not None and "disconnected" in res_fail.error.lower()
+        assert backend.disconnected is True
+        assert conn3_broken.close.call_count == 1
+        assert backend.pool.sandbox(True) is None
+    finally:
+        backend.close()
+
+
+def test_side_effecting_rpc_timeout_reports_unknown_outcome_without_replay(tmp_path: Path) -> None:
+    """P2 (Round 2): Side-effecting RPCs timing out must NOT replay and must report remote outcome unknown."""
+    local_dir = tmp_path / "local"
+    local_dir.mkdir()
+    (local_dir / "up.txt").write_text("upload-data", encoding="utf-8")
+    profile = SSHHostProfile(alias="timeoutbox", host="10.0.0.11", remote_dir="/srv/app")
+
+    def _make_timeout_backend(rpc_fn):
+        conn = MagicMock(spec=SSHConnection)
+        conn.is_alive.return_value = True
+        conn.last_error = ""
+        conn.list_forwards.return_value = {}
+        conn.upload_file.return_value = 11
+
+        class _TimeoutWorker:
+            def rpc(self, op, payload=None, *, timeout=15.0):
+                return rpc_fn(op, payload, timeout)
+
+        class _TimeoutPool:
+            def run(self, _network, fn):
+                return fn(_TimeoutWorker())
+
+            def shutdown(self, *_a, **_kw):
+                pass
+
+        reconnects = []
+        backend = SSHExecutionBackend(
+            profile,
+            conn,
+            local_workspace=local_dir,
+            worker_pool_override=_TimeoutPool(),
+            reconnect_callback=lambda: (reconnects.append(1) or conn),
+        )
+        backend._custom_pool = False
+        backend.workspace_root = "/srv/app"
+        return backend, reconnects
+
+    for op_name, invoker in (
+        ("write", lambda b: b.write("a.txt", "hello")),
+        ("edit", lambda b: b.edit("a.txt", "old", "new")),
+        ("edit_batch", lambda b: b.edit_batch("a.txt", [EditOp("old", "new")])),
+        ("delete", lambda b: b.delete("a.txt")),
+    ):
+        calls = []
+
+        def timeout_on_op(op, payload, timeout):
+            calls.append((op, payload))
+            raise TimeoutError(f"worker RPC {op!r} timed out after {timeout:g}s")
+
+        backend, reconnects = _make_timeout_backend(timeout_on_op)
+        res = invoker(backend)
+        assert len(calls) == 1, f"{op_name} must not replay on TimeoutError"
+        assert reconnects == []
+        assert res.error is not None
+        assert "remote outcome unknown" in res.error
+        assert "NOT automatically replayed" in res.error
+        # Live transport was not dropped; only RPC response timed out.
+        assert backend.disconnected is False
+
+    # Also verify commit_upload timeout surfaces unified remote outcome unknown without replay.
+    upload_calls = []
+
+    def timeout_on_commit(op, payload, timeout):
+        action = (payload or {}).get("action")
+        upload_calls.append(action)
+        if action == "prepare_upload":
+            return {"ok": True, "result": {"path": "/srv/app/up.txt", "temp_path": "/srv/app/.da-ssh-ul-1.tmp"}}
+        if action == "commit_upload":
+            raise TimeoutError(f"worker RPC {op!r} timed out after {timeout:g}s")
+        return {"ok": True, "result": {"removed": False}}
+
+    up_backend, up_reconnects = _make_timeout_backend(timeout_on_commit)
+    with pytest.raises(SSHError, match="remote outcome unknown.*NOT automatically replayed"):
+        up_backend.upload_local_file("up.txt", "up.txt")
+    assert upload_calls.count("commit_upload") == 1
+    assert up_reconnects == []
+
+
+def test_runner_ssh_post_commit_auxiliary_failure_does_not_rollback_or_close_new_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P1 (Round 2): Post-commit errors (session_store.touch / environment.invalidate) must not roll back or close new backend."""
+    from deepagents.backends import StateBackend
+    from agent.execution.backend import BackendSelection
+    from agent.execution.policy import SandboxConfig
+    from agent.runtime.runner import AgentRunner
+    from agent.sessions.store import SessionStore
+    from tests.conftest import scripted_model
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    store = SessionStore(tmp_path / "sessions.sqlite3")
+    runner = AgentRunner(
+        model=scripted_model([]),
+        backend=StateBackend(),
+        sandbox_config=SandboxConfig(workspace=local_ws, protected_config_dir=tmp_path / "cfg"),
+        workspace=local_ws,
+        session_store=store,
+    )
+    runner._local_backend_selection = BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)
+    runner.prepared.backend_selection = runner._local_backend_selection
+    runner.prepared.execution_mode = ExecutionMode.SANDBOXED
+
+    backend_a, remote_a, _ = _make_local_ssh_backend(tmp_path / "a", alias="host-a")
+    backend_b, remote_b, _ = _make_local_ssh_backend(tmp_path / "b", alias="host-b")
+    (remote_a / "id.txt").write_text("from-a", encoding="utf-8")
+    (remote_b / "id.txt").write_text("from-b", encoding="utf-8")
+
+    try:
+        # Activate backend_a first with healthy auxiliary store.
+        runner.request_ssh_activate(backend_a)
+        assert runner.apply_pending_config_if_idle() is True
+        assert runner.active_ssh_backend() is backend_a
+
+        # Now make BOTH session_store.touch AND _environment.invalidate fail after commit!
+        monkeypatch.setattr(
+            store, "touch", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sqlite database is locked")),
+        )
+        monkeypatch.setattr(
+            store,
+            "set_pending_config",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("sqlite pending save locked")),
+        )
+        monkeypatch.setattr(
+            runner._environment,
+            "invalidate",
+            lambda _tid: (_ for _ in ()).throw(RuntimeError("env invalidate failed")),
+        )
+
+        runner.request_ssh_activate(backend_b)
+        events = []
+        assert runner.apply_pending_config_if_idle(events.append) is True
+
+        # Commit must remain intact on BOTH Runner and SSHManager; backend_b MUST stay open & usable!
+        assert runner.active_ssh_backend() is backend_b
+        assert runner.ssh.active_backend is backend_b
+        assert backend_b.disconnected is False
+        assert backend_b.read("id.txt").file_data["content"] == "from-b"  # type: ignore[index]
+        # Replaced backend_a must be cleanly closed.
+        assert backend_a.disconnected is True
+        # Both applied and auxiliary failure events are reported accurately.
+        applied_events = [e for e in events if e.type == "runtime_config_applied"]
+        failed_events = [e for e in events if e.type == "runtime_config_failed"]
+        assert applied_events and applied_events[0].result["ssh_changed"] is True
+        assert applied_events[0].result["ssh_status"]["alias"] == "host-b"
+        assert any("sqlite database is locked" in e.content for e in failed_events)
+        assert any("env invalidate failed" in e.content for e in failed_events)
+    finally:
+        monkeypatch.undo()
+        runner.close()
+        store.close()
+
+
+def test_ssh_active_reconnect_restores_forwards_after_old_master_closes_and_reports_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2 (Round 2): Reconnect must restore forwards only after old ControlMaster releases ports & report failures."""
+    from deepagents.backends import StateBackend
+    from agent.execution.backend import BackendSelection
+    from agent.execution.policy import SandboxConfig
+    from agent.runtime.runner import AgentRunner
+    from tests.conftest import scripted_model
+
+    local_ws = tmp_path / "local_ws"
+    local_ws.mkdir()
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    (remote_dir / "ok.txt").write_text("hello", encoding="utf-8")
+
+    # Simulate exclusive local TCP listening ports across old & new ControlMasters.
+    bound_ports: dict[int, str] = {}
+    externally_occupied: set[int] = set()
+    event_log: list[str] = []
+
+    def _make_exclusive_conn(name: str) -> MagicMock:
+        class _ExclusiveConnMock(MagicMock):
+            @property
+            def closed(self) -> bool:
+                return state["closed"]
+
+        conn = _ExclusiveConnMock(spec=SSHConnection)
+        forwards: dict[int, int] = {}
+        state = {"closed": False}
+
+        def _is_alive() -> bool:
+            return not state["closed"]
+
+        def _forward(lp: int, rp: int, **_kw) -> None:
+            event_log.append(f"{name}:forward:{lp}")
+            if lp in bound_ports or lp in externally_occupied:
+                owner = bound_ports.get(lp, "external-process")
+                raise SSHError(f"Address already in use on port {lp} (held by {owner})")
+            bound_ports[lp] = name
+            forwards[lp] = rp
+
+        def _close() -> None:
+            if state["closed"]:
+                return
+            state["closed"] = True
+            event_log.append(f"{name}:close")
+            for lp in list(forwards):
+                if bound_ports.get(lp) == name:
+                    del bound_ports[lp]
+            forwards.clear()
+
+        conn.is_alive.side_effect = _is_alive
+        conn.last_error = ""
+        conn.forward_port.side_effect = _forward
+        conn.close.side_effect = _close
+        conn.list_forwards.side_effect = lambda: dict(forwards)
+        conn.worker_launch_args.side_effect = lambda n: [sys.executable, "-u", "-c", _BOOTSTRAP_LOADER, str(n)]
+        return conn
+
+    runner = AgentRunner(
+        model=scripted_model([]),
+        backend=StateBackend(),
+        sandbox_config=SandboxConfig(workspace=local_ws, protected_config_dir=tmp_path / "cfg"),
+        workspace=local_ws,
+    )
+    runner._local_backend_selection = BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)
+    runner.prepared.backend_selection = runner._local_backend_selection
+    runner.prepared.execution_mode = ExecutionMode.SANDBOXED
+
+    profile_a = SSHHostProfile(alias="fwd-host", host="10.0.0.20", remote_dir=str(remote_dir))
+    conn_old = _make_exclusive_conn("old")
+    conn_new = _make_exclusive_conn("new")
+    conn_other = _make_exclusive_conn("other")
+
+    conns = iter([conn_old, conn_new, conn_other])
+    monkeypatch.setattr(runner.ssh, "_connect_transport", lambda *_a, **_kw: next(conns))
+
+    try:
+        # 1. Initial connect and create two active port forwards on old ControlMaster.
+        backend_old = runner.ssh.prepare_connection(profile_a, session_id=runner.thread_id)
+        runner.request_ssh_activate(backend_old)
+        assert runner.apply_pending_config_if_idle() is True
+        runner.ssh.forward_port(8000, 8000)
+        runner.ssh.forward_port(9000, 9000)
+        assert bound_ports == {8000: "old", 9000: "old"}
+
+        # 2. Prepare reconnect while old ControlMaster is STILL alive and holding 8000 & 9000.
+        #    prepare_reconnect MUST NOT prematurely call forward_port on conn_new!
+        backend_new = runner.ssh.prepare_reconnect(session_id=runner.thread_id)
+        assert conn_new.forward_port.call_count == 0
+        assert conn_old.closed is False
+
+        # Simulate port 9000 being grabbed externally right as old closes, while 8000 is free once old closes.
+        externally_occupied.add(9000)
+
+        # 3. Runner safepoint commits backend_new, closes old ControlMaster FIRST, then restores forwards!
+        runner.request_ssh_activate(backend_new)
+        events = []
+        assert runner.apply_pending_config_if_idle(events.append) is True
+
+        assert event_log.index("old:close") < event_log.index("new:forward:8000")
+        assert runner.active_ssh_backend() is backend_new
+        assert backend_new.connection.list_forwards() == {8000: 8000}
+        assert bound_ports == {8000: "new"}
+        applied = [e for e in events if e.type == "runtime_config_applied"]
+        failed = [e for e in events if e.type == "runtime_config_failed"]
+        assert applied and applied[0].result["ssh_status"]["forwards"] == {8000: 8000}
+        assert any("9000" in e.content and "Failed to restore SSH port forward" in e.content for e in failed)
+
+        # 4. Switching to a DIFFERENT host must NOT copy forwards from fwd-host.
+        profile_b = SSHHostProfile(alias="other-host", host="10.0.0.21", remote_dir=str(remote_dir))
+        backend_other = runner.ssh.prepare_connection(profile_b, session_id=runner.thread_id)
+        runner.request_ssh_activate(backend_other)
+        assert runner.apply_pending_config_if_idle() is True
+        assert backend_other.connection.list_forwards() == {}
+    finally:
+        runner.close()
+
+
+def test_sftp_upload_preserves_existing_file_permissions_and_applies_default_for_new(tmp_path: Path) -> None:
+    """P2 (Round 2): SFTP atomic upload must preserve existing file modes (0600/0755/0640) and use default mode for new files."""
+    import shutil
+    import stat
+
+    backend, remote_dir, local_dir = _make_local_ssh_backend(tmp_path, alias="permbox")
+    (local_dir / "payload.txt").write_text("updated-content", encoding="utf-8")
+
+    def fake_upload(local_p: Path, remote_p: str, *, max_bytes: int = 50 * 1024 * 1024) -> int:
+        shutil.copyfile(local_p, Path(remote_p))
+        return local_p.stat().st_size
+
+    backend.connection.upload_file.side_effect = fake_upload
+
+    try:
+        # Prepare existing files with distinct sensitive and executable modes.
+        mode_cases = {
+            "secret.env": 0o600,
+            "run.sh": 0o755,
+            "config.yaml": 0o640,
+            "readme.txt": 0o644,
+        }
+        for name, mode in mode_cases.items():
+            path = remote_dir / name
+            path.write_text("old", encoding="utf-8")
+            path.chmod(mode)
+            assert stat.S_IMODE(path.stat().st_mode) == mode
+
+        for name, expected_mode in mode_cases.items():
+            backend.upload_local_file("payload.txt", name)
+            path = remote_dir / name
+            assert path.read_text(encoding="utf-8") == "updated-content"
+            assert stat.S_IMODE(path.stat().st_mode) == expected_mode, (
+                f"Expected {name} to keep mode {oct(expected_mode)}, got {oct(stat.S_IMODE(path.stat().st_mode))}"
+            )
+
+        # Newly uploaded file must match unified default file creation mode (same as backend.write()).
+        backend.write("written_new.txt", "via-write")
+        backend.upload_local_file("payload.txt", "uploaded_new.txt")
+        written_mode = stat.S_IMODE((remote_dir / "written_new.txt").stat().st_mode)
+        uploaded_mode = stat.S_IMODE((remote_dir / "uploaded_new.txt").stat().st_mode)
+        assert uploaded_mode == written_mode
+    finally:
+        backend.close()

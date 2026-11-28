@@ -280,7 +280,12 @@ class SSHManager:
         save_storage: ManagedStorage | None = None,
         prompt_secret: Callable[[str], str | None] | None = None,
     ) -> SSHExecutionBackend:
-        """Prepare a fresh connection for the currently active SSH target without mutating active state."""
+        """Prepare a fresh connection for the currently active SSH target without mutating active state.
+
+        Active port forwards are NOT re-bound here because the old ControlMaster may still
+        hold those local listening ports until the Runner safepoint closes it. Instead, the
+        prepared backend records that forwards must be restored right after teardown.
+        """
         with self._lock:
             profile = self._active_profile
             current_backend = self._active_backend
@@ -299,16 +304,9 @@ class SSHManager:
             prompt_secret=prompt_secret,
             verified_fingerprint=profile.host_key_fingerprint,
         )
-        try:
-            for local_port, remote_port in saved_forwards.items():
-                try:
-                    backend.connection.forward_port(local_port, remote_port)
-                except SSHError:
-                    pass
-            return backend
-        except BaseException:
-            backend.close(stop_services=False)
-            raise
+        backend._restore_forwards_on_activate = True
+        backend._saved_forwards_for_restore = dict(saved_forwards)
+        return backend
 
     def commit_active_backend(
         self,

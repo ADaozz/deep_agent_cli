@@ -573,6 +573,7 @@ class AgentRunner:
         ssh_cleanup: dict[str, Any] | None = None
         applied_sandbox = None
         applied_ssh = False
+        activated_ssh_backend: SSHExecutionBackend | None = None
         replaced_ssh_backend: SSHExecutionBackend | None = None
         failed_pending_ssh_backend: SSHExecutionBackend | None = None
         with self.configuration.lock:
@@ -651,10 +652,16 @@ class AgentRunner:
 
             previous = self.prepared, self._chat_model, self._spec
             applied_mcp = False
-            try:
-                if model_id is not None or mode is not None or effort is not None or mcp_dirty or ssh_action is not None:
-                    target_mode = mode or self.configuration.permission_mode
-                    target_effort = effort if effort is not None else self.configuration.reasoning_effort
+            rebuild_needed = (
+                model_id is not None or mode is not None or effort is not None
+                or mcp_dirty or ssh_action is not None
+            )
+            rebuild_succeeded = False
+            target_mode = mode or self.configuration.permission_mode
+            target_effort = effort if effort is not None else self.configuration.reasoning_effort
+            if rebuild_needed:
+                # Phase 1: Fallible preparation & graph rebuild (fully rollback-safe).
+                try:
                     chat = self._chat_model
                     if profile is not None and (model_id is not None or effort is not None):
                         chat = build_chat_model(
@@ -671,45 +678,61 @@ class AgentRunner:
                         permission_mode=target_mode,
                         backend_selection=next_backend_selection,
                     )
-                    applied_mcp = mcp_dirty
-                    if ssh_action is not None:
-                        applied_ssh = True
-                        if ssh_action[0] == "activate":
-                            new_ssh_backend = ssh_action[1]
-                            replaced_ssh_backend = self.ssh.commit_active_backend(
-                                new_ssh_backend,
-                                session_id=self.thread_id,
-                            )
-                            self.configuration.sandbox_mode = new_ssh_backend.scope
-                        elif ssh_action[0] == "deactivate":
-                            ssh_cleanup = self.ssh.disconnect(stop_services=bool(ssh_action[1]))
-                            self.configuration.sandbox_mode = (
-                                self._sandbox_config.mode
-                                if self._sandbox_config is not None else self._configured_sandbox_mode
-                            )
-                        self._environment.invalidate(self.thread_id)
-                    if self.session_store is not None:
-                        self.session_store.touch(
-                            self.thread_id, model_id=profile.id if model_id is not None else self.configuration.current_model_id,
-                            permission_mode=target_mode.value, reasoning_effort=target_effort,
+                    rebuild_succeeded = True
+                except Exception as exc:  # noqa: BLE001
+                    self.prepared, self._chat_model, self._spec = previous
+                    if ssh_action is not None and ssh_action[0] == "activate":
+                        failed_pending_ssh_backend = ssh_action[1]
+                    failures.append(str(exc))
+                    model_id = None
+                    mode = None
+                    effort = None
+                    applied_mcp = False
+                    applied_ssh = False
+
+            # Phase 2: Irreversible commit point. Once committed, auxiliary metadata/cache
+            # failures are reported without rolling back the active runtime or closing it.
+            if rebuild_succeeded:
+                applied_mcp = mcp_dirty
+                if ssh_action is not None:
+                    applied_ssh = True
+                    if ssh_action[0] == "activate":
+                        activated_ssh_backend = ssh_action[1]
+                        replaced_ssh_backend = self.ssh.commit_active_backend(
+                            activated_ssh_backend,
+                            session_id=self.thread_id,
                         )
-            except Exception as exc:
-                self.prepared, self._chat_model, self._spec = previous
-                if ssh_action is not None and ssh_action[0] == "activate":
-                    failed_pending_ssh_backend = ssh_action[1]
-                failures.append(str(exc))
-                model_id = None
-                mode = None
-                effort = None
-                applied_mcp = False
-                applied_ssh = False
-            if model_id is not None:
-                self._context_usage_invalidated = True
-                self.configuration.current_model_id = profile.id
-            if mode is not None:
-                self.configuration.permission_mode = mode
-            if effort is not None:
-                self.configuration.reasoning_effort = effort
+                        self.configuration.sandbox_mode = activated_ssh_backend.scope
+                    elif ssh_action[0] == "deactivate":
+                        try:
+                            ssh_cleanup = self.ssh.disconnect(stop_services=bool(ssh_action[1]))
+                        except Exception as exc:  # noqa: BLE001
+                            failures.append(f"SSH disconnect cleanup error: {exc}")
+                        self.configuration.sandbox_mode = (
+                            self._sandbox_config.mode
+                            if self._sandbox_config is not None else self._configured_sandbox_mode
+                        )
+                    try:
+                        self._environment.invalidate(self.thread_id)
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append(f"Environment cache invalidation failed: {exc}")
+                if model_id is not None:
+                    self._context_usage_invalidated = True
+                    self.configuration.current_model_id = profile.id
+                if mode is not None:
+                    self.configuration.permission_mode = mode
+                if effort is not None:
+                    self.configuration.reasoning_effort = effort
+                if self.session_store is not None:
+                    try:
+                        self.session_store.touch(
+                            self.thread_id,
+                            model_id=self.configuration.current_model_id,
+                            permission_mode=target_mode.value,
+                            reasoning_effort=target_effort,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        failures.append(f"Session metadata update failed: {exc}")
             applied_sandbox = None
             if sandbox_mode is not None:
                 try:
@@ -724,12 +747,41 @@ class AgentRunner:
             self.configuration.pending_ssh_action = None
             if applied_sandbox is not None:
                 self.configuration.sandbox_mode = applied_sandbox
-            self._save_pending_config()
+            try:
+                self._save_pending_config()
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"Failed to clear pending session config: {exc}")
+
+        # Phase 3: Post-commit teardown and reconnect port-forward restoration (outside config lock).
+        forwards_to_restore: dict[int, int] = {}
+        if activated_ssh_backend is not None and activated_ssh_backend._restore_forwards_on_activate:
+            if (
+                replaced_ssh_backend is not None
+                and replaced_ssh_backend.profile.alias == activated_ssh_backend.profile.alias
+                and replaced_ssh_backend.connection.closed is not True
+            ):
+                forwards_to_restore = replaced_ssh_backend.connection.list_forwards()
+            else:
+                forwards_to_restore = dict(activated_ssh_backend._saved_forwards_for_restore)
+            activated_ssh_backend._restore_forwards_on_activate = False
+            activated_ssh_backend._saved_forwards_for_restore = {}
         if replaced_ssh_backend is not None:
             try:
                 replaced_ssh_backend.close(stop_services=False)
             except Exception:  # noqa: BLE001
                 pass
+        if activated_ssh_backend is not None and forwards_to_restore:
+            restored_labels: list[str] = []
+            for local_port, remote_port in forwards_to_restore.items():
+                try:
+                    activated_ssh_backend.connection.forward_port(local_port, remote_port)
+                    restored_labels.append(f"127.0.0.1:{local_port}→:{remote_port}")
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(
+                        f"Failed to restore SSH port forward 127.0.0.1:{local_port}→:{remote_port}: {exc}"
+                    )
+            if restored_labels:
+                ssh_notices.append(f"Restored SSH port forward(s): {', '.join(restored_labels)}")
         if failed_pending_ssh_backend is not None:
             try:
                 failed_pending_ssh_backend.close(stop_services=False)

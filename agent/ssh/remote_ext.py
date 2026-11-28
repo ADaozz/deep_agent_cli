@@ -22,6 +22,21 @@ _TELEMETRY_GPU_TOTALS = None
 _REMOTE_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh"})
 _REMOTE_MAX_EXTERNAL_WATCHES = 6
 
+# Probe initial umask once during single-threaded startup as fallback when /proc/self/status is unavailable.
+_INITIAL_UMASK = os.umask(0o022)
+os.umask(_INITIAL_UMASK)
+
+
+def _current_umask():
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    return _INITIAL_UMASK
+
 _REPO_SOURCE_EXTS = frozenset({
     ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".c", ".h", ".cpp",
     ".java", ".kt", ".rb", ".sh", ".md", ".txt", ".toml", ".yaml", ".yml",
@@ -531,11 +546,21 @@ def _fs_commit_upload(message):
         lst = os.lstat(temp_path)
         if not stat.S_ISREG(lst.st_mode):
             raise PermissionError("Staged upload target is not a regular file")
-        if os.path.islink(target):
-            raise PermissionError(f"Refusing to upload through symlink: {raw}")
-        if os.path.isdir(target):
-            raise IsADirectoryError(f"Remote path is a directory: {raw}")
-        os.chmod(temp_path, 0o644)
+        try:
+            existing_st = os.lstat(target)
+        except FileNotFoundError:
+            existing_st = None
+        if existing_st is not None:
+            if stat.S_ISLNK(existing_st.st_mode):
+                raise PermissionError(f"Refusing to upload through symlink: {raw}")
+            if stat.S_ISDIR(existing_st.st_mode):
+                raise IsADirectoryError(f"Remote path is a directory: {raw}")
+            if not stat.S_ISREG(existing_st.st_mode):
+                raise PermissionError(f"Refusing to overwrite non-regular file: {raw}")
+            target_mode = stat.S_IMODE(existing_st.st_mode)
+        else:
+            target_mode = 0o644 & ~_current_umask()
+        os.chmod(temp_path, target_mode)
         os.replace(temp_path, target)
     return {"path": target}
 
