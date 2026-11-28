@@ -163,7 +163,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
 
     def set_scope(self, scope: SSHScope) -> SSHScope:
         validated = validate_scope(scope)
-        reply = self._rpc("set_scope", {"scope": validated}, timeout=10.0)
+        reply = self._rpc("set_scope", {"scope": validated}, timeout=10.0, idempotent=True)
         if not reply.get("ok"):
             raise SSHError(reply.get("error") or "Failed to update remote SSH scope")
         self.scope = validated
@@ -242,18 +242,26 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         *,
         timeout: float = 15.0,
         allow_reconnect: bool = True,
+        idempotent: bool = False,
     ) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=allow_reconnect)
         try:
             return self.pool.run(True, lambda worker: worker.rpc(op, payload, timeout=timeout))
         except (SandboxLostError, SandboxStartError, SSHDisconnectedError) as exc:
             self.mark_disconnected(str(exc))
-            if allow_reconnect and self._attempt_silent_reconnect():
+            if idempotent and allow_reconnect and self._attempt_silent_reconnect():
                 try:
                     return self.pool.run(True, lambda worker: worker.rpc(op, payload, timeout=timeout))
                 except (SandboxLostError, SandboxStartError) as retry_exc:
                     self.mark_disconnected(str(retry_exc))
                     raise SSHDisconnectedError(self._disconnected_error_text()) from retry_exc
+            if not idempotent:
+                action_label = f"{op}:{payload.get('action')}" if isinstance(payload, dict) and payload.get("action") else op
+                raise SSHDisconnectedError(
+                    f"Error: SSH connection to {self.profile.alias} dropped after sending '{action_label}' "
+                    "(remote outcome unknown; side-effecting operation was NOT automatically replayed). "
+                    "Verify remote state and run /ssh reconnect or /ssh disconnect."
+                ) from exc
             raise SSHDisconnectedError(self._disconnected_error_text()) from exc
 
     # ---- Execute & InteractiveExecutionBackend ----
@@ -411,9 +419,16 @@ class SSHExecutionBackend(SandboxBackendProtocol):
 
     # ---- BackendProtocol File Tools ----
 
+    _READONLY_FS_ACTIONS = frozenset({"ls", "read", "glob", "grep", "stat"})
+
     def _fs_call(self, action: str, payload: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
         try:
-            reply = self._rpc("fs", {"action": action, **payload}, timeout=timeout)
+            reply = self._rpc(
+                "fs",
+                {"action": action, **payload},
+                timeout=timeout,
+                idempotent=action in self._READONLY_FS_ACTIONS,
+            )
         except (SSHDisconnectedError, TimeoutError, SSHError) as exc:
             return {"error": str(exc)}
         if not reply.get("ok"):
@@ -651,46 +666,66 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             raise PermissionError(f"Refusing to overwrite local symlink: {candidate}")
         return resolved
 
-    def _validate_remote_transfer_path(self, raw_remote: str) -> str:
+    @staticmethod
+    def _validate_remote_path_syntax(raw_remote: str) -> str:
         text = str(raw_remote or "").strip()
         if not text or "\x00" in text or "\n" in text or "\r" in text:
             raise ValueError("Invalid remote path")
-        if text == "~" or text.startswith("~/"):
-            home = str(self.remote_info.get("home") or "")
-            if home:
-                text = home + text[1:]
-        elif not text.startswith("/"):
-            text = f"{self.workspace_root.rstrip('/')}/{text}"
-        parts = os.path.normpath(text)
-        if self.scope == "restricted":
-            root = self.workspace_root.rstrip("/") or "/"
-            if parts != root and not parts.startswith(root + "/"):
-                raise PermissionError(
-                    f"Permission denied: remote transfer path must be under {self.workspace_root} "
-                    "(switch scope to full-access to transfer outside remote_dir)"
-                )
-        return parts
+        return text
+
+    @staticmethod
+    def _raise_remote_fs_error(error_text: str) -> None:
+        lower = error_text.lower()
+        if "permission denied" in lower or "refusing to" in lower or "escaped target" in lower:
+            raise PermissionError(error_text)
+        if "is a directory" in lower:
+            raise IsADirectoryError(error_text)
+        if "not found" in lower:
+            raise FileNotFoundError(error_text)
+        if "disconnected" in lower or "dropped after sending" in lower:
+            raise SSHDisconnectedError(error_text)
+        raise SSHError(error_text)
 
     def upload_local_file(self, local_path: str, remote_path: str, *, max_bytes: int = MAX_TRANSFER_BYTES) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=True)
         resolved_local = self._validate_local_transfer_path(local_path, for_write=False)
-        resolved_remote = self._validate_remote_transfer_path(remote_path)
-        size = self.connection.upload_file(resolved_local, resolved_remote, max_bytes=max_bytes)
-        return {"local_path": str(resolved_local), "remote_path": resolved_remote, "bytes": size}
+        raw_remote = self._validate_remote_path_syntax(remote_path)
+        prep = self._fs_call("prepare_upload", {"path": raw_remote})
+        if prep.get("error"):
+            self._raise_remote_fs_error(str(prep["error"]))
+        target_remote = str(prep.get("path") or raw_remote)
+        temp_remote = str(prep.get("temp_path") or "")
+        if not temp_remote:
+            raise SSHError("Remote worker failed to allocate staged upload path")
+        try:
+            size = self.connection.upload_file(resolved_local, temp_remote, max_bytes=max_bytes)
+            commit = self._fs_call("commit_upload", {"path": target_remote, "temp_path": temp_remote})
+            if commit.get("error"):
+                self._raise_remote_fs_error(str(commit["error"]))
+            final_remote = str(commit.get("path") or target_remote)
+            return {"local_path": str(resolved_local), "remote_path": final_remote, "bytes": size}
+        except BaseException:
+            try:
+                if not self.disconnected:
+                    self._fs_call("abort_upload", {"temp_path": temp_remote}, timeout=5.0)
+            except Exception:  # noqa: BLE001
+                pass
+            raise
 
     def download_remote_file(self, remote_path: str, local_path: str, *, max_bytes: int = MAX_TRANSFER_BYTES) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=True)
-        resolved_remote = self._validate_remote_transfer_path(remote_path)
+        raw_remote = self._validate_remote_path_syntax(remote_path)
         resolved_local = self._validate_local_transfer_path(local_path, for_write=True)
-        stat_res = self._fs_call("stat", {"path": resolved_remote})
+        stat_res = self._fs_call("stat", {"path": raw_remote})
         if stat_res.get("error"):
-            raise FileNotFoundError(str(stat_res["error"]))
+            self._raise_remote_fs_error(str(stat_res["error"]))
+        canonical_remote = str(stat_res.get("path") or raw_remote)
         if stat_res.get("is_dir"):
-            raise IsADirectoryError(f"Remote path is a directory: {resolved_remote}")
+            raise IsADirectoryError(f"Remote path is a directory: {canonical_remote}")
         if int(stat_res.get("size") or 0) > max_bytes:
             raise ValueError(f"Remote file exceeds transfer limit ({stat_res['size']} > {max_bytes} bytes)")
-        size = self.connection.download_file(resolved_remote, resolved_local, max_bytes=max_bytes)
-        return {"remote_path": resolved_remote, "local_path": str(resolved_local), "bytes": size}
+        size = self.connection.download_file(canonical_remote, resolved_local, max_bytes=max_bytes)
+        return {"remote_path": canonical_remote, "local_path": str(resolved_local), "bytes": size}
 
     # ---- Companion Telemetry, Git & Talk TO Lain ----
 
@@ -750,7 +785,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=True, busy=True)
         try:
             payload = {"watches": list(watches)} if watches else {}
-            reply = self._rpc("telemetry", payload, timeout=timeout, allow_reconnect=False)
+            reply = self._rpc("telemetry", payload, timeout=timeout, allow_reconnect=False, idempotent=True)
             if not reply.get("ok"):
                 return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=not self.disconnected)
             data = dict(reply.get("result") or {})
@@ -794,7 +829,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         if self.disconnected or (not self._custom_pool and not self.connection.is_alive()):
             return GitSummary(error="ssh disconnected")
         try:
-            reply = self._rpc("git_status", {}, timeout=timeout, allow_reconnect=False)
+            reply = self._rpc("git_status", {}, timeout=timeout, allow_reconnect=False, idempotent=True)
         except TimeoutError:
             return GitSummary(error="git timeout")
         except (SSHDisconnectedError, SSHError):
@@ -830,6 +865,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                 {"kind": "read", "path": path, "start": start, "limit": limit},
                 timeout=timeout,
                 allow_reconnect=False,
+                idempotent=True,
             )
             if not reply.get("ok"):
                 return "File unavailable."
@@ -853,6 +889,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                 {"kind": "search", "term": term, "directory": directory, "paths_only": paths_only},
                 timeout=timeout,
                 allow_reconnect=False,
+                idempotent=True,
             )
             if not reply.get("ok"):
                 return "Remote source search unavailable."

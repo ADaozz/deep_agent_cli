@@ -189,12 +189,11 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         if rest:
             app.state.add_system("Usage: /ssh reconnect", error=True)
             return
-        if not app.runner.ssh.is_active:
+        active_backend = app.runner.active_ssh_backend()
+        if active_backend is None:
             app.state.add_system("No active SSH target to reconnect.", error=True)
             return
-        profile = app.runner.ssh.active_profile
-        assert profile is not None
-        _spawn_connect(app, profile, is_reconnect=True)
+        _spawn_connect(app, active_backend.profile, is_reconnect=True)
         return
 
     if cmd == "add":
@@ -234,7 +233,7 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         if len(rest) != 2:
             app.state.add_system(f"Usage: /ssh {cmd} <src> <dst>", error=True)
             return
-        if not app.runner.is_ssh_active() or app.runner.ssh.active_backend is None:
+        if app.runner.active_ssh_backend() is None:
             app.state.add_system("Connect to an SSH host first before transferring files.", error=True)
             return
         await _run_transfer(app, cmd, rest[0], rest[1])
@@ -299,7 +298,7 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
 
 
 async def _run_transfer(app: Any, direction: str, src: str, dst: str) -> None:
-    backend = app.runner.ssh.active_backend
+    backend = app.runner.active_ssh_backend()
     assert backend is not None
     app.set_status(f"SSH {direction}…", transient=False)
     try:
@@ -320,7 +319,8 @@ async def _run_transfer(app: Any, direction: str, src: str, dst: str) -> None:
 
 
 async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_services: bool) -> None:
-    if not app.runner.is_ssh_active() and not app.runner.ssh.is_active:
+    active_backend = app.runner.active_ssh_backend()
+    if active_backend is None:
         app.state.add_system("Not connected to any SSH host.")
         return
     if (app.state.running or app.runner.list_active_executions()) and not force:
@@ -334,7 +334,7 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
         await _execute_disconnect(app, stop_services=stop_services, force=force)
         return
 
-    services = await app._run_blocking(app.runner.ssh.list_active_remote_services)
+    services = await app._run_blocking(active_backend.list_remote_services)
     if not services:
         await _execute_disconnect(app, stop_services=False, force=force)
         return
@@ -344,7 +344,7 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
         for svc in services[:8]
     )
     extra = f"\n  … and {len(services) - 8} more" if len(services) > 8 else ""
-    alias = app.runner.ssh.active_profile.alias if app.runner.ssh.active_profile else "remote"
+    alias = active_backend.profile.alias
     app._ssh_draft = {"force": force, "alias": alias, "service_count": len(services)}
     app.dialogs.current = InteractionController(
         kind="ssh_disconnect_services",
@@ -367,13 +367,18 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
 
 
 async def _execute_disconnect(app: Any, *, stop_services: bool, force: bool = False) -> None:
-    alias = app.runner.ssh.active_profile.alias if app.runner.ssh.active_profile else "remote"
+    active_backend = app.runner.active_ssh_backend()
+    alias = (
+        active_backend.profile.alias
+        if active_backend is not None
+        else (app.runner.ssh.active_profile.alias if app.runner.ssh.active_profile else "remote")
+    )
     app.detach_process_input(announce=False, drop_pending=True)
     if force:
         if app.state.running:
             app.runner.request_cancel()
-        if app.runner.ssh.active_backend is not None:
-            await app._run_blocking(app.runner.ssh.active_backend.cleanup_executions, app.runner.thread_id)
+        if active_backend is not None:
+            await app._run_blocking(active_backend.cleanup_executions, app.runner.thread_id)
     app.runner.request_ssh_deactivate(stop_services=stop_services)
     events: list[Any] = []
     applied = await app._run_blocking(app.runner.apply_pending_config_if_idle, events.append, lock_timeout=1.0)
@@ -456,17 +461,18 @@ def _spawn_connect(
                 return
             fp = status.fingerprint
 
+        backend = None
         try:
             if is_reconnect:
                 backend = await app._run_blocking(
-                    app.runner.ssh.reconnect,
+                    app.runner.ssh.prepare_reconnect,
                     session_id=app.runner.thread_id,
                     secret=secret,
                     save_storage=save_storage,
                 )
             else:
                 backend = await app._run_blocking(
-                    app.runner.ssh.connect,
+                    app.runner.ssh.prepare_connection,
                     active_profile,
                     session_id=app.runner.thread_id,
                     secret=secret,
@@ -474,11 +480,12 @@ def _spawn_connect(
                     verified_fingerprint=fp,
                 )
         except (SSHAuthRequiredError, SecretAccessError) as exc:
-            reason = (
-                f"Saved credential was rejected ({exc}). Enter password or key passphrase."
-                if isinstance(exc, SecretAccessError)
-                else f"Authentication required for {active_profile.display_target()}. Enter password or key passphrase."
-            )
+            if isinstance(exc, SecretAccessError):
+                reason = f"Saved credential was rejected ({exc}). Enter password or key passphrase."
+            elif secret is not None:
+                reason = f"Authentication failed for {active_profile.display_target()}. Enter password or key passphrase again (Esc to cancel)."
+            else:
+                reason = f"Authentication required for {active_profile.display_target()}. Enter password or key passphrase."
             app._ssh_draft = {
                 "profile": active_profile,
                 "verified_fingerprint": fp,
@@ -508,16 +515,26 @@ def _spawn_connect(
             app.application.invalidate()
             return
 
-        app.runner.request_ssh_activate(backend)
+        try:
+            app.runner.request_ssh_activate(backend)
+        except BaseException:
+            backend.close(stop_services=False)
+            raise
         events: list[Any] = []
         applied = await app._run_blocking(app.runner.apply_pending_config_if_idle, events.append, lock_timeout=1.0)
         for event in events:
             app.run_events._apply_event(event, announce=False)
-        notices = []
+        notices: list[str] = []
+        failures: list[str] = []
+        ssh_changed = False
         for event in events:
             if event.type == "runtime_config_applied" and isinstance(event.result, dict):
                 notices.extend(event.result.get("ssh_notices") or ())
-        if applied:
+                if event.result.get("ssh_changed"):
+                    ssh_changed = True
+            elif event.type == "runtime_config_failed":
+                failures.append(str(event.content or "Failed to activate SSH backend"))
+        if applied and ssh_changed:
             summary = (
                 f"Connected to SSH [{backend.profile.alias}] ({backend.profile.display_target()}) "
                 f"at {backend.workspace_root} (scope={backend.scope}, no local bwrap sandbox)."
@@ -527,6 +544,12 @@ def _spawn_connect(
                 app.state.add_system(note)
             app.set_status(f"SSH connected: {backend.profile.alias}")
             _trigger_git_refresh(app)
+        elif applied and failures:
+            app.state.add_system(
+                f"SSH activation failed for [{backend.profile.alias}]: {'; '.join(failures)}",
+                error=True,
+            )
+            app.set_status("SSH activation failed")
         else:
             app.state.add_system(
                 f"SSH connection to [{backend.profile.alias}] ready; switch queued for the next safe point."

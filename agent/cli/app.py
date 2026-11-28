@@ -1963,26 +1963,23 @@ class CliApplication:
         return (model.id if model else "fixed model", self.runner.reasoning_effort())
 
     def _remote_telemetry(self, watches: tuple[str, ...] = ()):
-        backend = self.runner.ssh.active_backend
-        if backend is None or not self.runner.is_ssh_active():
+        backend = self.runner.active_ssh_backend()
+        if backend is None:
             return None
         return backend.target_key, backend.sample_telemetry(watches=watches)
 
     def _remote_target_header(self) -> tuple[str, str] | None:
-        backend = self.runner.ssh.active_backend
-        if backend is None or not self.runner.is_ssh_active():
+        backend = self.runner.active_ssh_backend()
+        if backend is None:
             return None
         return backend.target_header()
 
     def _remote_repository(self):
-        backend = self.runner.ssh.active_backend
-        if backend is None or not self.runner.is_ssh_active():
-            return None
-        return backend
+        return self.runner.active_ssh_backend()
 
     def _remote_git_summary(self):
-        backend = self.runner.ssh.active_backend
-        if backend is None or not self.runner.is_ssh_active():
+        backend = self.runner.active_ssh_backend()
+        if backend is None:
             return None
         return backend.git_status()
 

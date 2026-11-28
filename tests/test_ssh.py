@@ -389,13 +389,16 @@ def test_remote_worker_git_lain_repo_proxy_and_fail_closed_disconnect(tmp_path: 
         search_hit = backend.remote_repository_search("hello_remote")
         assert "main.py:2" in search_hit
 
-        # Transfer path boundary validation: blocks protected local dir & local workspace escape.
+        # Transfer path boundary validation: blocks protected local dir, local escape, & remote escape.
+        (local_dir / "sample.txt").write_text("hi", encoding="utf-8")
         with pytest.raises(PermissionError):
             backend._validate_local_transfer_path(str(tmp_path / "protected_cfg" / "config.yaml"), for_write=False)
         with pytest.raises(PermissionError):
             backend._validate_local_transfer_path("/etc/passwd", for_write=False)
         with pytest.raises(PermissionError):
-            backend._validate_remote_transfer_path("/etc/hosts")
+            backend.upload_local_file("sample.txt", "/etc/hosts")
+        with pytest.raises(PermissionError):
+            backend.download_remote_file("/etc/hosts", "dl.txt")
 
         # Fail-closed on disconnect: NEVER executes locally!
         backend.mark_disconnected("network drop")

@@ -194,7 +194,7 @@ class SSHManager:
             conn.start(askpass=askpass)
         return conn
 
-    def connect(
+    def prepare_connection(
         self,
         profile: SSHHostProfile,
         *,
@@ -206,7 +206,11 @@ class SSHManager:
         timeout_seconds: int | None = 120,
         max_output_bytes: int = 100_000,
     ) -> SSHExecutionBackend:
-        """Establish a verified SSH ControlMaster + Worker backend (strict host-key check)."""
+        """Prepare a verified SSH ControlMaster + Worker backend without switching active runtime state.
+
+        The caller (AgentRunner safepoint) commits activation via ``commit_active_backend()``
+        once graph/tool rebuild succeeds, or closes the prepared backend on rollback/cancel.
+        """
         effective_profile = profile
         if verified_fingerprint:
             if profile.host_key_fingerprint and profile.host_key_fingerprint != verified_fingerprint:
@@ -226,53 +230,49 @@ class SSHManager:
             prompt_secret=prompt_secret,
             allow_interactive=prompt_secret is not None,
         )
-        # Only persist user-provided credential after SSH authentication actually succeeds!
-        if secret and save_storage in {"session", "persistent"}:
-            effective_profile = self.store_bound_credential(
-                effective_profile,
-                secret,
-                storage=save_storage,
-                session_id=session_id,
-            )
-
-        def _silent_reconnect() -> SSHConnection | None:
-            try:
-                return self._connect_transport(
-                    effective_profile,
-                    session_id=self._active_session_id,
-                    secret=None,
-                    prompt_secret=None,
-                    allow_interactive=False,
-                )
-            except (SSHError, SecretAccessError):
-                return None
-
-        backend = SSHExecutionBackend(
-            effective_profile,
-            conn,
-            local_workspace=self.local_workspace,
-            protected_local_paths=self.protected_local_paths,
-            local_skills_dir=self.local_skills_dir,
-            timeout_seconds=timeout_seconds,
-            max_output_bytes=max_output_bytes,
-            reconnect_callback=_silent_reconnect,
-        )
+        backend: SSHExecutionBackend | None = None
         try:
+            # Persist user-provided credential only after SSH authentication succeeded.
+            if secret and save_storage in {"session", "persistent"}:
+                effective_profile = self.store_bound_credential(
+                    effective_profile,
+                    secret,
+                    storage=save_storage,
+                    session_id=session_id,
+                )
+
+            def _silent_reconnect() -> SSHConnection | None:
+                try:
+                    return self._connect_transport(
+                        effective_profile,
+                        session_id=self._active_session_id or session_id,
+                        secret=None,
+                        prompt_secret=None,
+                        allow_interactive=False,
+                    )
+                except (SSHError, SecretAccessError):
+                    return None
+
+            backend = SSHExecutionBackend(
+                effective_profile,
+                conn,
+                local_workspace=self.local_workspace,
+                protected_local_paths=self.protected_local_paths,
+                local_skills_dir=self.local_skills_dir,
+                timeout_seconds=timeout_seconds,
+                max_output_bytes=max_output_bytes,
+                reconnect_callback=_silent_reconnect,
+            )
             backend.initialize()
+            return backend
         except BaseException:
-            backend.close(stop_services=False)
+            if backend is not None:
+                backend.close(stop_services=False)
+            else:
+                conn.close()
             raise
 
-        with self._lock:
-            old = self._active_backend
-            self._active_profile = effective_profile
-            self._active_backend = backend
-            self._active_session_id = session_id
-        if old is not None and old is not backend:
-            old.close(stop_services=False)
-        return backend
-
-    def reconnect(
+    def prepare_reconnect(
         self,
         *,
         session_id: str | None = None,
@@ -280,27 +280,50 @@ class SSHManager:
         save_storage: ManagedStorage | None = None,
         prompt_secret: Callable[[str], str | None] | None = None,
     ) -> SSHExecutionBackend:
-        profile = self._active_profile
+        """Prepare a fresh connection for the currently active SSH target without mutating active state."""
+        with self._lock:
+            profile = self._active_profile
+            current_backend = self._active_backend
+            active_session = self._active_session_id
         if profile is None:
             raise SSHError("No active SSH target to reconnect")
         saved_forwards = (
-            self._active_backend.connection.list_forwards()
-            if self._active_backend is not None else {}
+            current_backend.connection.list_forwards()
+            if current_backend is not None else {}
         )
-        backend = self.connect(
+        backend = self.prepare_connection(
             profile,
-            session_id=session_id or self._active_session_id,
+            session_id=session_id or active_session,
             secret=secret,
             save_storage=save_storage,
             prompt_secret=prompt_secret,
             verified_fingerprint=profile.host_key_fingerprint,
         )
-        for local_port, remote_port in saved_forwards.items():
-            try:
-                backend.connection.forward_port(local_port, remote_port)
-            except SSHError:
-                pass
-        return backend
+        try:
+            for local_port, remote_port in saved_forwards.items():
+                try:
+                    backend.connection.forward_port(local_port, remote_port)
+                except SSHError:
+                    pass
+            return backend
+        except BaseException:
+            backend.close(stop_services=False)
+            raise
+
+    def commit_active_backend(
+        self,
+        backend: SSHExecutionBackend,
+        *,
+        session_id: str | None = None,
+    ) -> SSHExecutionBackend | None:
+        """Atomically record the runner-activated SSH backend and return any superseded backend."""
+        with self._lock:
+            old = self._active_backend
+            self._active_profile = backend.profile
+            self._active_backend = backend
+            if session_id is not None:
+                self._active_session_id = session_id
+            return None if old is backend else old
 
     def disconnect(self, *, stop_services: bool = False) -> dict[str, Any]:
         with self._lock:

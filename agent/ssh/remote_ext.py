@@ -8,6 +8,7 @@ import pathlib as _pathlib
 import platform as _platform
 import re as _re
 import shutil as _shutil
+import tempfile as _tempfile
 
 _REMOTE_SCOPE = "restricted"
 _REMOTE_OWNER_PREFIX = b""
@@ -492,6 +493,70 @@ def _fs_grep(message):
     return {"matches": matches, "truncated": truncated}
 
 
+def _fs_prepare_upload(message):
+    raw = str(message.get("path") or "")
+    resolved = _resolve_remote_path(raw, follow_final=False, allow_missing=True)
+    parent = os.path.dirname(resolved) or "/"
+    if _REMOTE_SCOPE == "restricted" and not _is_within_dir(os.path.realpath(parent), WORKDIR):
+        raise PermissionError(f"Permission denied: paths must be under {WORKDIR}")
+    with _remote_path_lock(resolved):
+        os.makedirs(parent, exist_ok=True)
+        real_parent = os.path.realpath(parent)
+        if _REMOTE_SCOPE == "restricted" and not _is_within_dir(real_parent, WORKDIR):
+            raise PermissionError(f"Permission denied: paths must be under {WORKDIR}")
+        target = os.path.join(real_parent, os.path.basename(resolved))
+        if os.path.islink(target):
+            raise PermissionError(f"Refusing to upload through symlink: {raw}")
+        if os.path.isdir(target):
+            raise IsADirectoryError(f"Remote path is a directory: {raw}")
+        fd, temp_path = _tempfile.mkstemp(dir=real_parent, prefix=".da-ssh-ul-", suffix=".tmp")
+        os.close(fd)
+    return {"path": target, "temp_path": temp_path}
+
+
+def _fs_commit_upload(message):
+    raw = str(message.get("path") or "")
+    temp_path = str(message.get("temp_path") or "")
+    if not temp_path or not os.path.basename(temp_path).startswith(".da-ssh-ul-"):
+        raise ValueError("Invalid staged upload path")
+    resolved = _resolve_remote_path(raw, follow_final=False, allow_missing=True)
+    parent = os.path.dirname(resolved) or "/"
+    real_parent = os.path.realpath(parent)
+    if _REMOTE_SCOPE == "restricted" and not _is_within_dir(real_parent, WORKDIR):
+        raise PermissionError(f"Permission denied: paths must be under {WORKDIR}")
+    target = os.path.join(real_parent, os.path.basename(resolved))
+    with _remote_path_lock(resolved):
+        if os.path.realpath(os.path.dirname(temp_path)) != real_parent:
+            raise PermissionError("Staged upload path escaped target directory")
+        lst = os.lstat(temp_path)
+        if not stat.S_ISREG(lst.st_mode):
+            raise PermissionError("Staged upload target is not a regular file")
+        if os.path.islink(target):
+            raise PermissionError(f"Refusing to upload through symlink: {raw}")
+        if os.path.isdir(target):
+            raise IsADirectoryError(f"Remote path is a directory: {raw}")
+        os.chmod(temp_path, 0o644)
+        os.replace(temp_path, target)
+    return {"path": target}
+
+
+def _fs_abort_upload(message):
+    temp_path = str(message.get("temp_path") or "")
+    if not temp_path or not os.path.basename(temp_path).startswith(".da-ssh-ul-"):
+        return {"removed": False}
+    real_parent = os.path.realpath(os.path.dirname(temp_path) or "/")
+    if _REMOTE_SCOPE == "restricted" and not _is_within_dir(real_parent, WORKDIR):
+        return {"removed": False}
+    try:
+        lst = os.lstat(temp_path)
+        if stat.S_ISREG(lst.st_mode):
+            os.unlink(temp_path)
+            return {"removed": True}
+    except OSError:
+        pass
+    return {"removed": False}
+
+
 def _op_fs(request_id, message):
     action = str(message.get("action") or "")
     try:
@@ -514,6 +579,12 @@ def _op_fs(request_id, message):
         elif action == "stat":
             resolved = _resolve_remote_path(message.get("path"))
             res = _entry_info(resolved)
+        elif action == "prepare_upload":
+            res = _fs_prepare_upload(message)
+        elif action == "commit_upload":
+            res = _fs_commit_upload(message)
+        elif action == "abort_upload":
+            res = _fs_abort_upload(message)
         else:
             _rpc_reply(request_id, ok=False, error=f"unknown fs action: {action}")
             return
@@ -521,6 +592,8 @@ def _op_fs(request_id, message):
     except FileNotFoundError as exc:
         _rpc_reply(request_id, ok=True, result={"error": f"Error: File '{exc}' not found"})
     except PermissionError as exc:
+        _rpc_reply(request_id, ok=True, result={"error": str(exc)})
+    except IsADirectoryError as exc:
         _rpc_reply(request_id, ok=True, result={"error": str(exc)})
     except Exception as exc:  # noqa: BLE001
         _rpc_reply(request_id, ok=True, result={"error": f"Error: {exc}"})

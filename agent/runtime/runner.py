@@ -424,29 +424,69 @@ class AgentRunner:
         self._require_active_session()
         return self.configuration.request_sandbox(mode)
 
+    def active_ssh_backend(self) -> SSHExecutionBackend | None:
+        backend = self.prepared.backend
+        return backend if isinstance(backend, SSHExecutionBackend) else None
+
     def is_ssh_active(self) -> bool:
-        return self.prepared.execution_mode is ExecutionMode.REMOTE_SSH
+        return self.active_ssh_backend() is not None
 
     def ssh_status(self) -> dict[str, Any]:
-        return self.ssh.status_summary()
+        backend = self.active_ssh_backend()
+        if backend is None:
+            return {"active": False, "connected": False}
+        profile = backend.profile
+        return {
+            "active": True,
+            "connected": not backend.disconnected,
+            "alias": profile.alias,
+            "target": profile.display_target(),
+            "remote_dir": backend.workspace_root,
+            "scope": backend.scope,
+            "forwards": backend.connection.list_forwards(),
+            "disconnect_reason": backend.disconnect_reason,
+            "os_name": backend.remote_info.get("os_name", "unknown"),
+            "user": backend.remote_info.get("user", profile.user or "unknown"),
+        }
 
     def pending_ssh_action(self) -> tuple[str, Any] | None:
         with self.configuration.lock:
             return self.configuration.pending_ssh_action
 
+    @staticmethod
+    def _discard_pending_ssh_action(action: tuple[str, Any] | None, *, keep: SSHExecutionBackend | None = None) -> None:
+        if action is not None and action[0] == "activate":
+            candidate = action[1]
+            if isinstance(candidate, SSHExecutionBackend) and candidate is not keep:
+                try:
+                    candidate.close(stop_services=False)
+                except Exception:  # noqa: BLE001
+                    pass
+
     def request_ssh_activate(self, backend: SSHExecutionBackend) -> None:
         if self._closed:
+            backend.close(stop_services=False)
             raise RuntimeError("Runner is closed")
-        self._require_active_session()
+        try:
+            self._require_active_session()
+        except BaseException:
+            backend.close(stop_services=False)
+            raise
+        superseded = None
         with self.configuration.lock:
+            superseded = self.configuration.pending_ssh_action
             self.configuration.pending_ssh_action = ("activate", backend)
+        self._discard_pending_ssh_action(superseded, keep=backend)
 
     def request_ssh_deactivate(self, *, stop_services: bool = False) -> None:
         if self._closed:
             raise RuntimeError("Runner is closed")
         self._require_active_session()
+        superseded = None
         with self.configuration.lock:
+            superseded = self.configuration.pending_ssh_action
             self.configuration.pending_ssh_action = ("deactivate", bool(stop_services))
+        self._discard_pending_ssh_action(superseded)
 
     def _has_pending_runtime_config(self) -> bool:
         return self.configuration.has_pending() or (self.mcp is not None and self.mcp.toolset_dirty())
@@ -533,6 +573,8 @@ class AgentRunner:
         ssh_cleanup: dict[str, Any] | None = None
         applied_sandbox = None
         applied_ssh = False
+        replaced_ssh_backend: SSHExecutionBackend | None = None
+        failed_pending_ssh_backend: SSHExecutionBackend | None = None
         with self.configuration.lock:
             model_id = self.configuration.pending_model_id
             mode = self.configuration.pending_permission_mode
@@ -633,7 +675,12 @@ class AgentRunner:
                     if ssh_action is not None:
                         applied_ssh = True
                         if ssh_action[0] == "activate":
-                            self.configuration.sandbox_mode = ssh_action[1].scope
+                            new_ssh_backend = ssh_action[1]
+                            replaced_ssh_backend = self.ssh.commit_active_backend(
+                                new_ssh_backend,
+                                session_id=self.thread_id,
+                            )
+                            self.configuration.sandbox_mode = new_ssh_backend.scope
                         elif ssh_action[0] == "deactivate":
                             ssh_cleanup = self.ssh.disconnect(stop_services=bool(ssh_action[1]))
                             self.configuration.sandbox_mode = (
@@ -648,6 +695,8 @@ class AgentRunner:
                         )
             except Exception as exc:
                 self.prepared, self._chat_model, self._spec = previous
+                if ssh_action is not None and ssh_action[0] == "activate":
+                    failed_pending_ssh_backend = ssh_action[1]
                 failures.append(str(exc))
                 model_id = None
                 mode = None
@@ -676,6 +725,16 @@ class AgentRunner:
             if applied_sandbox is not None:
                 self.configuration.sandbox_mode = applied_sandbox
             self._save_pending_config()
+        if replaced_ssh_backend is not None:
+            try:
+                replaced_ssh_backend.close(stop_services=False)
+            except Exception:  # noqa: BLE001
+                pass
+        if failed_pending_ssh_backend is not None:
+            try:
+                failed_pending_ssh_backend.close(stop_services=False)
+            except Exception:  # noqa: BLE001
+                pass
         for failure in failures:
             _emit(handler or self.on_event, RunEvent(type="runtime_config_failed", content=failure, is_error=True))
         if (
@@ -1403,6 +1462,10 @@ class AgentRunner:
         if manager is not None:
             manager.reap_closed()
         self._close_mcp()
+        with self.configuration.lock:
+            pending_ssh = self.configuration.pending_ssh_action
+            self.configuration.pending_ssh_action = None
+        self._discard_pending_ssh_action(pending_ssh)
         self.ssh.disconnect(stop_services=False)
         self.secret_store.clear_all_sessions()
         self.secret_store.prune_retired(force=True)
