@@ -1,6 +1,6 @@
-"""Pre-baked 16x16 TrueColor half-block pixel icons (zero Pillow/NumPy at runtime).
+"""Pre-baked 24x24 TrueColor half-block pixel icons (zero Pillow/NumPy at runtime).
 
-Each 16x16 sprite renders as 8 terminal rows x 16 columns using Unicode half-blocks
+Each 24x24 sprite renders as 12 terminal rows x 24 columns using Unicode half-blocks
 (``▀`` / ``▄``) with 24-bit ``fg:#rrggbb bg:#rrggbb`` styles natively inside
 ``prompt_toolkit``, seamlessly blending transparent pixels with the active theme's
 background color.
@@ -15,8 +15,8 @@ from typing import Literal
 CompanionIconMode = Literal["auto", "lain", "pink", "none"]
 ICON_MODES: tuple[CompanionIconMode, ...] = ("auto", "lain", "pink", "none")
 
-ICON_WIDTH = 16
-ICON_HEIGHT = 8  # 16 pixel rows / 2 vertical pixels per terminal cell
+ICON_WIDTH = 24
+ICON_HEIGHT = 12  # 24 pixel rows / 2 vertical pixels per terminal cell
 
 
 @dataclass(frozen=True)
@@ -34,61 +34,116 @@ class PixelIcon:
         return (len(self.rows) + 1) // 2
 
 
-# 16x16 curated pixel art icons (baked from user sprites; '.' = transparent).
+# 24x24 TrueColor pixel icons (baked from user sprites; '.' = transparent).
 LAIN_ICON = PixelIcon(
     name="lain",
     palette={
-        "K": "#241218",  # dark outline / shirt
-        "H": "#433039",  # plum-brown hair
-        "E": "#5c382c",  # warm brown eyes
-        "S": "#faece8",  # skin / white hairpin / collar
+        "A": "#ebdad6",
+        "B": "#6b555a",
+        "C": "#b49d9b",
+        "D": "#5e3431",
+        "E": "#32171d",
+        "F": "#826e70",
+        "G": "#c1afad",
+        "H": "#4e3441",
+        "I": "#2c141c",
+        "J": "#442b36",
+        "K": "#4a323c",
+        "L": "#fae9e4",
+        "M": "#341b25",
+        "N": "#3a222c",
+        "O": "#796568",
+        "P": "#6d585c",
+        "Q": "#867376",
+        "R": "#998687",
+        "S": "#c9b7b6",
+        "T": "#a99696",
+        "U": "#3e2530",
+        "V": "#5b454b",
+        "W": "#533b44",
+        "X": "#dac8c6",
     },
     rows=(
-        ".....KKHHKK.....",
-        "....KHHHHHHK....",
-        "...KHHHHHHHHH...",
-        "..KHHHHHHHHHHK..",
-        "..KHHHKHHHHHHH..",
-        "..HHHHSHHHHHSSK.",
-        "..HHHKSKHKHKSSK.",
-        ".KHHHKSKHSKKKKK.",
-        ".KHKKSSSKSSSHHK.",
-        "..KKSKKSSKKSHKK.",
-        "..KSSEESSEESKK..",
-        "...KKSSSSSSKK...",
-        "....KKSSKSSKH...",
-        ".....KKKSKKKH...",
-        "....KSKKKKSKK...",
-        "....KSSKKKSSK...",
+        ".........IMMMMMI........",
+        ".......IMJHHHHKJII......",
+        "......EUKHHHHHHHKNI.....",
+        ".....IJHHHHWHHHHHHUI....",
+        "....IJHHHHHHHHHHHHHN....",
+        "....MHHHHMNKWHHHHHHKI...",
+        "...IJHHHHWRKHHKHHHHHN...",
+        "...IHHHNJBTKHJUHHJVJWM..",
+        "...JHJHNJOTJHJNKHKSOSN..",
+        "...JHMKJHTTMHJOUJNPAPI..",
+        "..IJHMKHVRTVHKTUJKSWSJ..",
+        "..MJKMKVQOROJWTPBBNKNI..",
+        "..MUJMKTAGSCBOAASRNKJI..",
+        "..INJMBOPPQLTAOPPQNUNM..",
+        "...MKFPSEEXLLLREDXNJVI..",
+        "...IBXOSDDXLLLCDDTBVQ...",
+        "...IKAPACCLLLLACSRCRW...",
+        ".....IIQLLLLSLLLABJI....",
+        "......UITLLLLLLLPIHI....",
+        "........MKCXASRN.IHI....",
+        "........PRKRROBQKIJ.....",
+        ".......QCVIOOVIOSKU.....",
+        "......OALXKIIIOLLRN.....",
+        "......PQQQOIIKQQQPK.....",
     ),
 )
 
 PINK_ICON = PixelIcon(
     name="pink",
     palette={
-        "K": "#2c171e",  # dark outline
-        "P": "#fca9bc",  # sakura pink hair
-        "E": "#6b3e29",  # warm brown eyes
-        "S": "#fdf5f1",  # skin / collar trim
-        "Y": "#f8eab8",  # pale yellow blouse
+        "A": "#da98a2",
+        "B": "#8a6369",
+        "C": "#74595e",
+        "D": "#a89190",
+        "E": "#4b2b33",
+        "F": "#e0d5d3",
+        "G": "#5f3944",
+        "H": "#a48e7d",
+        "I": "#c87e90",
+        "J": "#a47d86",
+        "K": "#dac99e",
+        "L": "#974a33",
+        "M": "#3e202b",
+        "N": "#fea5bb",
+        "O": "#8b5665",
+        "P": "#945c6b",
+        "Q": "#fdf4f0",
+        "R": "#9b6271",
+        "S": "#a76979",
+        "T": "#b87485",
+        "U": "#764754",
+        "V": "#c37b8d",
+        "W": "#341923",
+        "X": "#e794a8",
     },
     rows=(
-        ".....KKPPKK.....",
-        "....KPPPPPPK....",
-        "...PPPPPPPPPP...",
-        "..KPPPPPPPPPPK..",
-        "..PPPPPPPPPPPP..",
-        ".KPPPPPPPPPPPPK.",
-        ".KPPPPKPPKPPPPK.",
-        ".KPPPPKPPKPPPPK.",
-        ".KKPKKSKPSSKPPK.",
-        ".KKPKKKSPKKKPKK.",
-        ".KPPSEESSEEKPPK.",
-        ".PPPPSSSSSSPPPP.",
-        ".KPPKSSKSSSKPPK.",
-        ".KPPPPKSSSKPPPK.",
-        ".KKKPKSSSSKPKKK.",
-        "...KKYYKKYYKK...",
+        ".........EUUUUE.........",
+        ".......WSANNNNASW.......",
+        ".....WONNNNNNNNNNOW.....",
+        "....MBNNNANNNNXNNNPW....",
+        "....ONNNTSNNNNSTNNNO....",
+        "...EANAANNNNNNNAAANAE...",
+        "...BNNAPNAVNNXANPANNB...",
+        "..WXNNTVNXPNNAINTTNNXW..",
+        "..WASNONXVPNNATXNONPAW..",
+        "..ONONONASPNNVPSNONPNB..",
+        "..RNONONRCPNNCCSNONPNR..",
+        "..RNOVTSBABSNBJBAONPNR..",
+        "..RTBTSBDFCSADFFSONOAR..",
+        "..ROBTPEEEFOVDEEEUNOOR..",
+        "..RDRTCBECFDBFCEBCNRJR..",
+        "..RDONBHLBQFDQBLHCAOJR..",
+        "..ROSNBABDQQQQDBAOXPOR..",
+        ".EXGAPVFQQQQQQQQAIRIGXE.",
+        ".PBUNUSCFQQFFQQFCSUNUOP.",
+        "..WTVOAUCDFQQFDCBVPXSW..",
+        "..CAOOATOBCDDCDBVVPSAG..",
+        "..GGPGICCBFDDFDCUVUPEG..",
+        "....GGOHKBCCBCBAAPGB....",
+        "......EAKDBGCCHKAG......",
     ),
 )
 
@@ -98,12 +153,12 @@ PIXEL_ICONS: dict[str, PixelIcon] = {
 }
 
 
-# Narrow-sidebar fallback (2-line pure text Kaomoji HUD when width < 34 cells).
+# Narrow-sidebar fallback (2-line pure text Kaomoji HUD when width < 40 cells).
 BEHAVIOR_HUD: dict[str, tuple[str, str, str]] = {
-    "idle": ("(・_・)", "STANDBY", "节点平稳 · 待命中"),
+    "idle": ("(・_・)", "STANDBY", "节点平稳·待命中"),
     "focused": ("(◉_◉)", "FOCUSED", "推理进行中…"),
     "observing": ("(◉_◉)", "OBSERVING", "追踪工具流…"),
-    "curious": ("(・_・?)", "WAITING", "等待确认 · F2"),
+    "curious": ("(・_・?)", "WAITING", "等待确认·F2"),
     "concerned": ("(；・_・)", "ANOMALY", "检测到异常"),
     "relieved": ("(*￣▽￣*)", "SYNC OK", "本轮已完成"),
 }

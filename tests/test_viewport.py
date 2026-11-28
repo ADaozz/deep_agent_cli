@@ -329,14 +329,14 @@ def test_companion_chat_rows_uses_virtual_viewport_on_resize(tmp_path: Path, mon
 
 
 def test_companion_banner_collapses_on_narrow_viewport_and_restores(tmp_path: Path) -> None:
-    """Companion banner renders 8-row pixel icon when wide and 2-row Kaomoji HUD when narrow."""
+    """Companion banner renders 12-row 24x24 pixel icon when wide and 2-row Kaomoji HUD when narrow."""
     from prompt_toolkit.buffer import Buffer
     from prompt_toolkit.layout import Window
     from prompt_toolkit.layout.controls import BufferControl
 
     from agent.companion.panel import build_panel, geometry
 
-    geom = [(40, 8)]
+    geom = [(44, 12)]
     c = Companion(
         workspace=tmp_path,
         config_dir=tmp_path / "cfg",
@@ -365,21 +365,22 @@ def test_companion_banner_collapses_on_narrow_viewport_and_restores(tmp_path: Pa
         footer_rows=2,
     )
     banner_window = panel.children[1].children[2]
-    assert geometry(160, 44, editor_bottom_rows=4) == (45, 8)
+    assert geometry(160, 44, editor_bottom_rows=4) == (45, 12)
     assert geometry(120, 32, editor_bottom_rows=4) == (34, 2)
 
-    wide = banner_window.content.create_content(40, 8)
-    assert wide.line_count == 8
-    assert "NAVI // STANDBY" in "".join(text for _, text in wide.get_line(0))
+    wide = banner_window.content.create_content(44, 12)
+    assert wide.line_count == 12
+    wide_text = "\n".join("".join(text for _, text in wide.get_line(i)) for i in range(wide.line_count))
+    assert "NAVI // STANDBY" in wide_text
 
-    geom[0] = (30, 2)
-    narrow = banner_window.content.create_content(30, 2)
+    geom[0] = (34, 2)
+    narrow = banner_window.content.create_content(34, 2)
     assert narrow.line_count == 2
     assert "(・_・) NAVI // STANDBY" in "".join(text for _, text in narrow.get_line(0))
 
     # Switching to icon=none collapses cleanly even on wide terminals.
-    geom[0] = (40, 8)
+    geom[0] = (44, 12)
     c.set_icon_mode("none")
     assert banner_window.height() == 2
-    none_content = banner_window.content.create_content(40, 2)
+    none_content = banner_window.content.create_content(44, 2)
     assert none_content.line_count == 2

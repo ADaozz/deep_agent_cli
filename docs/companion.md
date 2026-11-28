@@ -14,9 +14,9 @@
 
 - **视口要求**：侧栏占终端总宽度的 `28%`，最低显示尺寸为 `120 列 × 32 行`；宽终端下自动显示。
 - **静态像素头像与窄栏自适配**：
-  - 宽栏（侧栏内部宽度 `≥ 34` 列且高度充裕）展示 **16×16 真彩半块像素头像（8 行 × 16 列，`▀`/`▄` 原生 24-bit 渲染，透明背景自动融入当前主题，运行时零 Pillow/NumPy 依赖）** 与右侧 Navi 状态 HUD。
+  - 宽栏（侧栏内部宽度 `≥ 40` 列且高度充裕）展示 **24×24 真彩半块像素头像（12 行 × 24 列，`▀`/`▄` 原生 24-bit 渲染，透明背景自动融入当前主题，运行时零 Pillow/NumPy 依赖；并在 WSL2 / Windows Terminal / 现代终端自动开启 24-bit TrueColor）** 与右侧居中对齐的 Navi 状态 HUD。
   - 默认模式 `companion.icon: auto` 按执行目标自动切换头像：本机工作区显示 `lain`，连接 `/ssh` 远端主机时切换为 `pink`；可通过 `/lain icon [auto|lain|pink|none]` 实时切换。
-  - 窄栏（内部宽度 `< 34` 列）或设为 `none` 时，自动折叠为 **2 行纯文本 Kaomoji HUD**（如 `(・_・) NAVI // STANDBY`），不挤占下方监控与对话空间。
+  - 窄栏（内部宽度 `< 40` 列）或设为 `none` 时，自动折叠为 **2 行纯文本 Kaomoji HUD**（如 `(・_・) NAVI // STANDBY`），不挤占下方监控与对话空间。
 - **焦点切换与对话**：
   - 按 `Ctrl+→` 进入 Lain 输入框，`Enter` 发送问题，`Ctrl+←` 或 `Esc` 返回主输入框。
   - 在主输入框中直接运行 `/lain <问题>` 也可发起提问（例如 `/lain 最近的失败集中在哪些工具？`）。
@@ -86,10 +86,10 @@ Tool Health 跨模型与推理档位统计当前会话最近 **60 次**明确完
 
 ## 自定义静态像素头像（离线烘焙）
 
-内置的两个 16×16 像素图标（`lain` 与 `pink`）已预烘焙至 `agent/companion/pixel_icon.py`，运行时无需 Pillow 或 NumPy，也不占用独立动画协程。如需离线将自己的像素画 PNG 转换为 16×16 调色板与像素网格以便二次定制，可运行附带的离线脚本（仅脚本本身依赖 Pillow）：
+内置的两个 24×24 像素图标（`lain` 与 `pink`）已预烘焙至 `agent/companion/pixel_icon.py`，运行时无需 Pillow 或 NumPy，也不占用独立动画协程。如需离线将自己的像素画 PNG 转换为 24×24 调色板与像素网格以便二次定制，可运行附带的离线脚本（仅脚本本身依赖 Pillow）：
 
 ```bash
-python examples/bake_companion_icon.py <image.png> --name custom --colors 6
+python examples/bake_companion_icon.py <image.png> 24 24
 ```
 
 Companion 配置项见 [配置参考](configuration.md#lain-侧栏companion)。

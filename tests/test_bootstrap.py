@@ -45,9 +45,10 @@ def test_first_launch_creates_config_skills_and_companion_assets(
     assert companion.persona_prompt.read_text(encoding="utf-8") == "Custom persona"
 
 
-def test_baked_companion_pixel_icons_are_valid_16x16() -> None:
+def test_baked_companion_pixel_icons_are_valid_24x24() -> None:
     from agent.companion.pixel_icon import ICON_HEIGHT, ICON_WIDTH, PIXEL_ICONS, render_pixel_icon
 
+    assert ICON_WIDTH == 24 and ICON_HEIGHT == 12
     assert set(PIXEL_ICONS) == {"lain", "pink"}
     for name, icon in PIXEL_ICONS.items():
         assert len(icon.rows) == ICON_HEIGHT * 2

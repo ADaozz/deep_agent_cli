@@ -149,7 +149,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 assert columns - width - 1 == round(columns * .28)
                 assert any("NAVI // STANDBY" in row for row in panel)
                 inner_w = columns - width - 5
-                if inner_w < 34 or rows - 4 < 34:
+                if inner_w < 40 or rows - 4 < 36:
                     assert any("(・_・)" in row for row in panel)
                 resources = next(i for i, row in enumerate(panel) if "CPU" in row)
                 assert panel[resources].count(" │ ") == 3
@@ -337,6 +337,28 @@ def test_pixel_icon_auto_switches_between_local_and_ssh(tmp_path):
     assert c.active_icon_name() is None
     with pytest.raises(ValueError, match="companion.icon"):
         c.set_icon_mode("bogus")
+
+
+def test_cli_detects_truecolor_on_wsl_and_modern_terminals(monkeypatch):
+    from prompt_toolkit.output.color_depth import ColorDepth
+
+    for key in ("NO_COLOR", "PROMPT_TOOLKIT_COLOR_DEPTH", "COLORTERM", "WT_SESSION", "WSL_DISTRO_NAME", "TERM_PROGRAM", "TERM"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert CliApplication._detect_color_depth(None) is None
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_24_BIT
+
+    monkeypatch.delenv("WSL_DISTRO_NAME")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_24_BIT
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_1_BIT
+
+    monkeypatch.delenv("NO_COLOR")
+    assert CliApplication._detect_color_depth(DummyOutput()) is None
 
 
 def companion(tmp_path, session):

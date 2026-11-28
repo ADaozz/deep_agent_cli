@@ -41,6 +41,8 @@ from prompt_toolkit.layout.containers import WindowAlign
 from prompt_toolkit.layout.controls import BufferControl, FormattedTextControl
 from prompt_toolkit.layout.dimension import Dimension
 from prompt_toolkit.layout.processors import PasswordProcessor
+from prompt_toolkit.output import DummyOutput, Output
+from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.styles import DynamicStyle, Style
 from prompt_toolkit.utils import get_cwidth
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -755,6 +757,7 @@ class CliApplication:
             full_screen=True,
             mouse_support=Condition(lambda: not self._exiting),
             style=DynamicStyle(self._effective_ptk_style),
+            color_depth=self._detect_color_depth(output),
             input=input,
             output=output,
             auto_refresh_interval=self._auto_refresh_interval,
@@ -769,6 +772,41 @@ class CliApplication:
             self.state.add_system(notice, error=True)
         if self.runner.on_event is None:
             self.runner.on_event = self._on_event_thread
+
+    @staticmethod
+    def _detect_color_depth(output: Output | None) -> ColorDepth | None:
+        """Enable 24-bit TrueColor automatically on modern terminals (WSL2/WT/COLORTERM).
+
+        prompt_toolkit defaults xterm-256color to DEPTH_8_BIT even when COLORTERM=truecolor
+        or running inside Windows Terminal / WSL2, which quantizes dark themes and pixel
+        icons to grayscale. Explicit env overrides (NO_COLOR, PROMPT_TOOLKIT_COLOR_DEPTH)
+        and caller-provided output depths always take precedence.
+        """
+        env_depth = ColorDepth.from_env()
+        if env_depth is not None:
+            return env_depth
+        if output is not None:
+            if isinstance(output, DummyOutput) or getattr(output, "default_color_depth", None) is not None:
+                return None
+        term = os.environ.get("TERM", "").strip().lower()
+        if term in ("dumb",):
+            return ColorDepth.DEPTH_1_BIT
+        if term in ("linux", "eterm-color"):
+            return ColorDepth.DEPTH_4_BIT
+        colorterm = os.environ.get("COLORTERM", "").strip().lower()
+        term_program = os.environ.get("TERM_PROGRAM", "").strip()
+        if (
+            colorterm in ("truecolor", "24bit")
+            or os.environ.get("WT_SESSION")
+            or os.environ.get("WSL_DISTRO_NAME")
+            or term_program in {
+                "vscode", "iTerm.app", "WezTerm", "Alacritty", "ghostty",
+                "WarpTerminal", "Hyper", "rio", "Tabby",
+            }
+            or any(tok in term for tok in ("truecolor", "24bit", "kitty", "ghostty", "alacritty", "wezterm", "foot", "konsole", "gnome", "vte"))
+        ):
+            return ColorDepth.DEPTH_24_BIT
+        return None
 
     def _companion_palette(self) -> CompanionPalette:
         return self.theme.companion if self._companion_follow_theme else DEFAULT_THEME.companion

@@ -448,7 +448,7 @@ def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None
         timezone = timezone.utc
 
         def geometry(self):
-            return (36, 10)
+            return (44, 12)
 
         def chat_preview(self):
             return None
@@ -478,13 +478,13 @@ def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None
     )
     # Banner window is child index 2 inside content (index 1 of outer VSplit).
     banner_ctrl = panel.children[1].children[2].content
-    banner_content = banner_ctrl.create_content(36, 8)
-    assert banner_content.line_count == 8
-    first_row = banner_content.get_line(0)
-    assert any(TOKYO_NIGHT_THEME.companion.background in style for style, _ in first_row)
+    banner_content = banner_ctrl.create_content(44, 12)
+    assert banner_content.line_count == 12
+    assert any(TOKYO_NIGHT_THEME.companion.background in style for style, _ in banner_content.get_line(0))
+    all_banner_spans = [span for i in range(banner_content.line_count) for span in banner_content.get_line(i)]
     assert any(
         style == TOKYO_NIGHT_THEME.companion.accent and "NAVI // STANDBY" in text
-        for style, text in first_row
+        for style, text in all_banner_spans
     )
 
     # Direct PTK renderers match ANSI renderers line-for-line.

@@ -1,6 +1,6 @@
-"""Offline helper to bake a pixel-art PNG into a 16x16 palette+grid for agent/companion/pixel_icon.py.
+"""Offline helper to bake a pixel-art PNG into a 24x24 palette+grid for agent/companion/pixel_icon.py.
 
-Requires Pillow (optional, dev-only): ``python examples/bake_companion_icon.py <image.png> [size=16]``
+Requires Pillow (optional, dev-only): ``python examples/bake_companion_icon.py <image.png> [size=24] [colors=24]``
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 
-def bake(path: Path, size: int = 16, max_colors: int = 8) -> tuple[dict[str, str], tuple[str, ...]]:
+def bake(path: Path, size: int = 24, max_colors: int = 24) -> tuple[dict[str, str], tuple[str, ...]]:
     from PIL import Image
 
     im = Image.open(path).convert("RGBA")
@@ -41,22 +41,23 @@ def bake(path: Path, size: int = 16, max_colors: int = 8) -> tuple[dict[str, str
     side = max(cropped.width, cropped.height)
     sq = Image.new("RGBA", (side, side), (0, 0, 0, 0))
     sq.paste(cropped, ((side - cropped.width) // 2, (side - cropped.height) // 2))
-    small = sq.resize((size, size), Image.Resampling.NEAREST)
+    # Premultiplied-alpha BOX downsample so transparent black never darkens edges.
+    small = sq.resize((size, size), Image.Resampling.BOX)
     opaque_coords = []
     opaque_rgb = []
     spx = small.load()
     for y in range(size):
         for x in range(size):
             r, g, b, a = spx[x, y]
-            if a >= 128:
+            if a >= 115:
                 opaque_coords.append((x, y))
                 opaque_rgb.append((r, g, b))
     strip = Image.new("RGB", (len(opaque_rgb), 1))
     strip.putdata(opaque_rgb)
-    q = strip.quantize(colors=max_colors, method=Image.Quantize.MEDIANCUT)
+    q = strip.quantize(colors=max_colors, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE)
     raw_pal = q.getpalette()[: max_colors * 3]
     indices = list(q.getdata())
-    chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
     used = sorted(set(indices))
     keymap = {idx: chars[i] for i, idx in enumerate(used)}
     palette = {
@@ -71,11 +72,12 @@ def bake(path: Path, size: int = 16, max_colors: int = 8) -> tuple[dict[str, str
 
 def main() -> None:
     if len(sys.argv) < 2:
-        print("Usage: python examples/bake_companion_icon.py <image.png> [size=16]")
+        print("Usage: python examples/bake_companion_icon.py <image.png> [size=24] [colors=24]")
         raise SystemExit(2)
     path = Path(sys.argv[1])
-    size = int(sys.argv[2]) if len(sys.argv) > 2 else 16
-    palette, rows = bake(path, size=size)
+    size = int(sys.argv[2]) if len(sys.argv) > 2 else 24
+    colors = int(sys.argv[3]) if len(sys.argv) > 3 else 24
+    palette, rows = bake(path, size=size, max_colors=colors)
     print("palette =", palette)
     print("rows = (")
     for row in rows:

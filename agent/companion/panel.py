@@ -36,7 +36,7 @@ from agent.companion.theme import (
 from agent.execution.environment import detect_runtime_environment, host_distribution
 
 
-NARROW_BANNER_THRESHOLD = 34
+NARROW_BANNER_THRESHOLD = 40
 MAX_SERVICE_PANEL_ROWS = 12
 
 _DEFAULT_COMPANION_PALETTE = CompanionPalette(
@@ -56,7 +56,7 @@ def geometry(columns: int, rows: int, *, editor_bottom_rows: int = 0) -> tuple[i
         return 0, 0
     width = round(columns * 0.28)
     inner_w = max(0, width - 4)
-    use_icon = inner_w >= NARROW_BANNER_THRESHOLD and (rows - editor_bottom_rows) >= 34
+    use_icon = inner_w >= NARROW_BANNER_THRESHOLD and (rows - editor_bottom_rows) >= 36
     return width, ICON_HEIGHT if use_icon else 2
 
 
@@ -619,14 +619,15 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         expanded_n = len(companion.expanded_service_keys()) if hasattr(companion, "expanded_service_keys") else 0
         link_state = str(getattr(companion, "connection", "STARTING") or "STARTING")
 
-        # Wide banner: 16x16 TrueColor half-block pixel icon (8 rows) + side Navi HUD.
+        # Wide banner: 24x24 TrueColor half-block pixel icon (12 rows) + vertically centered Navi HUD.
         if icon_name is not None and w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
             icon_rows = render_pixel_icon(icon_name, bg=p.background)
-            info_w = max(4, w - ICON_WIDTH - 2)
+            gap = "  " if w >= ICON_WIDTH + 18 else " "
+            info_w = max(4, w - ICON_WIDTH - len(gap))
             icon_mode = str(getattr(companion, "icon_mode", "auto") or "auto")
             icon_tag = f"{icon_name} (auto)" if icon_mode == "auto" else icon_name
             proc_text = f"{len(items)} svc · {expanded_n}/2 pin" if items else "0 active"
-            hud_lines: list[list[tuple[str, str]]] = [
+            hud_core: list[list[tuple[str, str]]] = [
                 [(p.accent, _truncate_cells(f"NAVI // {hud_label}", info_w))],
                 [(p.text, _truncate_cells(phrase, info_w))],
                 [(p.border, "╌" * min(info_w, 24))],
@@ -636,11 +637,13 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
                 [(p.muted, "LINK "), (p.accent if link_state == "CONNECTED" else p.muted, _truncate_cells(link_state, max(2, info_w - 5)))],
                 [(p.muted, _truncate_cells("click svc · /watch", info_w))],
             ]
+            top_pad = max(0, (ICON_HEIGHT - len(hud_core)) // 2)
+            hud_lines: list[list[tuple[str, str]]] = [[] for _ in range(top_pad)] + hud_core
             out: list[list[tuple[str, str]]] = []
             for idx in range(ICON_HEIGHT):
                 left_spans = icon_rows[idx] if idx < len(icon_rows) else [("", " " * ICON_WIDTH)]
                 right_spans = hud_lines[idx] if idx < len(hud_lines) else []
-                out.append([*left_spans, ("", "  "), *right_spans])
+                out.append([*left_spans, ("", gap), *right_spans])
             return out
 
         # Narrow fallback (or companion.icon = none): compact 2-line Kaomoji HUD (Scheme A).
