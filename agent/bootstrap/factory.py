@@ -1,14 +1,17 @@
 from dataclasses import dataclass, field, replace
+from importlib.metadata import version
+from inspect import signature
 from pathlib import Path
-import re
+from threading import Lock
 from typing import Any, Callable
 
+import deepagents.graph as deepagents_graph
 from deepagents import (
     GeneralPurposeSubagentProfile,
     HarnessProfile,
     create_deep_agent,
-    register_harness_profile,
 )
+from deepagents._models import get_model_identifier
 from deepagents.backends.protocol import BackendProtocol, SandboxBackendProtocol
 from deepagents.middleware.skills import SKILLS_SYSTEM_PROMPT, SkillsMiddleware
 from deepagents.middleware.summarization import (
@@ -16,8 +19,8 @@ from deepagents.middleware.summarization import (
     SummarizationToolMiddleware,
     compute_summarization_defaults,
 )
-from deepagents._models import get_model_identifier, get_model_provider
-from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
+from deepagents.profiles.harness import harness_profiles
+from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
@@ -104,14 +107,6 @@ class WorkspaceSummarizationMiddleware(SummarizationMiddleware):
                 updated[index] = message.model_copy(update={"tool_calls": calls})
                 modified = True
         return (updated, True) if modified else (messages, False)
-
-
-class _DisabledTodoListMiddleware(AgentMiddleware):
-    """Public-API no-op replacement neutralizing any upstream TodoListMiddleware."""
-
-    @property
-    def name(self) -> str:
-        return TodoListMiddleware.__name__
 
 
 class HiddenToolsMiddleware(AgentMiddleware):
@@ -204,6 +199,7 @@ def build_agent(
     approval_journal=None,
     thread_id: str | None = None,
 ) -> PreparedAgent:
+    _install_harness_profile()
     sandbox_cfg = replace(spec.sandbox or SandboxConfig(), trust_env=spec.trust_env)
     selected: BackendSelection | None = None
     if spec.backend is None:
@@ -227,7 +223,6 @@ def build_agent(
     if permission is PermissionMode.ALLOW and execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH}:
         raise ValueError(allow_mode_unavailable_reason(execution_mode))
     sandbox_pool = sandbox_pool_of(fs_backend)
-    _disable_general_purpose_task(model)
     prompt = compose_system_prompt(spec, sandbox_cfg.workspace)
     cfg = settings or spec.settings or Settings()
     kind = _node_kind(spec, run_controller, cfg)
@@ -443,7 +438,6 @@ def build_agent(
                 )] if skill_sources else []),
                 summarization,
                 compact_middleware,
-                _DisabledTodoListMiddleware(),
                 *([MCPMiddleware(mcp, mcp_tools)] if include_mcp else []),
                 *([HiddenToolsMiddleware(spec.hidden_tools)] if spec.hidden_tools else []),
             ],
@@ -558,36 +552,34 @@ def _default_skill_sources(backend: BackendProtocol) -> list[str] | None:
     return None
 
 
-_TODO_PROMPT_TOKEN = "write_todos"
-
-_NO_GP = HarnessProfile(
+_HARNESS_PROFILE = HarnessProfile(
     general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-    excluded_tools=frozenset({_TODO_PROMPT_TOKEN}),
 )
+_PROFILE_LOCK = Lock()
 
 
-def _strip_todo_prompt_sections(suffix: str) -> str:
-    """Drop only markdown sections or lines referencing `write_todos`, keeping all other model guidance."""
-    if _TODO_PROMPT_TOKEN not in suffix.lower():
-        return suffix
-    sections = re.split(r"(?m)(?=^#{1,6}\s+)", suffix.strip())
-    if len(sections) > 1:
-        kept = [section.strip() for section in sections if section.strip() and _TODO_PROMPT_TOKEN not in section.lower()]
-        return "\n\n".join(kept)
-    kept_lines = [line for line in suffix.splitlines() if _TODO_PROMPT_TOKEN not in line.lower()]
-    return "\n".join(kept_lines).strip()
+def _project_harness_profile(model: BaseChatModel, spec: str | None) -> HarnessProfile:
+    return _HARNESS_PROFILE
 
 
-def _lookup_harness_profile(model: BaseChatModel) -> HarnessProfile | None:
-    """Best-effort lookup of upstream built-in HarnessProfile; degrades safely if private API changes."""
-    try:
-        from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model
-    except Exception:  # noqa: BLE001
-        return None
-    try:
-        return _harness_profile_for_model(model, None)
-    except Exception:  # noqa: BLE001
-        return None
+def _install_harness_profile() -> None:
+    # create_deep_agent imports the resolver by value into deepagents.graph.
+    with _PROFILE_LOCK:
+        resolver = getattr(deepagents_graph, "_harness_profile_for_model", None)
+        if resolver is _project_harness_profile:
+            return
+        installed = version("deepagents")
+        if (
+            installed != "0.7.35"
+            or resolver is None
+            or resolver is not getattr(harness_profiles, "_harness_profile_for_model", None)
+            or tuple(signature(resolver).parameters) != ("model", "spec")
+        ):
+            raise RuntimeError(
+                f"Incompatible DeepAgents {installed} harness resolver. "
+                "Expected DeepAgents 0.7.35 graph._harness_profile_for_model(model, spec)."
+            )
+        deepagents_graph._harness_profile_for_model = _project_harness_profile
 
 
 def _node_kind(spec: AgentSpec, controller: RunController, cfg: Settings) -> NodeKind:
@@ -599,36 +591,3 @@ def _node_kind(spec: AgentSpec, controller: RunController, cfg: Settings) -> Nod
     if spec.role == "main":
         return "root"
     return "sync"
-
-
-def _disable_general_purpose_task(model: BaseChatModel) -> None:
-    provider = get_model_provider(model)
-    identifier = get_model_identifier(model)
-    if identifier:
-        key = identifier if ":" in identifier or not provider else f"{provider}:{identifier}"
-    elif provider:
-        # Models without an identifier cannot be targeted more narrowly upstream.
-        key = provider
-    else:
-        return
-    existing = _lookup_harness_profile(model)
-    if existing is None:
-        register_harness_profile(key, _NO_GP)
-        return
-    raw_suffix = existing.system_prompt_suffix
-    cleaned_suffix = (
-        _strip_todo_prompt_sections(raw_suffix)
-        if raw_suffix and _TODO_PROMPT_TOKEN in raw_suffix.lower()
-        else None
-    )
-    if cleaned_suffix is not None:
-        register_harness_profile(
-            key,
-            HarnessProfile(
-                general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-                excluded_tools=frozenset({_TODO_PROMPT_TOKEN}),
-                system_prompt_suffix=cleaned_suffix,
-            ),
-        )
-    else:
-        register_harness_profile(key, _NO_GP)

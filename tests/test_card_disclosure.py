@@ -189,64 +189,10 @@ def test_global_disclosure_triangle_colors_across_themes_and_multiline_collapse(
     assert "\x1b[36m▸ \x1b[0m" in render_transcript(state, 80, theme=TERMINAL_THEME)
 
 
-def test_todo_list_middleware_and_compact_mode_removed(monkeypatch) -> None:
-    from langchain_openai import ChatOpenAI
-
-    from agent.bootstrap import factory
-    from agent.bootstrap.factory import create_agent
-    from agent.tools.catalog import NATIVE_TOOL_NAMES, ROOT_ONLY_TOOLS
-
-    assert "write_todos" not in ROOT_ONLY_TOOLS
-    assert "write_todos" not in NATIVE_TOOL_NAMES
+def test_compact_mode_removed() -> None:
     state = CliState()
     assert not hasattr(state, "view_mode")
     assert not hasattr(state, "active_plan")
-
-    # Built-in Codex harness profiles must not leak TodoListMiddleware or write_todos,
-    # while preserving non-Todo Codex prompt guidance (`## Codex-Specific Behavior`, `## Parallel Tool Use`).
-    codex = ChatOpenAI(model="gpt-5.3-codex", api_key="sk-test")
-    prepared = create_agent(model=codex, backend=StateBackend())
-    assert "write_todos" not in prepared.model_tool_names
-    assert "write_todos" not in prepared.graph.nodes["tools"].bound.tools_by_name
-    assert "todos" not in prepared.graph.channels
-
-    codex_profile = factory._lookup_harness_profile(codex)
-    assert codex_profile is not None
-    assert codex_profile.system_prompt_suffix is not None
-    assert "Codex-Specific Behavior" in codex_profile.system_prompt_suffix
-    assert "Parallel Tool Use" in codex_profile.system_prompt_suffix
-    assert "write_todos" not in codex_profile.system_prompt_suffix.lower()
-    assert "Plan Hygiene" not in codex_profile.system_prompt_suffix
-
-    # Calling create_agent again for the same model stays idempotent and keeps non-Todo guidance intact.
-    prepared_again = create_agent(model=codex, backend=StateBackend())
-    assert "write_todos" not in prepared_again.model_tool_names
-    codex_profile_again = factory._lookup_harness_profile(codex)
-    assert codex_profile_again is not None
-    assert codex_profile_again.system_prompt_suffix == codex_profile.system_prompt_suffix
-
-    # Non-Codex built-in profile (e.g. Claude Sonnet 4.6) retains its upstream prompt guidance intact.
-    claude_fake = scripted_model([AIMessage(content="ok")])
-    monkeypatch.setattr(factory, "get_model_provider", lambda _m: "anthropic")
-    monkeypatch.setattr(factory, "get_model_identifier", lambda _m: "claude-sonnet-4-6")
-    prepared_claude = create_agent(model=claude_fake, backend=StateBackend())
-    assert "write_todos" not in prepared_claude.model_tool_names
-    from deepagents.profiles.harness.harness_profiles import _get_harness_profile
-
-    sonnet_profile = _get_harness_profile("anthropic:claude-sonnet-4-6")
-    assert sonnet_profile is not None
-    assert sonnet_profile.system_prompt_suffix is not None
-    assert "use_parallel_tool_calls" in sonnet_profile.system_prompt_suffix
-
-    # If upstream private profile lookup is unavailable, even a REAL Codex profile
-    # still eliminates TodoListMiddleware, write_todos, and the `todos` state channel.
-    monkeypatch.undo()
-    monkeypatch.setattr(factory, "_lookup_harness_profile", lambda _m: None)
-    codex_fallback = ChatOpenAI(model="gpt-5.2-codex", api_key="sk-test")
-    prepared_fallback = create_agent(model=codex_fallback, backend=StateBackend())
-    assert "write_todos" not in prepared_fallback.model_tool_names
-    assert "write_todos" not in prepared_fallback.graph.nodes["tools"].bound.tools_by_name
-    assert "todos" not in prepared_fallback.graph.channels
 
 
 def test_virtual_renderer_height_cache_tracks_fingerprint_on_collapse_and_reuses_on_resize() -> None:

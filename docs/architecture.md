@@ -80,7 +80,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 `ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；同轮响应中指向同一 `file_path` 的多个 `edit` 自动合并为单次原子修改（按调用顺序在内存中合并应用，全成功才单次落盘，任一失败则零写盘回滚），而 `write` / `delete` 或与 `edit` 混合的同路径并发仍禁止，不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
 
-Harness Profile 禁用上游自动插入的 general-purpose 子 Agent。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。Todo 工具及配套状态、事件、Plan 展示已移除，没有 `write_todos`。
+主 Agent、同步子 Agent 和后台子 Agent 均经 `agent/bootstrap/factory.py` 的 `build_agent()` 建图。首次建图前，factory 在锁内替换进程级 `deepagents.graph._harness_profile_for_model(model, spec)`。DeepAgents 0.7.35 通过该私有绑定解析模型，公开构造函数没有逐图指定 HarnessProfile 的参数。项目统一返回仅设置 `general_purpose_subagent.enabled=False` 的 HarnessProfile，由本地提示词和工具策略决定行为。ProviderProfile 仍由 SDK 解析。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。
 
 ### 系统与委派提示词
 
@@ -366,7 +366,9 @@ TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展�
 
 ## 依赖
 
-主要依赖范围见 [pyproject.toml](../pyproject.toml)。`deepagents>=0.7.35,<0.8.0`、`langchain-openai>=1.7.4,<1.8.0` 的部分内部接口用于协议适配、文件系统能力和压缩；升级需针对这些契约回归验证，不以修改上游源码或建立平行执行引擎替代。
+DeepAgents 升级前须重新核对 graph 模块导入的解析函数、调用签名、主图与子图的调用点及 HarnessProfile 默认值，运行 bootstrap 隔离测试后同步更新版本锁定和运行时检查。
+
+主要依赖范围见 [pyproject.toml](../pyproject.toml)。`deepagents==0.7.35`、`langchain-openai>=1.7.4,<1.8.0` 的部分内部接口用于协议适配、文件系统能力和压缩；升级需针对这些契约回归验证，不以修改上游源码或建立平行执行引擎替代。
 
 ## 源码入口
 
