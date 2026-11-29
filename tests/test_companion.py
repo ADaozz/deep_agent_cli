@@ -113,7 +113,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                                   for y in range(rows))
                 for label in (
                     "CPU", "GPU", "RAM", "DISK", "GIT", "SERVICES",
-                    "Talk TO Lain", "Tool Health",
+                    "Talk To Companion", "Tool Health",
                 ):
                     assert label in right
                 assert "Ctrl←/→" not in right
@@ -126,7 +126,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     assert panel[1].endswith("Ubuntu 24.04  ")
                 title = panel[0].split(timestamp, 1)[0].strip()
                 assert title == (
-                    "Companion Agent [ Lain Iwakura ]" if columns >= 240 else
+                    "Companion [ Lain Iwakura ]" if columns >= 240 else
                     "Lain Iwakura" if columns >= 160 else "Lain"
                 )
                 git_idx = next(i for i, row in enumerate(panel) if row.strip().startswith("GIT"))
@@ -140,7 +140,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 assert set(panel[chart_heading - 1].strip()) == {"─"}
                 assert panel[chart_heading + 1].strip() == "No tool calls yet"
                 assert panel[chart_heading + 2].strip() == "─" * (columns - width - 5)
-                assert panel[chart_heading + 3].strip().startswith("Talk TO Lain")
+                assert panel[chart_heading + 3].strip().startswith("Talk To Companion")
                 watching = chart_heading + 4
                 assert panel[watching].strip() == "Watching current session..."
                 assert MUTED in screen.data_buffer[watching + 2][width + 3].style
@@ -199,7 +199,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 width = app._width()
                 side_rows = ["".join(screen.data_buffer[y][x].char for x in range(width + 1, columns))
                              for y in range(rows)]
-                chat_y = next(y for y, row in enumerate(side_rows) if "Talk TO Lain" in row)
+                chat_y = next(y for y, row in enumerate(side_rows) if "Talk To Companion" in row)
                 assert set(side_rows[chat_y - 1].strip()) == {"─"}
                 assert side_rows[chat_y - 2].strip().endswith("× Failed")
                 assert side_rows[chat_y + 1].strip() == "Watching current session..."
@@ -251,7 +251,7 @@ def test_mouse_drag_copies_lain_chat_and_preserves_scroll_and_input_focus(monkey
             first_y, first_cells = find_line("玲音 alpha line")
             last_y, last_cells = find_line("下一行 beta")
             assert first_y < last_y
-            _, talk_cells = find_line("Talk TO Lain")
+            _, talk_cells = find_line("Talk To Companion")
             talk_start = next(x for x in range(side_x, 180) if talk_cells[x].char == "T")
             _, user_cells = find_line("你 · ")
             user_start = next(x for x in range(side_x, 180) if user_cells[x].char == "你")
@@ -362,7 +362,7 @@ def test_local_shows_lain_and_ssh_switches_panel_to_muko_aoi(tmp_path):
     assert "Lain" not in banner_text and "NAVI" not in banner_text
 
     chat_hdr_ui = content.children[12].content.create_content(46, 1)
-    assert "".join(t for _, t in chat_hdr_ui.get_line(0)) == "Talk TO Muko Aoi"
+    assert "".join(t for _, t in chat_hdr_ui.get_line(0)) == "Talk To Companion"
 
     chat_lines = panel.chat_rows.visible_lines(46, 6)
     chat_text = "\n".join("".join(t for _, t in line) for line in chat_lines)

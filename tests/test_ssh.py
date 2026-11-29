@@ -381,7 +381,7 @@ def test_remote_worker_git_lain_repo_proxy_and_fail_closed_disconnect(tmp_path: 
         summary = asyncio.run(probe.refresh())
         assert summary.available and summary.branch == "main" and summary.changed == 1
 
-        # Talk TO Lain read-only proxy reads source with redaction and blocks private files.
+        # Talk To Companion read-only proxy reads source with redaction and blocks private files.
         redacted = backend.remote_repository_read(
             "main.py", 1, 10, secrets=(SecretRef("REMOTE_TOK", "secret-value-123456"),),
         )

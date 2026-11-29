@@ -1081,7 +1081,7 @@ class CliApplication:
             ("Ctrl+Home / End", "Jump to top or bottom of transcript"),
             ("← / →", "Jump between turns with empty input"),
             ("↑ / ↓", "Navigate completions/options or move cursor by display row"),
-            ("Ctrl+→ / Ctrl+←", "Switch focus to / from Lain Companion"),
+            ("Ctrl+→ / Ctrl+←", "Switch focus to / from Companion"),
             ("Ctrl+P / Alt+P", "Select the next or previous model"),
             ("Alt+Up", "Restore queued input"),
             ("Ctrl+O", "Expand tool output"),

@@ -8,7 +8,7 @@
 
 - **第一次使用**：先看 [项目首页](../README.md#快速开始) 完成安装，再按 [配置参考](configuration.md) 配置模型与沙箱挂载，配合 [终端交互指南](tui.md) 熟悉快捷键与斜杠命令。
 - **排查环境与权限问题**：优先阅读 [沙箱与权限](sandbox.md)（含 Ubuntu / WSL2 排查），若涉及长时命令或交互式输入，查看 [交互式命令执行](execution.md)；若涉及凭据输入或脱敏，查看 [安全凭据管理](secrets.md)。
-- **扩展工具与工作流**：接入外部工具看 [MCP 集成](mcp.md)，拆分并行子任务看 [SubAgent 委派](subagents.md)，配置右侧伴随面板看 [Lain Companion](companion.md)。
+- **扩展工具与工作流**：接入外部工具看 [MCP 集成](mcp.md)，拆分并行子任务看 [SubAgent 委派](subagents.md)，配置右侧伴随面板看 [Companion](companion.md)。
 - **嵌入 Python 或参与开发**：嵌入运行核心看 [Python API](library.md)；理解内部模块边界与测试规范看 [系统架构](architecture.md)、[领域设计](domain-design.md) 与 [开发与测试](development.md)。
 
 ---
@@ -21,7 +21,7 @@
 |---|---|
 | [配置参考](configuration.md) | `config.yaml` 完整结构、多来源模型与推理强度、沙箱挂载、UI 配置、`keybindings.json`、工作提示语与环境变量 |
 | [终端交互指南](tui.md) | 启动参数、全部 21 个斜杠命令、快捷键、运行中介入队列、交互式面板、`/ssh` 远程主机、`/watch` 进程监控、`/stdin` 接管、Skills、图片粘贴与会话恢复 |
-| [Lain Companion](companion.md) | 本地与远程 SSH 资源/Git/单进程 4 维监控（CPU/GPU+VRAM/RAM/Disk I/O + `/watch`）、24×24 真彩像素头像 HUD、Tool Health 60 次窗口热力图与 Talk To Lain 只读对话 |
+| [Companion](companion.md) | 本地与远程 SSH 资源/Git/单进程 4 维监控（CPU/GPU+VRAM/RAM/Disk I/O + `/watch`）、24×24 真彩像素头像 HUD、Tool Health 60 次窗口热力图与 Talk To Companion 只读对话 |
 | [MCP 集成](mcp.md) | `~/.deep-agent/mcp.json` 配置、全局开关、stdio 与 Streamable HTTP、Bearer/OAuth 认证、`/mcp` 命令与宿主运行边界 |
 
 ### 核心机制与安全边界
@@ -56,7 +56,7 @@
 | [execution.svg](../assets/readme/execution.svg) | [交互式命令执行](execution.md) | 持久 Worker、单一写队列与前后台命令生命周期 |
 | [secrets.svg](../assets/readme/secrets.svg) | [安全凭据管理](secrets.md) | 凭据录入、存储确认、作用域注入与流式脱敏 |
 | [subagents.svg](../assets/readme/subagents.svg) | [SubAgent 委派](subagents.md) | SubAgent 并发控制、深度边界、通知队列与摘要日志 |
-| [companion.svg](../assets/readme/companion.svg) | [Lain Companion](companion.md) | 本机 Lain 与 SSH Muko Aoi 的监控采样、像素头像及只读问答边界 |
+| [companion.svg](../assets/readme/companion.svg) | [Companion](companion.md) | 本机 Lain 与 SSH Muko Aoi 的监控采样、像素头像及只读问答边界 |
 
 ### 历史记录
 

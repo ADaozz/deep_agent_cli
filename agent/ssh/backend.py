@@ -779,7 +779,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         size = self.connection.download_file(canonical_remote, resolved_local, max_bytes=max_bytes)
         return {"remote_path": canonical_remote, "local_path": str(resolved_local), "bytes": size}
 
-    # ---- Companion Telemetry, Git & Talk TO Lain ----
+    # ---- Companion Telemetry, Git & Talk To Companion ----
 
     def _service_from_dict(self, row: dict[str, Any], forwards_by_remote: dict[int, tuple[int, ...]]) -> Service:
         ports = tuple(int(p) for p in (row.get("ports") or ()))

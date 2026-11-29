@@ -338,7 +338,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展示、审批、提问及选择器。操作与显示见 [tui.md](tui.md)。
 
-宽终端下右侧挂载 Lain Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#lain-侧栏companion)、[companion.md](companion.md)。
+宽终端下右侧挂载 Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#lain-侧栏companion)、[companion.md](companion.md)。
 
 ## 观察与验证
 

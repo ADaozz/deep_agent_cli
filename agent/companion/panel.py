@@ -719,8 +719,7 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         return Window(width=1, char="│", style=lambda: pal().border)
 
     def chat_header(w, h):
-        target_name = "Muko Aoi" if _is_ssh_companion(companion) else "Lain"
-        return [[(pal().accent, f"Talk TO {target_name}")]]
+        return [[(pal().accent, "Talk To Companion")]]
 
     local_runtime = detect_runtime_environment()
     local_distribution = host_distribution()
@@ -742,7 +741,7 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         full_name, _ = _persona_titles()
         suffix = f" · {distribution}" if distribution else ""
         full_width = (
-            get_cwidth(f"Companion Agent [ {full_name} ]") + 1
+            get_cwidth(f"Companion [ {full_name} ]") + 1
             + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
         )
         return 2 if distribution and companion.geometry()[0] < full_width else 1
@@ -753,10 +752,10 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         full_name, short_name = _persona_titles()
         suffix = f" · {distribution}" if distribution else ""
         full_width = (
-            get_cwidth(f"Companion Agent [ {full_name} ]") + 1
+            get_cwidth(f"Companion [ {full_name} ]") + 1
             + get_cwidth(f"{time_placeholder} · {runtime}{suffix}")
         )
-        title = [(p.accent, "Companion Agent"), (p.text, f" [ {full_name} ]")]
+        title = [(p.accent, "Companion"), (p.text, f" [ {full_name} ]")]
         now = datetime.now(companion.timezone).strftime("%Y-%m-%d %H:%M:%S")
         context = f"{now} · {runtime}"
         if w >= full_width:

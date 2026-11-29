@@ -6,7 +6,7 @@ Architecture:
     + Companion Palette (Layer 4 -> Lain sidebar)
 
 All four rendering pipelines (prompt_toolkit Chrome, Rich Transcript &
-Interactions, Pygments CodeRenderer, and Lain Companion) consume one immutable
+Interactions, Pygments CodeRenderer, and Companion) consume one immutable
 ``TuiTheme`` instance so switching themes at runtime updates the entire UI
 consistently in O(viewport) time.
 """
@@ -410,7 +410,7 @@ class SyntaxPalette:
 
 @dataclass(frozen=True)
 class CompanionPalette:
-    """Layer 4 Lain Companion sidebar palette."""
+    """Layer 4 Companion sidebar palette."""
 
     background: str = "#0B090D"
     border: str = "#503A49"
@@ -600,7 +600,7 @@ class TuiTheme:
             "completion-name": _strip_ptk_bg(to_ptk_style(t.completion_name)),
             "completion-meta": _strip_ptk_bg(to_ptk_style(t.completion_meta)),
             "completion-more": _strip_ptk_bg(to_ptk_style(t.completion_more)),
-            # Lain Companion sidebar classes
+            # Companion sidebar classes
             "companion-pane": to_ptk_style("", bg=c.background, fg=c.text),
             "companion-border": to_ptk_style(c.border),
             "companion-accent": to_ptk_style(c.accent),
@@ -767,7 +767,7 @@ CLASSIC_THEME = TuiTheme(
 LAIN_VIOLET_THEME = TuiTheme(
     name="lain-violet",
     label="Lain Violet",
-    description="Wired pink-violet dark theme coordinated with Lain Companion",
+    description="Wired pink-violet dark theme coordinated with Companion",
     appearance="dark",
     palette=ThemePalette(
         canvas_bg="#0d0a12",

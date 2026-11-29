@@ -356,7 +356,7 @@ Execution scope: Sandbox (restricted)
 
 ## 8. 统一配色模板与实时热切换（Theme Templates）
 
-全部 4 套渲染管线（`prompt_toolkit` Chrome、Rich Transcript / Interaction、Pygments 代码高亮与 Lain Companion 侧栏）由唯一的不可变 `TuiTheme` 实例驱动（`agent/cli/theme.py`），通过 `DynamicStyle`、按 `theme.key` 失效的虚拟视口懒渲染与按 `theme` 键控的 `CodeRenderer` 缓存实现无卡顿实时切换。
+全部 4 套渲染管线（`prompt_toolkit` Chrome、Rich Transcript / Interaction、Pygments 代码高亮与 Companion 侧栏）由唯一的不可变 `TuiTheme` 实例驱动（`agent/cli/theme.py`），通过 `DynamicStyle`、按 `theme.key` 失效的虚拟视口懒渲染与按 `theme` 键控的 `CodeRenderer` 缓存实现无卡顿实时切换。
 
 ### 8.1 四层模板结构与 4 套内置预设
 
@@ -387,4 +387,6 @@ Execution scope: Sandbox (restricted)
 - `/theme` 打开交互式主题选择器（提示 `↑↓ preview · Enter apply · Esc revert`），按 `↑` / `↓` 实时预览全屏变色，`Esc` 无损回滚原主题，`Enter` 确认生效并原子持久化至 `~/.deep-agent/ui_state.json`（仅保存非默认项，绝不改写用户手写的 `config.yaml`）。
 - 支持 `/theme <name>`（含两段式 `Tab` 补全）直接切换、`/theme reload` 热重载自定义模板目录并刷新当前主题、`/theme export <name>` 导出可编辑 YAML 模板至 `~/.deep-agent/themes/<name>.yaml`。
 - 自定义模板支持 `~/.deep-agent/themes/*.yaml|yml|json` 与 `extends` 继承链（带环检测与色值校验）；损坏或非法模板文件安全跳过并输出告警，未知主题名安全回退至 `lain-violet`（`default` 别名自动解析至 `lain-violet`）。
-- Lain Companion 默认随主题联动；配置 `companion.follow_theme: false` 时锁定经典 Lain 紫粉配色。
+- Companion 默认随主题联动；配置 `companion.follow_theme: false` 时锁定经典 Lain 紫粉配色。
+
+Companion 侧栏宽版标题使用 `Companion [ 角色全名 ]`。本机与 SSH 的对话区标题均为 `Talk To Companion`。

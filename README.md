@@ -20,7 +20,7 @@
 
 <br />
 
-<img src="assets/readme/terminal.png" alt="Deep Agent CLI 终端界面：主转录区与右侧 Lain Companion" width="960" />
+<img src="assets/readme/terminal.png" alt="Deep Agent CLI 终端界面：主转录区与右侧 Companion" width="960" />
 <p>早期终端界面截图。当前版本使用静态像素头像，本机显示 Lain，SSH 显示 Muko Aoi。</p>
 
 </div>
@@ -61,9 +61,9 @@
 - **同步与后台执行**：同步子任务可在深度上限内继续向下委派；根 Agent 还可启动后台叶子子任务，终态结果由 Runtime 自动回送至下一个模型边界。
 - **界面与配额限制**：TUI 为每个子任务显示独立卡片与状态（`Ctrl+A` 展开或折叠最终结果），内部思考与工具输出不写入主上下文。默认配额为每父节点 4 个并发、全树 10 个、最大嵌套 2 层，且在 `ask` 权限模式下不提供 `start_task`。
 
-### Lain Companion
+### Companion
 
-宽终端（至少 120 列 × 32 行）下右侧显示 Lain Companion 侧栏，支持 `/lain` 提问与 `/watch` 单进程 4 维监控：
+宽终端（至少 120 列 × 32 行）下右侧显示 Companion 侧栏，支持 `/lain` 提问与 `/watch` 单进程 4 维监控：
 
 - **本地与远程 4 维监控、像素 HUD 与 Tool Health**：顶部采用 24×24 纯平真彩半块静态像素头像 + 状态 HUD（本机固定显示 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称；侧栏收起时主输入区右下恢复显示 Git；WSL2/现代终端自动开启 24-bit TrueColor，窄栏折叠为 2 行 Kaomoji，零 Pillow/NumPy 依赖）；每 2 秒采样主机与进程树 CPU / GPU(+VRAM) / RAM / Disk I/O，支持鼠标单击或 `/watch <pid|进程名>` 展开最多 2 个进程卡片（含外部非 CLI 进程），并以 60 次调用窗口展示 Tool Health 热力图。这部分完全在本地/远端宿主运行，不消耗模型调用。
 - **只读伴随对话**：按 `Ctrl+→` 切换到侧栏或输入 `/lain <问题>`，Companion 使用独立模型与只读宿主 RPC 查询当前会话统计、近期工具明细、失败重试、主机/服务 4 维指标和工作区源码。不参与主 Agent 调度，也不能修改文件或执行命令；`/lain stats` 可在无模型情况下查看上一轮工具统计。
@@ -192,7 +192,7 @@ pipx upgrade deep-agent-cli
   <img src="assets/readme/runtime-map.svg" alt="Deep Agent CLI 架构概览" width="960" />
 </div>
 
-Terminal UI 与 Python API 共同调用 `AgentRunner`，运行状态通过 `RunEvent` 事件流回传界面与 Lain Companion；图装配、工具执行、SubAgent 委派与 Bubblewrap 沙箱分别由独立子域负责。详细设计见 [系统架构](docs/architecture.md) 与 [领域设计](docs/domain-design.md)。
+Terminal UI 与 Python API 共同调用 `AgentRunner`，运行状态通过 `RunEvent` 事件流回传界面与 Companion；图装配、工具执行、SubAgent 委派与 Bubblewrap 沙箱分别由独立子域负责。详细设计见 [系统架构](docs/architecture.md) 与 [领域设计](docs/domain-design.md)。
 
 ---
 
@@ -204,7 +204,7 @@ Terminal UI 与 Python API 共同调用 `AgentRunner`，运行状态通过 `RunE
 |---|---|---|
 | **使用与配置** | [配置参考](docs/configuration.md) | 模型来源、接口类型、沙箱挂载、UI、快捷键与环境变量 |
 | | [终端交互指南](docs/tui.md) | 斜杠命令、快捷键、队列介入、交互面板、图片与会话管理 |
-| | [Lain Companion](docs/companion.md) | 像素 HUD、单进程 4 维资源监控（`/watch`）、Tool Health 热力图与只读对话 |
+| | [Companion](docs/companion.md) | 像素 HUD、单进程 4 维资源监控（`/watch`）、Tool Health 热力图与只读对话 |
 | **机制与安全** | [沙箱与权限](docs/sandbox.md) | Bubblewrap 隔离、网络边界、Ask/Auto/Allow 与 WSL2 排查 |
 | | [交互式命令执行](docs/execution.md) | 持久 Worker、Pipe/PTY、前后台 `write_stdin` / `/stdin` 与代码搜索 |
 | | [安全凭据管理](docs/secrets.md) | 掩码录入、作用域隔离、Fernet 持久化、MCP 消费绑定与流式脱敏 |
