@@ -238,12 +238,49 @@ def test_todo_list_middleware_and_compact_mode_removed(monkeypatch) -> None:
     assert sonnet_profile.system_prompt_suffix is not None
     assert "use_parallel_tool_calls" in sonnet_profile.system_prompt_suffix
 
-    # If upstream private profile lookup is unavailable, initialization degrades cleanly via public API.
+    # If upstream private profile lookup is unavailable, even a REAL Codex profile
+    # still eliminates TodoListMiddleware, write_todos, and the `todos` state channel.
+    monkeypatch.undo()
     monkeypatch.setattr(factory, "_lookup_harness_profile", lambda _m: None)
-    monkeypatch.setattr(factory, "get_model_provider", lambda _m: "custom")
-    monkeypatch.setattr(factory, "get_model_identifier", lambda _m: "fallback-model")
-    prepared_fallback = create_agent(model=scripted_model([AIMessage(content="ok")]), backend=StateBackend())
+    codex_fallback = ChatOpenAI(model="gpt-5.2-codex", api_key="sk-test")
+    prepared_fallback = create_agent(model=codex_fallback, backend=StateBackend())
     assert "write_todos" not in prepared_fallback.model_tool_names
+    assert "write_todos" not in prepared_fallback.graph.nodes["tools"].bound.tools_by_name
+    assert "todos" not in prepared_fallback.graph.channels
+
+
+def test_virtual_renderer_height_cache_tracks_fingerprint_on_collapse_and_reuses_on_resize() -> None:
+    """P2: Stable RenderUnit.key must not reuse stale expanded height estimates after single-card collapse."""
+    state = CliState(blocks=[
+        ToolBlock(
+            "tall-1", "execute", {"command": "pytest -q"},
+            output="\n".join(f"line-{i}" for i in range(10)),
+            artifact={"exit_code": 0, "running": False},
+            status="completed",
+        ),
+    ])
+    renderer = TranscriptRenderer(show_header=False)
+
+    # Materialize expanded card at width 80 (blank + title + branch + hidden hint + 3 tail lines = 7 rows).
+    doc_open = renderer.render_document(state, 80, lazy=False)
+    expanded_height = doc_open._virtual.unit_height(0)
+    assert expanded_height >= 5
+
+    # Resizing to width 100 while still expanded (lazy) reuses cached expanded height before materialization.
+    doc_resized = renderer.render_document(state, 100, lazy=True)
+    assert doc_resized._virtual.is_unit_materialized(0) is False
+    assert doc_resized._virtual.unit_height(0) == expanded_height
+    doc_resized.materialize_all()
+
+    # Collapsing the card changes fingerprint while keeping RenderUnit.key stable:
+    # lazy estimate must immediately drop the stale expanded height and match the exact collapsed height (2: blank + title).
+    state.toggle_card("card:tall-1")
+    doc_collapsed_lazy = renderer.render_document(state, 100, lazy=True)
+    assert doc_collapsed_lazy._virtual.unit_at_index(0).key == doc_open._virtual.unit_at_index(0).key
+    assert doc_collapsed_lazy._virtual.is_unit_materialized(0) is False
+    assert doc_collapsed_lazy._virtual.unit_height(0) == 2
+    doc_collapsed_lazy.materialize_all()
+    assert doc_collapsed_lazy._virtual.unit_height(0) == 2
 
 
 def test_single_card_toggle_updates_only_target_unit_in_long_session_and_streaming() -> None:

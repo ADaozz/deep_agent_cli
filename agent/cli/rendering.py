@@ -768,7 +768,7 @@ def _tool_unit(
             theme=theme, disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=block,
-        estimated_lines=1 if body_hidden else (4 if not expanded else max(4, min(40, block.output.count("\n") + 3))),
+        estimated_lines=(1 if after_user else 2) if body_hidden else (4 if not expanded else max(4, min(40, block.output.count("\n") + 3))),
         click_target=click_target,
         click_first_row_only=click_target is not None and not body_hidden,
     )
@@ -791,7 +791,7 @@ def _explore_unit(
             disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=members,
-        estimated_lines=1 if body_hidden else min(len(members), limits.explore_preview_items) + 4,
+        estimated_lines=(1 if after_user else 2) if body_hidden else min(len(members), limits.explore_preview_items) + 4,
         click_target=click_target,
         click_first_row_only=click_target is not None and not body_hidden,
     )
@@ -874,7 +874,7 @@ def _file_mutation_group_unit(
             disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=members,
-        estimated_lines=1 if body_hidden else min(len(members) * (limits.head_lines + 2) + 3, 24),
+        estimated_lines=(1 if after_user else 2) if body_hidden else min(len(members) * (limits.head_lines + 2) + 3, 24),
         click_target=click_target,
         click_first_row_only=click_target is not None and not body_hidden,
     )

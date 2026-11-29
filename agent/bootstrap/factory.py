@@ -106,6 +106,14 @@ class WorkspaceSummarizationMiddleware(SummarizationMiddleware):
         return (updated, True) if modified else (messages, False)
 
 
+class _DisabledTodoListMiddleware(AgentMiddleware):
+    """Public-API no-op replacement neutralizing any upstream TodoListMiddleware."""
+
+    @property
+    def name(self) -> str:
+        return TodoListMiddleware.__name__
+
+
 class HiddenToolsMiddleware(AgentMiddleware):
     """Filter middleware-provided tools too, without changing approval rules."""
 
@@ -435,6 +443,7 @@ def build_agent(
                 )] if skill_sources else []),
                 summarization,
                 compact_middleware,
+                _DisabledTodoListMiddleware(),
                 *([MCPMiddleware(mcp, mcp_tools)] if include_mcp else []),
                 *([HiddenToolsMiddleware(spec.hidden_tools)] if spec.hidden_tools else []),
             ],
@@ -606,20 +615,18 @@ def _disable_general_purpose_task(model: BaseChatModel) -> None:
     if existing is None:
         register_harness_profile(key, _NO_GP)
         return
-    has_todo_mw = any(isinstance(mw, TodoListMiddleware) for mw in existing.materialize_extra_middleware())
     raw_suffix = existing.system_prompt_suffix
     cleaned_suffix = (
         _strip_todo_prompt_sections(raw_suffix)
         if raw_suffix and _TODO_PROMPT_TOKEN in raw_suffix.lower()
         else None
     )
-    if has_todo_mw or cleaned_suffix is not None:
+    if cleaned_suffix is not None:
         register_harness_profile(
             key,
             HarnessProfile(
                 general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
                 excluded_tools=frozenset({_TODO_PROMPT_TOKEN}),
-                excluded_middleware=frozenset({TodoListMiddleware}) if has_todo_mw else frozenset(),
                 system_prompt_suffix=cleaned_suffix,
             ),
         )

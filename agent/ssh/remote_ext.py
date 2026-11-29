@@ -588,7 +588,7 @@ def _fs_commit_upload(message):
                 raise IsADirectoryError(f"Remote path is a directory: {raw}")
             if not stat.S_ISREG(existing_st.st_mode):
                 raise PermissionError(f"Refusing to overwrite non-regular file: {raw}")
-            target_mode = stat.S_IMODE(existing_st.st_mode)
+            target_mode = stat.S_IMODE(existing_st.st_mode) & 0o777
         else:
             target_mode = 0o644 & ~_current_umask()
         os.chmod(temp_path, target_mode)

@@ -1538,6 +1538,14 @@ def test_sftp_upload_preserves_existing_file_permissions_and_applies_default_for
                 f"Expected {name} to keep mode {oct(expected_mode)}, got {oct(stat.S_IMODE(path.stat().st_mode))}"
             )
 
+        # Special mode bits (e.g. sticky/setgid) must NOT be inherited on overwrite.
+        special_upload = remote_dir / "sticky_run.sh"
+        special_upload.write_text("old", encoding="utf-8")
+        special_upload.chmod(0o1755)
+        assert stat.S_IMODE(special_upload.stat().st_mode) == 0o1755
+        backend.upload_local_file("payload.txt", "sticky_run.sh")
+        assert stat.S_IMODE(special_upload.stat().st_mode) == 0o755
+
         # Newly uploaded file must match unified default file creation mode (same as backend.write()).
         backend.write("written_new.txt", "via-write")
         backend.upload_local_file("payload.txt", "uploaded_new.txt")
@@ -1751,6 +1759,14 @@ def test_sftp_download_preserves_existing_file_permissions_and_applies_umask_for
             assert stat.S_IMODE(dst.stat().st_mode) == mode, (
                 f"Expected {name} to keep mode {oct(mode)}, got {oct(stat.S_IMODE(dst.stat().st_mode))}"
             )
+
+        # Special mode bits (e.g. sticky/setgid) must NOT be inherited on download overwrite.
+        special_dl = local_dir / "sticky_deploy.sh"
+        special_dl.write_text("old", encoding="utf-8")
+        special_dl.chmod(0o1755)
+        assert stat.S_IMODE(special_dl.stat().st_mode) == 0o1755
+        conn.download_file(str(remote_src), special_dl)
+        assert stat.S_IMODE(special_dl.stat().st_mode) == 0o755
 
         # New downloaded file must follow default file creation mode (not mkstemp's 0600).
         probe = local_dir / "probe_default.txt"

@@ -364,7 +364,7 @@ class VirtualRenderer:
         self._post_render = post_render
         self._prepared: dict[Any, tuple[Any, Any, Any]] = {}
         self._rendered: dict[Any, tuple[Any, Any, RenderedUnit]] = {}
-        self._last_heights: dict[Any, int] = {}
+        self._last_heights: dict[Any, tuple[Any, int]] = {}
         self._width = 0
 
     @property
@@ -375,8 +375,8 @@ class VirtualRenderer:
         """Switch active render width; returns True if width changed."""
         if width == self._width:
             return False
-        for key, (_, _, rendered) in self._rendered.items():
-            self._last_heights[key] = rendered.line_count
+        for key, (_, fingerprint, rendered) in self._rendered.items():
+            self._last_heights[key] = (fingerprint, rendered.line_count)
         self._rendered.clear()
         self._width = width
         return True
@@ -403,8 +403,8 @@ class VirtualRenderer:
 
     def estimated_height(self, unit: RenderUnit[Any]) -> int:
         cached = self._last_heights.get(unit.key)
-        if cached is not None and cached >= 1:
-            return cached
+        if cached is not None and cached[0] == unit.fingerprint and cached[1] >= 1:
+            return cached[1]
         return max(1, int(unit.estimated_lines))
 
     def _get_prepared(self, unit: RenderUnit[Any]) -> Any:
@@ -431,7 +431,7 @@ class VirtualRenderer:
             self._post_render(unit, rendered)
         if width == self._width:
             self._rendered[unit.key] = (unit.owner, unit.fingerprint, rendered)
-        self._last_heights[unit.key] = rendered.line_count
+        self._last_heights[unit.key] = (unit.fingerprint, rendered.line_count)
         return rendered
 
     def build_document(

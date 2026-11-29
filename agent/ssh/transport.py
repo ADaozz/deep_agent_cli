@@ -316,7 +316,7 @@ class SSHConnection:
                     raise IsADirectoryError(f"Local path is a directory: {local_path}")
                 if not stat.S_ISREG(existing_st.st_mode):
                     raise PermissionError(f"Refusing to overwrite non-regular file: {local_path}")
-                target_mode = stat.S_IMODE(existing_st.st_mode)
+                target_mode = stat.S_IMODE(existing_st.st_mode) & 0o777
             else:
                 target_mode = 0o644 & ~_current_umask()
             os.chmod(temp_path, target_mode)
