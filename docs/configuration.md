@@ -563,7 +563,7 @@ subagents:
 `start_task` 参数不包含思考强度。
 子任务的权限跟随主 Agent。主 Agent 使用 Auto 时，子任务也使用 Auto 分类，需要人工确认的子任务操作会被阻止并反馈给父任务；主 Agent 使用 `allow` 时子任务使用 `allow`。
 子任务没有审批入口，因此 `ask` 下不提供委派工具；切换到 `ask` 之前启动的后台任务继续运行，仍可查看、取消和读取日志。
-`auto` 和 `allow` 都要求经过验证的 `SANDBOXED` 后端，委派不会在宿主上免审批执行。
+`auto` 和 `allow` 可用于经过验证的 `SANDBOXED` 或显式连接的 `REMOTE_SSH` 后端，委派不会在宿主上免审批执行。
 
 子 Agent 使用独立消息历史和内存 checkpoint，不继承主对话；共享主 Runner 的文件系统与
 SandboxPool。可使用文件工具、execute、已配置的网页工具、Skills 和 AGENTS.md，

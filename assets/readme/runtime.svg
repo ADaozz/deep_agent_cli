@@ -47,7 +47,7 @@
   <text x="808" y="211" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">独立 checkpoint</text>
   <rect x="796" y="266" width="160" height="70" rx="10" fill="#18131e" stroke="#3a2d46" stroke-width="1.4"/>
   <text x="808" y="290" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="600" fill="#efe4ec">执行 Backend</text>
-  <text x="808" y="311" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">SandboxPool</text>
+  <text x="808" y="311" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">本地沙箱 / SSH</text>
   <rect x="796" y="356" width="160" height="70" rx="10" fill="#18131e" stroke="#3a2d46" stroke-width="1.4"/>
   <text x="808" y="380" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="600" fill="#efe4ec">MCP 服务</text>
   <text x="808" y="401" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">宿主进程内连接</text>

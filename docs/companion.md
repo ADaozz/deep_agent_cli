@@ -6,7 +6,9 @@
   <img src="../assets/readme/companion.svg" alt="Lain Companion 架构" width="960" />
 </div>
 
-![主转录区与右侧 Lain Companion](../assets/readme/terminal.png)
+早期界面截图，当前头像与布局见下方说明。
+
+![早期主转录区与右侧 Lain Companion](../assets/readme/terminal.png)
 
 ---
 

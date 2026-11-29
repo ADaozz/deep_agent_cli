@@ -21,6 +21,7 @@
 <br />
 
 <img src="assets/readme/terminal.png" alt="Deep Agent CLI 终端界面：主转录区与右侧 Lain Companion" width="960" />
+<p>早期终端界面截图。当前版本使用静态像素头像，本机显示 Lain，SSH 显示 Muko Aoi。</p>
 
 </div>
 
@@ -51,7 +52,7 @@
 - **实时输出与后台运行**：命令支持设置 `yield_time`；到期时若进程仍在运行，工具先返回当前输出与 `execution_id`，进程继续在后台执行。支持 Pipe 与 PTY 两种模式。
 - **标准输入控制**：Agent 可通过 `write_stdin` 向运行中的进程写入输入、轮询输出或终止进程；用户也可以在终端输入 `/stdin` 接管交互输入（PTY 下 `Ctrl+C` / `Ctrl+D` 发送信号，Pipe 下取消或关闭输入，`Esc` 脱离而不终止进程）。
 - **代码搜索**：沙箱内置只读挂载的 `rg`（ripgrep），用于代码搜索与文件查找。
-- **远程 SSH 操作（`/ssh`）**：通过系统 OpenSSH `ControlMaster` 连接远程主机，在远端常驻零依赖标准库 Worker，将命令执行、文件工具与 SubAgent 整体切到远端主机，支持 `SecretStore` 凭据复用、TOFU 主机密钥确认、受审批的文件传输（`ssh_upload` / `ssh_download`）与动态本地端口转发（`/ssh forward`）；右侧 Lain Companion 同步切为远端资源、Git 与服务监控。
+- **远程 SSH 操作（`/ssh`）**：通过系统 OpenSSH `ControlMaster` 连接远程主机，在远端常驻零依赖标准库 Worker，将命令执行、文件工具与 SubAgent 整体切到远端主机，支持 `SecretStore` 凭据复用、TOFU 主机密钥确认、受审批的文件传输（`ssh_upload` / `ssh_download`）与动态本地端口转发（`/ssh forward`）；右侧角色切换为 Muko Aoi，同步展示远端资源、Git 与服务监控。
 
 ### SubAgent 委派
 
@@ -167,7 +168,7 @@ pipx upgrade deep-agent-cli
 
 ## 模型与扩展
 
-- **模型配置与切换**：`config.yaml` 支持按来源（provider）配置多个 OpenAI 兼容端点，支持 `chat_completions` 与 `responses`、自定义 `headers`（含 `{session_id}` 占位）、模型上下文窗口、图片输入能力和 `reasoning_efforts`。运行中可通过 `/model` 或 `Ctrl+P` / `Alt+P` 切换。
+- **模型配置与切换**：`config.yaml` 支持按来源（provider）配置多个 OpenAI 兼容端点，支持 `chat_completions` 与 `responses`、自定义 `headers`（含 `{session_id}` 占位）、模型上下文窗口、图片输入能力和 `reasoning_efforts`。空闲时通过 `/model` 选择模型；运行中按 `Ctrl+P` / `Alt+P` 排队切换，在下一次模型调用前生效。
 - **MCP 服务**：通过 `~/.deep-agent/mcp.json` 与 `/mcp` 管理 stdio 和 Streamable HTTP MCP 服务，支持 Bearer Token 与 OAuth 认证。所有 MCP 连接运行在宿主进程中，详见 [MCP 集成](docs/mcp.md)。
 - **Skills 与项目指令**：自动读取项目根目录 `AGENTS.md`；通过 `~/.deep-agent/skills/` 与项目内 Skills 复用操作流程，终端内通过 `/skill` 选择插入。
 
@@ -177,11 +178,11 @@ pipx upgrade deep-agent-cli
 
 | 控制层 | 机制 | 行为说明 |
 |---|---|---|
-| **权限模式** | `ask` / `auto` / `allow` | `ask` 对副作用工具逐次审批；`auto` 结合规则、Flash 审查与人工兜底；`allow` 免审批，仅在已验证沙箱下启用。运行中可通过 `/permission` 切换。 |
+| **权限模式** | `ask` / `auto` / `allow` | `ask` 对副作用工具逐次审批；`auto` 结合规则、Flash 审查与人工兜底；`allow` 免审批，可在已验证的本地沙箱或显式连接的 SSH 后端启用。运行中可通过 `/permission` 切换。 |
 | **沙箱隔离** | Bubblewrap（`restricted` / `full-access`） | 命令默认在无网、隔离 HOME 与显式挂载的持久沙箱中运行；启动自检失败时拒绝回落到宿主执行。运行中可通过 `/sandbox` 切换。 |
 | **凭据管理** | `SecretStore` + `StreamingSecretRedactor` | 通过 `request_human_input` 或 `/secrets` 以掩码输入录入凭据；Agent 只接收引用名，明文保存在宿主会话内存或 Fernet 加密存储（`0700`/`0600`）中，按 `sandbox`/`host` 作用域注入，并在流式输出、日志与审批面板中对已知值做精确替换。 |
 
-已知边界：普通文件工具、Web 工具与 MCP 在宿主进程执行而不经过 Bubblewrap；输出脱敏只针对已知凭据明文做精确匹配替换；沙箱内 `sudo` 提权保持禁用。详情见 [沙箱与权限](docs/sandbox.md) 与 [安全凭据管理](docs/secrets.md)。
+已知边界：本机文件工具经本地 Backend 访问授权路径；SSH 工作区文件操作由远端 Worker 执行。Web 与 MCP 仍在 CLI 宿主侧运行；输出脱敏只针对已知凭据明文做精确匹配替换；沙箱内 `sudo` 提权保持禁用。详情见 [沙箱与权限](docs/sandbox.md) 与 [安全凭据管理](docs/secrets.md)。
 
 ---
 

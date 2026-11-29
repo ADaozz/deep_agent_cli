@@ -56,7 +56,7 @@
 | [execution.svg](../assets/readme/execution.svg) | [交互式命令执行](execution.md) | 持久 Worker、单一写队列与前后台命令生命周期 |
 | [secrets.svg](../assets/readme/secrets.svg) | [安全凭据管理](secrets.md) | 凭据录入、存储确认、作用域注入与流式脱敏 |
 | [subagents.svg](../assets/readme/subagents.svg) | [SubAgent 委派](subagents.md) | SubAgent 并发控制、深度边界、通知队列与摘要日志 |
-| [companion.svg](../assets/readme/companion.svg) | [Lain Companion](companion.md) | 本地监控采样与 Talk To Lain 只读观察边界 |
+| [companion.svg](../assets/readme/companion.svg) | [Lain Companion](companion.md) | 本机 Lain 与 SSH Muko Aoi 的监控采样、像素头像及只读问答边界 |
 
 ### 历史记录
 

@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="520" viewBox="0 0 960 520" role="img" aria-labelledby="t d">
   <title id="t">产品架构概览</title>
-  <desc id="d">用户通过终端界面与 Agent Runtime 交互；主 Agent 与 SubAgent 调用模型服务和工具；命令进入 Bubblewrap 执行环境；Lain Companion 只读观察运行事件。</desc>
+  <desc id="d">用户通过终端界面与 Agent Runtime 交互；主 Agent 与 SubAgent 调用模型服务和工具；命令进入本地沙箱或 SSH 远端工作区；Lain Companion 只读观察运行事件。</desc>
   <defs><marker id="a-control" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#f18ab6"/></marker><marker id="a-data" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#b7a8c6"/></marker><marker id="a-observe" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 1 L10 5 L0 9 z" fill="#6fb3bf"/></marker></defs>
   <rect width="960" height="520" rx="14" fill="#0f0c13"/>
   <rect x="30" y="190" width="120" height="80" rx="10" fill="#18131e" stroke="#3a2d46" stroke-width="1.4"/>
@@ -33,7 +33,7 @@
   <text x="802" y="253" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">MCP · Skills</text>
   <rect x="790" y="330" width="140" height="90" rx="10" fill="#21182a" stroke="#f18ab6" stroke-width="1.4"/>
   <text x="802" y="354" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="600" fill="#efe4ec">执行环境</text>
-  <text x="802" y="375" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">Bubblewrap</text>
+  <text x="802" y="375" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">Bubblewrap / SSH</text>
   <text x="802" y="393" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="12" fill="#a08e9b">持久 Worker</text>
   <rect x="190" y="330" width="150" height="90" rx="10" fill="#18131e" stroke="#3a2d46" stroke-width="1.4" stroke-dasharray="5 4"/>
   <text x="202" y="354" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', 'Noto Sans CJK SC', sans-serif" font-size="14" font-weight="600" fill="#efe4ec">Lain Companion</text>

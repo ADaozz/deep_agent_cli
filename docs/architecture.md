@@ -123,10 +123,10 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 主 Agent 与后台子任务同时使用共享工作区，文件冲突仍只靠工具说明约束。进程退出时未完成或未送达的结果不进入 checkpoint，
 恢复后对应卡片显示中断，JSONL 日志仍可通过 `read_task` 查看。
 
-子任务使用已验证的 `SANDBOXED` Backend 和共享 Pool，以主任务的权限模式（`auto` 或 `allow`）执行文件工具、execute、
+子任务共享父级的本地沙箱或 SSH 工作区后端，以主任务的权限模式（`auto` 或 `allow`）执行文件工具、execute、
 已配置的网页工具和 Skills；不装载 MCP 或人工输入。在深度上限内可继续同步委派，并可读取自己直接子任务日志。
 子任务没有审批入口，所以主 Agent 处于 `ask` 时工厂不注册 `start_task`；`read_task` 和 `cancel_task` 仍然保留。
-`auto` 和 `allow` 本身要求已验证沙箱，委派不会落到宿主上。
+`auto` 和 `allow` 要求本地沙箱或已连接的 SSH 后端，委派不会落到宿主上。
 常规路径独立构造模型客户端，模型 Profile 可继承当前主模型，强度 `default/null` 使用模型原生默认，
 显式强度按目标模型校验；关闭子客户端不影响主客户端。自定义注入模型的兼容路径见 [配置参考](configuration.md#subagent-委派)。
 
@@ -218,11 +218,11 @@ sequenceDiagram
 | 概念 | 决定什么 | 实现位置 |
 |---|---|---|
 | `ask` / `auto` / `allow` | 工具调用前是否审批 | `agent/tools/catalog.py`（工具分类）、`agent/runtime/permissions.py`（可用性与 interrupt_on）、Deep Agents HITL |
-| `SANDBOXED` / `CUSTOM` | 进程在哪里运行、由谁隔离 | Backend 选择与沙箱配置 |
+| `SANDBOXED` / `REMOTE_SSH` / `CUSTOM` | 进程在哪里运行、由谁隔离 | Backend 选择与沙箱配置 |
 | `restricted` / `full-access` | 沙箱文件系统可见范围 | `SandboxConfig.mode` 与 Bubblewrap 挂载 |
 | `execute.network` | 选择有网或无网实例，受权限模式约束 | execute、网络上下文与 SandboxPool |
 
-`ask` 默认审批文件修改、每次 `execute`、每次 `web_search` 和 `web_fetch`，以及宿主 MCP 工具和 `mcp_add` / `mcp_remove`。`ls`、`read`、`mcp_list` 等只读查询免审批；通过 `execute` 调用 `rg` 的代码搜索仍需审批。`allow` 只在已知的 `SANDBOXED` 模式可用，免除工具审批，并使所有 execute 使用有网实例，即使参数为 `network=false`。`ask` 下的 `execute(network=true)` 仍需审批，获批后进入有网实例。
+`ask` 默认审批文件修改、每次 `execute`、每次 `web_search` 和 `web_fetch`，以及宿主 MCP 工具和 `mcp_add` / `mcp_remove`。`ls`、`read`、`mcp_list` 等只读查询免审批；通过 `execute` 调用 `rg` 的代码搜索仍需审批。`allow` 可在 `SANDBOXED` 或 `REMOTE_SSH` 下启用。在本地沙箱中，所有 execute 使用有网实例，即使参数为 `network=false`。`ask` 下的 `execute(network=true)` 仍需审批，获批后进入有网实例。
 
 找不到 `bwrap` 时启动失败，没有宿主机执行回退。`CUSTOM` 由调用方注入的 Backend 决定资源边界。`restricted` 与 `full-access` 只改变文件系统挂载，不改变审批，也不提权。`/sandbox` 在下一次模型调用前更换挂载并关闭当前会话的两个沙箱；模式不写入会话库，恢复会话时回到配置文件中的 `sandbox.mode`。
 

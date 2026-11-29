@@ -217,9 +217,9 @@ CUSTOM backend 保留调用方自己的规则。
 
 | 模式 | 需要确认的工具 | 可用条件 |
 |---|---|---|
-| `ask`（默认） | 副作用工具（`agent/tools/catalog.py` 的 `SIDE_EFFECT_TOOLS`：`execute`、`web_search`、`web_fetch`、`write`、`edit`、`delete`）、MCP 工具及 `mcp_add` / `mcp_remove`（`mcp_list` 免审批） | 所有执行模式 |
-| `auto` | Ask 不拦的工具、`web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网的 `execute` 直接放行。联网或 `full-access` 下的 `execute`、工作区外的文件变更由独立的 DeepSeek Flash 判断是否在用户授权范围内。未信任的 MCP 工具、`mcp_add` / `mcp_remove` 和自定义工具需人工确认 | `SANDBOXED` 且已配置 DeepSeek 来源级凭据 |
-| `allow` | 所有工具自动批准，包括宿主 MCP 工具、`mcp_add` 和 `mcp_remove`；所有 `execute` 开放宿主网络 | 仅 `SANDBOXED`；开启时需输入 `ALLOW` |
+| `ask`（默认） | 副作用工具（`agent/tools/catalog.py` 的 `SIDE_EFFECT_TOOLS`：`execute`、`web_search`、`web_fetch`、`write`、`edit`、`delete`、有副作用的 `write_stdin`、`ssh_upload`、`ssh_download`）、MCP 工具及 `mcp_add` / `mcp_remove`（`mcp_list` 免审批） | 所有执行模式 |
+| `auto` | 本地沙箱中，Ask 不拦的工具、`web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网的 `execute` 直接放行。联网或 `full-access` 下的 `execute`、工作区外的文件变更由独立的 DeepSeek Flash 判断是否在用户授权范围内。未信任的 MCP 工具、`mcp_add` / `mcp_remove` 和自定义工具需人工确认 | `SANDBOXED` 或 `REMOTE_SSH`，并已配置 DeepSeek 来源级凭据 |
+| `allow` | 所有工具自动批准，包括宿主 MCP 工具、`mcp_add` 和 `mcp_remove`；本地 `execute` 使用有网实例 | `SANDBOXED` 或 `REMOTE_SSH`；开启时需输入 `ALLOW` |
 
 - `/permission ask|auto|allow` 切换。空闲时立即生效；有任务运行或有待处理的审批、暂停时，在下一次模型调用前生效。切到 `allow` 不会自动批准已经在等待的审批。
 - `/sandbox restricted|full-access` 切换文件系统模式，时机与 `/permission` 相同。空闲时打开选择；运行中必须写出目标模式。`full-access` 会写入当前真实环境。待生效时底栏显示 pending。它不修改 `ask` / `auto` / `allow`，工具审批仍统一由 `/permission` 决定，也不写入会话目录。

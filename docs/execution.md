@@ -1,6 +1,6 @@
 # 交互式命令执行与代码搜索
 
-Deep Agent CLI 的命令执行并不只是“跑完一条命令后贴回一段静态输出”，而是基于 Bubblewrap 持久 Worker 构建的前后台可交互执行系统，同时将内建 `rg` 作为代码搜索与文件发现的统一入口。
+本地命令由 Bubblewrap 内的持久 Worker 执行。连接 SSH 后，命令在远端工作区执行。下图展示本地路径，包括增量输出、后台执行和交互输入。
 
 <div align="center">
   <img src="../assets/readme/execution.svg" alt="交互式命令执行生命周期" width="960" />
