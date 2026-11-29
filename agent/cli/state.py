@@ -131,6 +131,8 @@ class CliState:
     # File diffs expand in place. Ctrl+R toggles this; Ctrl+O also shows the full body.
     diffs_expanded: bool = False
     messages_expanded: bool = False
+    collapsed_cards: set[str] = field(default_factory=set)
+    view_revision: int = 0
     # Held by reference, not index: app-side filtering of `blocks` would
     # otherwise silently redirect stream deltas into an unrelated block.
     active_block: MessageBlock | None = None
@@ -206,8 +208,21 @@ class CliState:
         self.pending_user_ids.clear()
         self.usage.clear()
         self.subagent_nodes.clear()
+        self.collapsed_cards.clear()
+        self.view_revision += 1
         if not preserve_model_metrics:
             self.model_metrics_history.clear()
+
+    def toggle_card(self, card_id: str) -> bool:
+        """Toggle single-card disclosure folding for a tool card or grouped card."""
+        if not card_id:
+            return False
+        if card_id in self.collapsed_cards:
+            self.collapsed_cards.remove(card_id)
+        else:
+            self.collapsed_cards.add(card_id)
+        self.view_revision += 1
+        return True
 
     def load_model_metrics(self, history: list[dict[str, Any]]) -> None:
         self.model_metrics_history = [dict(metrics) for metrics in history]

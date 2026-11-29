@@ -35,6 +35,7 @@
 | 成功 | 绿色 `•`（默认 `#7ee2b8`；`classic` 为 `green`） | `_tool_status_marker` |
 | 等待审批或输入 | 黄色 `•`（默认 `#f6c177`；`classic` 为 `yellow`） | `_tool_status_marker` |
 | 失败、取消、中断、未确认 | 弱灰 `•`（默认 `#96829b`；`classic` 为 `#888888`） | `_tool_status_marker` |
+| 折叠三角 | 顶层工具卡片与分组卡片标题前缀带可点击三角：展开态为弱灰 `▾ `（`muted_text`，默认 `#96829b`），收起态为强调色 `▸ `（`palette.accent`，默认粉色 `#f18ab6`）；仅点击标题行切换单卡正文显隐，不干扰左键拖动选区复制，嵌套子任务行不加三角 | `_disclosure_span` / `hit_target_at` / `TranscriptNavigation` |
 | 工具标题 | 动作动词按 7 类语义主题色粗体（`action_command` / `action_mutation` / `action_delete` / `action_explore` / `action_web_mcp` / `action_agent` / `action_error`），后接高对比粗体目标操作数（`title_operand`）；Explore 子行动作词复用同一着色器且路径保持常规文本 | `_styled_action_heading` / `render_tool_preview` / `_command_card` / `_failure_card` / `_explore_group` / `_subagent_title` |
 | 状态后缀 | 弱灰（默认 `#96829b`；`classic` 为 `dim`） | `_tool_status_suffix` |
 | 树形连接线 | 弱灰 `├`、`│`、`└`（默认 `#786382`；`classic` 为 `dim`） | `_tree_branch` / `_tree_frame` / `_frame_text` |

@@ -7,7 +7,7 @@ import asyncio
 from typing import Any
 
 from prompt_toolkit.data_structures import Point
-from prompt_toolkit.mouse_events import MouseEventType
+from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 from prompt_toolkit.utils import get_cwidth
 
 from agent.cli.text_selection import TextSelection
@@ -27,6 +27,7 @@ class TranscriptNavigation(TextSelection):
         transcript_window: Callable[[], Window],
         invalidate: Callable[[], None],
         output: Callable[[], Output],
+        on_toggle_target: Callable[[str, str], bool] | None = None,
     ) -> None:
         super().__init__()
         self._copy_selection = _copy_selection
@@ -34,6 +35,8 @@ class TranscriptNavigation(TextSelection):
         self.transcript_window = transcript_window
         self.invalidate = invalidate
         self.output = output
+        self._on_toggle_target = on_toggle_target
+        self._click_down_pos: tuple[int, int] | None = None
         self.jump_message_id: str | None = None
         self.transcript_line_count = 1
         self.transcript_anchor: int | None = None
@@ -214,6 +217,7 @@ class TranscriptNavigation(TextSelection):
         if not self.update_pointer((row, column), event_type, button):
             return
         if event_type is MouseEventType.MOUSE_DOWN:
+            self._click_down_pos = (row, column) if button is MouseButton.LEFT else None
             self._stop_selection_scroll()
             # Reinforce mouse reporting so IDE terminals drop their native
             # selection overlay instead of stacking it on ours.
@@ -223,6 +227,8 @@ class TranscriptNavigation(TextSelection):
                 pass
         elif event_type is MouseEventType.MOUSE_MOVE:
             if self.selection_dragging:
+                if self._click_down_pos != (row, column):
+                    self._click_down_pos = None
                 top = self.transcript_top()
                 bottom = top + self.transcript_viewport_rows() - 1
                 edge = -1 if row <= top else (1 if row >= bottom else 0)
@@ -231,10 +237,17 @@ class TranscriptNavigation(TextSelection):
             else:
                 self._stop_selection_scroll()
         elif event_type is MouseEventType.MOUSE_UP:
+            down_pos = self._click_down_pos
+            self._click_down_pos = None
             self._stop_selection_scroll()
             selected = self._selected_transcript_text()
             if selected:
                 self._copy_selection(selected)
+            elif down_pos == (row, column) and self._on_toggle_target is not None:
+                document = self._transcript_document()
+                hit = document.hit_target_at(row) if hasattr(document, "hit_target_at") else None
+                if hit is not None:
+                    self._on_toggle_target(hit[0], hit[1])
         self.invalidate()
 
     def _select_below_transcript(self, event: Any) -> bool:

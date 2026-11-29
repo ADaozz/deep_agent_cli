@@ -239,7 +239,7 @@ def test_subagent_title_cjk_status_suffixes_and_nested_tree_stay_single_line():
 
     mixed = '分析并修复中文长任务描述与 English mixed tokens ' * 6
     # Background + terminal suffixes keep markers, prefix, background tag, and status suffix intact.
-    for width in (56, 80, 120):
+    for width in (58, 80, 120):
         for status, is_error, bg, expected_suffix in (
             ('running', False, True, ' · background'),
             ('error', True, True, ' · background — failed'),
@@ -377,13 +377,13 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     state.apply(RunEvent(type='subagents_changed', result={'count': 9}))
     assert state.subagent_count == 4
     text = plain(render_transcript(state, 120))
-    assert '▾' not in text and '▸' not in text
     assert 'Running SubAgent · RunController 取消传播' in text
     assert 'Running SubAgent · 异步调用与资源回收' in text
     assert 'general-purpose' not in text and 'tok' not in text and 'tps' not in text
     child = next(line for line in text.splitlines() if 'RunController 取消传播' in line).rstrip()
     parent = next(line for line in text.splitlines() if '执行与取消链路' in line).rstrip()
-    # Nested rows reuse the root title; only the tree prefix is added.
+    # Root card carries disclosure triangle; nested rows reuse the root title with only the tree prefix.
+    assert '▾ ' in parent and '▾' not in child and '▸' not in child
     assert child[child.index('Running SubAgent'):] == 'Running SubAgent · RunController 取消传播'
     assert parent[parent.index('Running SubAgent'):] == 'Running SubAgent · 执行与取消链路'
     assert '├ ' in child and '├─' not in child
@@ -399,7 +399,8 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     assert state.subagent_count == 3
     text = plain(render_transcript(state, 120))
     assert 'SubAgent · RunController 取消传播' in text and 'Running SubAgent · 异步调用与资源回收' in text
-    assert '▾' not in text
+    child_done = next(line for line in text.splitlines() if 'RunController 取消传播' in line)
+    assert '▾' not in child_done and '▸' not in child_done
     answer = next(line for line in text.splitlines() if '取消传播已核对' in line)
     assert '│' in answer and '├' not in answer
     assert answer.index('取消传播已核对') == text.splitlines()[text.splitlines().index(answer) - 1].index('SubAgent')
@@ -412,7 +413,8 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     assert state.subagent_count == 2
     settled = plain(render_transcript(state, 120))
     assert 'SubAgent · RunController 取消传播' in settled and 'SubAgent · 异步调用与资源回收' in settled
-    assert '▾' not in settled and '▸' not in settled
+    nested_lines = [line for line in settled.splitlines() if '├' in line or '└' in line]
+    assert all('▾' not in line and '▸' not in line for line in nested_lines)
 
     state.apply(RunEvent(
         type='tool_completed', name='start_task', tool_call_id='card-a',
@@ -470,11 +472,12 @@ def test_failed_child_shows_its_reason_on_its_own_row():
     assert state.blocks[0].status == 'running' and not state.blocks[0].is_error
     assert state.subagent_count == 2
     text = plain(render_transcript(state, 120))
-    assert '▾' not in text and 'Running SubAgent · Ask / Auto 审批' in text
+    assert 'Running SubAgent · Ask / Auto 审批' in text
     assert 'SubAgent · Flash 审批与恢复' in text
     assert '— failed' in text and 'model unavailable' in text
     failed = next(line for line in text.splitlines() if 'Flash 审批与恢复' in line)
     reason = next(line for line in text.splitlines() if 'model unavailable' in line)
+    assert '▾' not in failed and '▸' not in failed
     assert '├' not in reason and reason.startswith(' ' * failed.index('SubAgent'))
     # A late progress tick must not reopen the failed row or add it back to the count.
     _task_update(
@@ -489,7 +492,8 @@ def test_failed_child_shows_its_reason_on_its_own_row():
     assert state.blocks[0].status == 'running'
     assert state.subagent_count == 1
     settled = plain(render_transcript(state, 120))
-    assert '▾' not in settled and '▸' not in settled
+    nested_settled = [line for line in settled.splitlines() if '├' in line or '└' in line]
+    assert all('▾' not in line and '▸' not in line for line in nested_settled)
     assert '— failed' in settled and 'model unavailable' in settled
 
 

@@ -276,6 +276,8 @@ class RenderUnit(Generic[ModelT]):
     owner: Any = None
     estimated_lines: int = 1
     meta: Any = None
+    click_target: tuple[str, str] | None = None
+    click_first_row_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -525,6 +527,34 @@ class VirtualDocument:
         if row >= self._line_count:
             return len(self._units) - 1
         return self._bit.find_index(row)
+
+    def hit_target_at(self, row: int) -> tuple[str, str] | None:
+        """Return ``(kind, target_id)`` if ``row`` lands on an interactive disclosure row."""
+        if not self._units or row < 0 or row >= self._line_count:
+            return None
+        unit_index = self.unit_index_at(row)
+        if unit_index < 0:
+            return None
+        unit = self._units[unit_index]
+        if unit.click_target is None:
+            return None
+        self.materialize_unit(unit_index)
+        rendered = self._materialized[unit_index]
+        if rendered is None:
+            return None
+        local_row = row - self.unit_start(unit_index)
+        if local_row < 0 or local_row >= rendered.line_count:
+            return None
+        if not any(text.strip() for _, text in rendered.get_line(local_row)):
+            return None
+        if unit.click_first_row_only:
+            first_non_blank = next(
+                (i for i in range(rendered.line_count) if any(t.strip() for _, t in rendered.get_line(i))),
+                0,
+            )
+            if local_row != first_non_blank:
+                return None
+        return unit.click_target
 
     def materialize_unit(self, index: int) -> int:
         """Ensure unit `index` is rendered at `self.width`; return `new_h - old_h`."""

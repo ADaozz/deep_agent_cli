@@ -332,6 +332,7 @@ class CliApplication:
             transcript_window=lambda: self.transcript_window,
             invalidate=lambda: self.application.invalidate(),
             output=lambda: self.application.output,
+            on_toggle_target=self._toggle_transcript_target,
         )
         self.run_dispatch = RunDispatch(
             execute_command=lambda command, arg: command.handler(self, arg),
@@ -1089,6 +1090,7 @@ class CliApplication:
             ("F2", "Reopen a pending interaction"),
             ("Ctrl+T", "Toggle thinking"),
             ("Ctrl+B", "Toggle long messages"),
+            ("Click card title", "Collapse or expand a tool card"),
             ("Mouse drag", "Select and copy transcript text"),
             ("Ctrl+V / Alt+V", "Paste image or text"),
             ("Ctrl+C", "Clear input or exit"),
@@ -1726,6 +1728,12 @@ class CliApplication:
         document = self._renderer.render_document(self.state, self._width(), lazy=True)
         self.transcript.transcript_line_count = document.line_count
         return document
+
+    def _toggle_transcript_target(self, kind: str, target_id: str) -> bool:
+        if kind == "card" and self.state.toggle_card(target_id):
+            self.application.invalidate()
+            return True
+        return False
 
     def _interaction_text(self):  # type: ignore[no-untyped-def]
         return to_formatted_text(ANSI(render_interaction(self.dialogs.current, self._width(), theme=self.theme)))

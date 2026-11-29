@@ -641,7 +641,7 @@ def test_failed_execute_shows_real_exit_code_command_and_compact_output() -> Non
     block = state.blocks[0]
     assert isinstance(block, ToolBlock) and block.exit_code == 7
     collapsed = _plain(render_transcript(state, 100))
-    assert "• Failed (exit 7) git push origin main" in collapsed
+    assert "• ▾ Failed (exit 7) git push origin main" in collapsed
     assert "└ output" in collapsed
     assert "detail 9" in collapsed
     assert "detail 0" not in collapsed
@@ -1107,7 +1107,7 @@ def test_edit_waiting_shows_summary_only_without_guessed_lines() -> None:
         status="waiting",
     )])
     rendered = _plain(render_transcript(state, 80))
-    assert "• Editing /workspace/tests/test_cache.py — waiting for input" in rendered
+    assert "• ▾ Editing /workspace/tests/test_cache.py — waiting for input" in rendered
     assert "--- a/workspace/tests/test_cache.py" not in rendered
     assert "+++ b/workspace/tests/test_cache.py" not in rendered
     assert "@@" not in rendered
@@ -1115,7 +1115,7 @@ def test_edit_waiting_shows_summary_only_without_guessed_lines() -> None:
     assert "- keep-0" not in rendered
     for flag in ("diffs_expanded", "tools_expanded"):
         expanded = _plain(render_transcript(CliState(blocks=state.blocks, **{flag: True}), 80))
-        assert "• Editing /workspace/tests/test_cache.py — waiting for input" in expanded
+        assert "• ▾ Editing /workspace/tests/test_cache.py — waiting for input" in expanded
         assert "?" not in expanded
 
 
@@ -1647,10 +1647,10 @@ def test_write_operation_artifact_controls_create_and_overwrite_titles() -> None
         {"file_path": path, "old_string": "", "new_string": "hello"},
         artifact={"operation": "create", "edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
     )
-    assert "• Created /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[created]), 100))
-    assert "• Wrote /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[overwritten]), 100))
-    assert "• write workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[unknown]), 100))
-    assert "• Edited /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[edited]), 100))
+    assert "• ▾ Created /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[created]), 100))
+    assert "• ▾ Wrote /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[overwritten]), 100))
+    assert "• ▾ write workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[unknown]), 100))
+    assert "• ▾ Edited /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[edited]), 100))
 
 
 def test_file_mutation_normalizer_produces_semantics_and_compact_rows() -> None:
@@ -1935,7 +1935,7 @@ def test_write_empty_file_has_no_fabricated_diff() -> None:
         tool_call_id="write-empty-created", name="write", arguments=args,
         artifact={"operation": "create"}, status="completed",
     )
-    assert "• Created /workspace/empty.md" in _plain(render_transcript(CliState(blocks=[created]), 100))
+    assert "• ▾ Created /workspace/empty.md" in _plain(render_transcript(CliState(blocks=[created]), 100))
 
 
 def test_edit_preview_counts_added_deleted() -> None:
@@ -2606,7 +2606,7 @@ def test_run_cancelled_keeps_streamed_tool_output() -> None:
     assert tool.is_error
     assert state.status == "Cancelled"
     rendered = _plain(render_transcript(state, 100))
-    assert "• Cancelled" in rendered
+    assert "• ▾ Cancelled" in rendered
     assert "Failed (exit 1)" not in rendered
 
 

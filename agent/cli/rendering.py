@@ -380,6 +380,11 @@ class TranscriptDocument:
         if self._virtual is not None:
             self._virtual.materialize_all()
 
+    def hit_target_at(self, row: int) -> tuple[str, str] | None:
+        if self._virtual is None:
+            return None
+        return self._virtual.hit_target_at(row)
+
     def get_line(self, index: int) -> StyleAndTextTuples:
         if self._virtual is not None:
             return self._virtual.get_line(index)
@@ -457,7 +462,7 @@ def transcript_units(
         return [_header_unit(theme), *units]
     settings = (
         timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
-        state.tools_expanded, state.tasks_expanded, state.diffs_expanded, theme.key,
+        state.tools_expanded, state.tasks_expanded, state.diffs_expanded, state.view_revision, theme.key,
     )
     kept = 0
     if memo.settings == settings:
@@ -499,6 +504,34 @@ def _units_from(
     return units, ends
 
 
+def _card_id(block: ToolBlock) -> str:
+    return f"card:{block.tool_call_id or id(block)}"
+
+
+def _disclosure_span(disclosure: str, *, theme: TuiTheme = DEFAULT_THEME) -> tuple[str, str]:
+    """Global disclosure triangle style: collapsed '▸' uses theme accent (pink), expanded '▾' uses muted gray."""
+    if not disclosure:
+        return "", ""
+    if "▸" in disclosure:
+        return disclosure, to_rich_style(theme.palette.accent)
+    return disclosure, to_rich_style(theme.tokens.muted_text)
+
+
+def _single_line_title(title: Text, width: int) -> Text:
+    lines = title.split("\n")
+    single = lines[0].copy()
+    if len(lines) > 1:
+        single.append(" …")
+    single.truncate(max(1, width - 2), overflow="ellipsis")
+    return single
+
+
+def _card_disclosure(state: CliState, block: ToolBlock) -> tuple[str, bool, tuple[str, str]]:
+    card_id = _card_id(block)
+    collapsed = card_id in state.collapsed_cards
+    return ("▸ " if collapsed else "▾ "), collapsed, ("card", card_id)
+
+
 def _next_unit(
     blocks: list[Any], index: int, block: Any, after_user: bool,
     state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
@@ -526,9 +559,11 @@ def _next_unit(
                 break
             group.append(candidate)
         if len(group) > 1:
+            disclosure, collapsed, click_target = _card_disclosure(state, group[0])
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state), theme=theme,
+                disclosure=disclosure, body_hidden=collapsed, click_target=click_target,
             ), index + len(group)
     if not state.tools_expanded and _is_explore(block):
         group = [block]
@@ -539,7 +574,11 @@ def _next_unit(
                 break
             group.append(next_block)
             index += 1
-        return _explore_unit(group, limits=limits, after_user=after_user, theme=theme), index
+        disclosure, collapsed, click_target = _card_disclosure(state, group[0])
+        return _explore_unit(
+            group, limits=limits, after_user=after_user, theme=theme,
+            disclosure=disclosure, body_hidden=collapsed, click_target=click_target,
+        ), index
     if _is_mergeable_modify(block):
         group = [block]
         while index + len(group) < len(blocks):
@@ -548,9 +587,11 @@ def _next_unit(
                 break
             group.append(candidate)
         if len(group) > 1:
+            disclosure, collapsed, click_target = _card_disclosure(state, group[0])
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state), theme=theme,
+                disclosure=disclosure, body_hidden=collapsed, click_target=click_target,
             ), index + len(group)
     if _is_mergeable_overwrite(block):
         group = [block]
@@ -560,13 +601,17 @@ def _next_unit(
                 break
             group.append(candidate)
         if len(group) > 1:
+            disclosure, collapsed, click_target = _card_disclosure(state, group[0])
             return _file_mutation_group_unit(
                 group, state.tools_expanded, limits=limits, after_user=after_user,
                 files_full=_files_expanded(state), theme=theme,
+                disclosure=disclosure, body_hidden=collapsed, click_target=click_target,
             ), index + len(group)
+    disclosure, collapsed, click_target = _card_disclosure(state, block)
     return _tool_unit(
         block, state.tools_expanded, limits=limits, after_user=after_user,
         tasks_expanded=state.tasks_expanded, files_full=_files_expanded(state), theme=theme,
+        disclosure=disclosure, body_hidden=collapsed, click_target=click_target,
     ), index + 1
 
 
@@ -632,40 +677,50 @@ def _tool_unit(
     block: ToolBlock, expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, tasks_expanded: bool = False, files_full: bool = False,
     theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False, click_target: tuple[str, str] | None = None,
 ) -> TranscriptUnit[Any]:
     del width
     full = expanded or files_full
     return RenderUnit(
-        key=("tool", id(block), expanded, tasks_expanded, files_full),
-        fingerprint=(block.revision, expanded, tasks_expanded, files_full, _live_tick(block), limits, after_user, theme.key),
+        key=("tool", id(block), expanded, tasks_expanded, files_full, disclosure, body_hidden),
+        fingerprint=(
+            block.revision, expanded, tasks_expanded, files_full, _live_tick(block),
+            limits, after_user, theme.key, disclosure, body_hidden,
+        ),
         prepare=lambda: _prepare_tool_model(block, limits=limits, full=full, theme=theme),
         layout=lambda prepared, w: render_tool_preview(
             block, prepared[0], expanded=expanded, width=w, limits=limits,
             after_user=after_user, tasks_expanded=tasks_expanded,
             mutation_highlighter=prepared[1], section_highlighters=prepared[2],
-            theme=theme,
+            theme=theme, disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=block,
-        estimated_lines=4 if not expanded else max(4, min(40, block.output.count("\n") + 3)),
+        estimated_lines=1 if body_hidden else (4 if not expanded else max(4, min(40, block.output.count("\n") + 3))),
+        click_target=click_target,
+        click_first_row_only=click_target is not None and not body_hidden,
     )
 
 
 def _explore_unit(
     blocks: list[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False, click_target: tuple[str, str] | None = None,
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
     tick = next((item for item in (_live_tick(block) for block in members) if item is not None), None)
     return RenderUnit(
-        key=("explore", id(members[0])),
-        fingerprint=(tuple(item.revision for item in members), tick, limits, after_user, theme.key),
+        key=("explore", id(members[0]), disclosure, body_hidden),
+        fingerprint=(tuple(item.revision for item in members), tick, limits, after_user, theme.key, disclosure, body_hidden),
         prepare=lambda: [build_tool_preview(block, limits=limits) for block in members],
         layout=lambda previews, w: _explore_group(
             members, w, limits=limits, after_user=after_user, previews=previews, theme=theme,
+            disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=members,
-        estimated_lines=min(len(members), limits.explore_preview_items) + 4,
+        estimated_lines=1 if body_hidden else min(len(members), limits.explore_preview_items) + 4,
+        click_target=click_target,
+        click_first_row_only=click_target is not None and not body_hidden,
     )
 
 
@@ -727,13 +782,15 @@ def _prepare_file_mutation_group(
 def _file_mutation_group_unit(
     blocks: list[ToolBlock], expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, files_full: bool = False, theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False, click_target: tuple[str, str] | None = None,
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
     return RenderUnit(
-        key=("file_mutation_group", id(members[0]), expanded, files_full),
+        key=("file_mutation_group", id(members[0]), expanded, files_full, disclosure, body_hidden),
         fingerprint=tuple(block.revision for block in members) + (
             tuple(id(block) for block in members), expanded, files_full, limits, after_user, theme.key,
+            disclosure, body_hidden,
         ),
         prepare=lambda: _prepare_file_mutation_group(
             members, expanded, limits=limits, files_full=files_full, theme=theme,
@@ -741,9 +798,12 @@ def _file_mutation_group_unit(
         layout=lambda prepared, w: render_tool_preview(
             members[-1], prepared[0], expanded=False, width=w, limits=limits, after_user=after_user,
             mutation_highlighter=prepared[1], section_highlighters=prepared[2], theme=theme,
+            disclosure=disclosure, body_hidden=body_hidden,
         ),
         owner=members,
-        estimated_lines=min(len(members) * (limits.head_lines + 2) + 3, 24),
+        estimated_lines=1 if body_hidden else min(len(members) * (limits.head_lines + 2) + 3, 24),
+        click_target=click_target,
+        click_first_row_only=click_target is not None and not body_hidden,
     )
 
 
@@ -1437,6 +1497,7 @@ def _preview_label(preview: ToolPreview) -> str:
 def _explore_group(
     blocks: Sequence[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
     previews: Sequence[ToolPreview] | None = None, theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False,
 ) -> Any:
     previews = list(previews) if previews is not None else [build_tool_preview(block, limits=limits) for block in blocks]
     running = any(block.status == "running" for block in blocks)
@@ -1462,12 +1523,15 @@ def _explore_group(
     )
     title = Text.assemble(
         (f"{symbol} ", color),
+        *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
         heading,
         (f" · {len(failed)} failed", muted) if failed else ("", ""),
         (f" · {interrupted} interrupted", muted) if interrupted else ("", ""),
         (suffix, muted),
     )
     title.truncate(max(1, width - 1), overflow="ellipsis")
+    if body_hidden:
+        return Group(*([] if after_user else [Text("")]), title)
     rows: list[Text] = []
     hidden = count - limits.explore_preview_items
     if hidden > 0:
@@ -1536,6 +1600,8 @@ def render_tool_preview(
     mutation_highlighter: Any = None,
     section_highlighters: dict[str, Any] | None = None,
     theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "",
+    body_hidden: bool = False,
 ) -> Any:
     """Generic tool card: status, spinner, colors, folding — no tool semantics."""
     if preview.command_execution is not None:
@@ -1543,10 +1609,13 @@ def render_tool_preview(
             block.output, preview.command_execution, expanded, width,
             limits=limits, after_user=after_user, heading=preview.title,
             action_label=preview.action_label, action_category=preview.action_category,
-            theme=theme,
+            theme=theme, disclosure=disclosure, body_hidden=body_hidden,
         )
     if preview.kind == "failure":
-        return _failure_card(block, preview, expanded, width, after_user=after_user, theme=theme)
+        return _failure_card(
+            block, preview, expanded, width, after_user=after_user, theme=theme,
+            disclosure=disclosure, body_hidden=body_hidden,
+        )
     console = console_for_width(width)
     t = theme.tokens
     muted = to_rich_style(t.muted_text)
@@ -1557,6 +1626,7 @@ def render_tool_preview(
             block.status, preview.target, is_error=block.is_error,
             background=is_background_launch(block.name, block.arguments),
             max_width=max(1, width - 2),
+            disclosure=disclosure,
             theme=theme,
         )
     else:
@@ -1569,7 +1639,11 @@ def render_tool_preview(
             category=preview.action_category,
             theme=theme,
         )
-        title = Text.assemble((f"{symbol} ", color), styled_summary)
+        title = Text.assemble(
+            (f"{symbol} ", color),
+            *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
+            styled_summary,
+        )
         mutation = preview.file_mutation
         counts = preview.detail if preview.detail.startswith("(+") and preview.detail.endswith(")") else ""
         if mutation is not None and mutation.diff is not None and counts:
@@ -1581,6 +1655,12 @@ def render_tool_preview(
         elif preview.group == "mutation" and preview.detail:
             title.append(f" {preview.detail}", style=to_rich_style(t.title_operand))
         title.append(suffix, style=muted)
+    if body_hidden:
+        return Padding(
+            Group(_single_line_title(title, width)),
+            (0 if after_user else 1, 0, 0, 0),
+            expand=False,
+        )
     # Same wrap/indent as execute and failure cards: first visual row keeps the
     # status marker; wrapped rows indent under the title text.
     body: list[Any] = list(_wrap_card_line(title, console, width, theme=theme))
@@ -1637,6 +1717,7 @@ def _subagent_title(
     is_error: bool = False,
     background: bool = False,
     max_width: int | None = None,
+    disclosure: str = "",
     theme: TuiTheme = DEFAULT_THEME,
 ) -> Text:
     """The one SubAgent title. Every depth uses it; only the tree prefix changes."""
@@ -1653,6 +1734,7 @@ def _subagent_title(
     if max_width is not None:
         fixed_width = (
             get_cwidth(marker)
+            + get_cwidth(disclosure)
             + get_cwidth(prefix)
             + get_cwidth(bg_suffix)
             + get_cwidth(status_suffix)
@@ -1662,7 +1744,7 @@ def _subagent_title(
             description = _truncate_cells(description, desc_budget)
             summary = f"{prefix}{description}{bg_suffix}"
         else:
-            summary_budget = max(0, max_width - get_cwidth(marker) - get_cwidth(status_suffix))
+            summary_budget = max(0, max_width - get_cwidth(marker) - get_cwidth(disclosure) - get_cwidth(status_suffix))
             summary = _truncate_cells(f"{label}{bg_suffix}", summary_budget)
     else:
         summary = f"{prefix}{description}{bg_suffix}"
@@ -1672,7 +1754,11 @@ def _subagent_title(
         category="error" if failed else "agent",
         theme=theme,
     )
-    title = Text.assemble((marker, color), styled_summary)
+    title = Text.assemble(
+        (marker, color),
+        *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
+        styled_summary,
+    )
     if max_width is not None and get_cwidth(title.plain) + get_cwidth(status_suffix) > max_width:
         status_suffix = _truncate_cells(status_suffix, max(0, max_width - get_cwidth(title.plain)))
     title.append(status_suffix, style=to_rich_style(theme.tokens.muted_text))
@@ -1737,6 +1823,7 @@ def _command_card(
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
     heading: str = "", action_label: str = "", action_category: ActionCategory = "command",
     theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False,
 ) -> Any:
     """Render the current output snapshot; every delta rebuilds this card."""
     status = preview.status
@@ -1754,9 +1841,18 @@ def _command_card(
         theme=theme,
     )
     title = Text.assemble(
-        (f"{symbol} ", color), styled_heading, (suffix, muted),
+        (f"{symbol} ", color),
+        *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
+        styled_heading,
+        (suffix, muted),
     )
     console = console_for_width(width)
+    if body_hidden:
+        return Padding(
+            Group(_single_line_title(title, width)),
+            (0 if after_user else 1, 0, 0, 0),
+            expand=False,
+        )
     body: list[Any] = []
     command_lines = _wrap_card_line(title, console, width, theme=theme)
     if not expanded and len(command_lines) > limits.head_lines:
@@ -1941,6 +2037,7 @@ def _mutation_body(
 def _failure_card(
     block: ToolBlock, preview: ToolPreview, expanded: bool, width: int, *,
     after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
+    disclosure: str = "", body_hidden: bool = False,
 ) -> Any:
     symbol, color = _tool_status_marker("error", theme=theme)
     muted = to_rich_style(theme.tokens.muted_text)
@@ -1951,9 +2048,16 @@ def _failure_card(
         category="error",
         theme=theme,
     )
-    title = Text.assemble((f"{symbol} ", color), styled_heading)
+    title = Text.assemble(
+        (f"{symbol} ", color),
+        *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
+        styled_heading,
+    )
     console = console_for_width(width)
     body: list[Any] = [] if after_user else [Text("")]
+    if body_hidden:
+        body.append(_single_line_title(title, width))
+        return Group(*body)
     body.extend(_wrap_card_line(title, console, width, theme=theme))
     if expanded:
         lines = _card_output(block, preview).strip().splitlines()

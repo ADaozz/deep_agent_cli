@@ -88,14 +88,14 @@ def test_action_verb_coloring_across_all_categories_and_themes() -> None:
     plain_terminal = "\n".join(line.rstrip() for line in plain(render_transcript(state, 100, theme=TERMINAL_THEME)).splitlines())
     # Visible plain text layout is 100% invariant across all themes.
     assert plain_default == plain_violet == plain_terminal
-    assert "• Ran pytest -q" in plain_default
-    assert "• Edited /workspace/a.py (+1 -1)" in plain_default
-    assert "• Deleted /workspace/old.py" in plain_default
-    assert "• Explored 2 items" in plain_default
-    assert '• Searched Web "python"' in plain_default
-    assert "• MCP · Srv · ping" in plain_default
-    assert "• SubAgent · Review module" in plain_default
-    assert "• Failed Editing /workspace/b.py" in plain_default
+    assert "• ▾ Ran pytest -q" in plain_default
+    assert "• ▾ Edited /workspace/a.py (+1 -1)" in plain_default
+    assert "• ▾ Deleted /workspace/old.py" in plain_default
+    assert "• ▾ Explored 2 items" in plain_default
+    assert '• ▾ Searched Web "python"' in plain_default
+    assert "• ▾ MCP · Srv · ping" in plain_default
+    assert "• ▾ SubAgent · Review module" in plain_default
+    assert "• ▾ Failed Editing /workspace/b.py" in plain_default
 
     # Lain Violet renders pink/purple/peach/mint/rose ANSI codes per action verb category.
     ansi_violet = render_transcript(state, 100, theme=LAIN_VIOLET_THEME)

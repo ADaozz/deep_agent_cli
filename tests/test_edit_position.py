@@ -282,11 +282,11 @@ def test_edit_without_valid_position_metadata_shows_summary_only() -> None:
         assert preview.file_mutation.diff is None
         assert preview.lines == ()
         rendered = _plain(render_transcript(CliState(blocks=[block]), 100))
-        assert "• Edited /workspace/app.py" in rendered
+        assert "• ▾ Edited /workspace/app.py" in rendered
         assert "?" not in rendered
         assert "(+" not in rendered
     waiting_rendered = _plain(render_transcript(CliState(blocks=[waiting]), 100))
-    assert "• Editing /workspace/app.py — waiting for input" in waiting_rendered
+    assert "• ▾ Editing /workspace/app.py — waiting for input" in waiting_rendered
     assert "?" not in waiting_rendered
     assert "(+" not in waiting_rendered
 

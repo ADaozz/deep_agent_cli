@@ -357,7 +357,7 @@ def test_multiple_write_stdin_polls_accumulate_and_settle_consistently(tmp_path:
     assert live.blocks[0].output == "boot\nstep-1\nstep-2\nbye\n"  # type: ignore[union-attr]
     assert _render_lines(live) == _render_lines(restored) == [
         "",
-        "• Ran repl",
+        "• ▾ Ran repl",
         "  └ output",
         "    … 1 earlier output lines hidden · Ctrl+O to expand",
         "    step-1",
@@ -417,7 +417,7 @@ def test_terminal_before_execute_tool_return_ignores_late_running_update() -> No
     assert tool.artifact["running"] is False
     assert _render_lines(state) == [
         "",
-        "• Ran fast-job",
+        "• ▾ Ran fast-job",
         "  └ output",
         "    done-output",
     ]
@@ -493,7 +493,7 @@ def test_persisted_execution_output_matches_between_live_and_history_paths() -> 
 
     assert _render_lines(live) == _render_lines(restored) == [
         "",
-        "• Failed (exit 1) pytest",
+        "• ▾ Failed (exit 1) pytest",
         "  └ output",
         "    … 1 earlier output lines hidden · Ctrl+O to expand",
         "    beta",
@@ -574,15 +574,15 @@ def test_restore_executions_running_finished_and_missing_unconfirmed(tmp_path: P
 
     assert _render_lines(restored, width=120) == [
         "",
-        "⠼ Running tail -f app.log · exec-still · interactive",
+        "⠼ ▾ Running tail -f app.log · exec-still · interactive",
         "  └ output",
         "    still-alive",
         "",
-        "• Failed (exit 3) make build",
+        "• ▾ Failed (exit 3) make build",
         "  └ output",
         "    finished-err",
         "",
-        "• Running sleep 60 · exec-gone — interrupted (completion unconfirmed)",
+        "• ▾ Running sleep 60 · exec-gone — interrupted (completion unconfirmed)",
         "  └ output",
         "    before-crash",
     ]
@@ -625,7 +625,7 @@ def test_truncated_log_path_and_notice_rendered_once_even_with_embedded_footer()
     ])
     assert _render_lines(state_clean, 140) == lines_fallback == [
         "",
-        "• Ran cat big.txt",
+        "• ▾ Ran cat big.txt",
         "  └ output",
         "    tail line 1",
         "    tail line 2",

@@ -16,7 +16,8 @@ from deepagents.middleware.summarization import (
     compute_summarization_defaults,
 )
 from deepagents._models import get_model_identifier, get_model_provider
-from langchain.agents.middleware import AgentMiddleware
+from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model
+from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
@@ -567,7 +568,21 @@ def _disable_general_purpose_task(model: BaseChatModel) -> None:
     identifier = get_model_identifier(model)
     if identifier:
         key = identifier if ":" in identifier or not provider else f"{provider}:{identifier}"
-        register_harness_profile(key, _NO_GP)
     elif provider:
         # Models without an identifier cannot be targeted more narrowly upstream.
-        register_harness_profile(provider, _NO_GP)
+        key = provider
+    else:
+        return
+    existing = _harness_profile_for_model(model, None)
+    has_todo_mw = any(isinstance(mw, TodoListMiddleware) for mw in existing.materialize_extra_middleware())
+    if has_todo_mw:
+        register_harness_profile(
+            key,
+            HarnessProfile(
+                general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+                excluded_middleware=frozenset({TodoListMiddleware}),
+                system_prompt_suffix="" if "write_todos" in (existing.system_prompt_suffix or "") else None,
+            ),
+        )
+    else:
+        register_harness_profile(key, _NO_GP)

@@ -36,24 +36,14 @@ def _fixed_spinner(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
 
 
-def _snapshot(
-    state: CliState,
-    width: int = 80,
-    *,
-    limits: UiDisplayLimits = UiDisplayLimits(),
-) -> list[str]:
+def _snapshot(state: CliState, width: int = 80, *, limits: UiDisplayLimits = UiDisplayLimits()) -> list[str]:
     renderer = TranscriptRenderer(limits=limits, show_header=False)
     fragments, _ = renderer.render(state, width)
     text = "".join(part for _, part in fragments)
     return [line.rstrip() for line in text.splitlines()]
 
 
-def _ansi(
-    state: CliState,
-    width: int = 80,
-    *,
-    limits: UiDisplayLimits = UiDisplayLimits(),
-) -> str:
+def _ansi(state: CliState, width: int = 80, *, limits: UiDisplayLimits = UiDisplayLimits()) -> str:
     return render_transcript(state, width, limits=limits)
 
 
@@ -76,15 +66,15 @@ def test_golden_generic_statuses_and_ansi_markers() -> None:
     ]
     state = CliState(blocks=blocks)
     lines = _snapshot(state, 100)
-    assert "⠼ Running npm run build" in lines
-    assert "• Ran npm run build" in lines
-    assert "• Editing /workspace/app.py — waiting for input" in lines
-    assert "• Failed Editing /workspace/app.py" in lines
-    assert "• Failed (exit 1) npm run build" in lines
-    assert "• Timed out npm run build" in lines
-    assert "• Cancelled npm run build" in lines
-    assert "• Failed to start npm run build" in lines
-    assert "• Running npm run build — interrupted (completion unconfirmed)" in lines
+    assert "⠼ ▾ Running npm run build" in lines
+    assert "• ▾ Ran npm run build" in lines
+    assert "• ▾ Editing /workspace/app.py — waiting for input" in lines
+    assert "• ▾ Failed Editing /workspace/app.py" in lines
+    assert "• ▾ Failed (exit 1) npm run build" in lines
+    assert "• ▾ Timed out npm run build" in lines
+    assert "• ▾ Cancelled npm run build" in lines
+    assert "• ▾ Failed to start npm run build" in lines
+    assert "• ▾ Running npm run build — interrupted (completion unconfirmed)" in lines
 
     colored = _ansi(state, 100)
     # Default Lain Violet status markers: mint (#7ee2b8) running/completed, peach (#f6c177) waiting, muted (#96829b) error/interrupted.
@@ -92,6 +82,7 @@ def test_golden_generic_statuses_and_ansi_markers() -> None:
     assert "\x1b[38;2;126;226;184m• \x1b[0m" in colored
     assert "\x1b[38;2;246;193;119m• \x1b[0m" in colored
     assert "\x1b[38;2;150;130;155m• \x1b[0m" in colored
+    assert "\x1b[38;2;150;130;155m▾ \x1b[0m" in colored
     # Colored bold action verb + bold #fff6fb operand + muted #96829b status suffix (Spec §2 & §8.2).
     assert "\x1b[1;38;2;246;193;119mRan\x1b[0m\x1b[1;38;2;255;246;251m npm run build\x1b[0m" in colored
     assert "\x1b[1;38;2;241;138;182mEditing\x1b[0m\x1b[1;38;2;255;246;251m /workspace/app.py\x1b[0m" in colored
@@ -121,37 +112,37 @@ def test_golden_native_and_management_tool_titles() -> None:
     ]
     assert _snapshot(CliState(blocks=blocks), 100) == [
         "",
-        "⠼ Deleting /workspace/temp.py",
+        "⠼ ▾ Deleting /workspace/temp.py",
         "",
-        "• Deleted /workspace/temp.py",
+        "• ▾ Deleted /workspace/temp.py",
         "",
-        "• Failed Deleting /workspace/temp.py",
+        "• ▾ Failed Deleting /workspace/temp.py",
         "  └ output",
         "    missing",
         "",
-        "⠼ Reading Task run-7",
+        "⠼ ▾ Reading Task run-7",
         "",
-        "• Read Task run-7",
+        "• ▾ Read Task run-7",
         "",
-        "⠼ Cancelling Task run-7",
+        "⠼ ▾ Cancelling Task run-7",
         "",
-        "• Requested Task Cancellation run-7",
+        "• ▾ Requested Task Cancellation run-7",
         "",
-        "⠼ Listing MCP Servers",
+        "⠼ ▾ Listing MCP Servers",
         "",
-        "• Listed MCP Servers",
+        "• ▾ Listed MCP Servers",
         "",
-        "⠼ Adding MCP Server docs",
+        "⠼ ▾ Adding MCP Server docs",
         "",
-        "• Added MCP Server docs",
+        "• ▾ Added MCP Server docs",
         "",
-        "⠼ Removing MCP Server docs",
+        "⠼ ▾ Removing MCP Server docs",
         "",
-        "• Removed MCP Server docs",
+        "• ▾ Removed MCP Server docs",
         "",
-        "⠼ Compacting conversation",
+        "⠼ ▾ Compacting conversation",
         "",
-        "• Compacted conversation",
+        "• ▾ Compacted conversation",
     ]
 
 
@@ -164,7 +155,7 @@ def test_golden_explore_single_multi_mixed_and_expanded() -> None:
     single = CliState(blocks=[ToolBlock("s1", "ls", {"path": "/workspace"}, status="completed")])
     assert _snapshot(single, 80) == [
         "",
-        "• Explored 1 item",
+        "• ▾ Explored 1 item",
         "  └ Listed /workspace",
         "  Ctrl+O to expand",
     ]
@@ -176,7 +167,7 @@ def test_golden_explore_single_multi_mixed_and_expanded() -> None:
     ])
     assert _snapshot(running, 80) == [
         "",
-        "⠼ Exploring 3 items",
+        "⠼ ▾ Exploring 3 items",
         "  ├ Listed /workspace",
         "  ├ Read /workspace/config.py",
         "  └ Reading /workspace/app.py",
@@ -189,7 +180,7 @@ def test_golden_explore_single_multi_mixed_and_expanded() -> None:
     ])
     assert _snapshot(eight, 80) == [
         "",
-        "• Explored 8 items",
+        "• ▾ Explored 8 items",
         "  ├ … 3 more",
         "  ├ Read /workspace/f3.py",
         "  ├ Read /workspace/f4.py",
@@ -206,7 +197,7 @@ def test_golden_explore_single_multi_mixed_and_expanded() -> None:
     ])
     assert _snapshot(mixed, 100) == [
         "",
-        "• Explore 3 items · 1 failed · 1 interrupted",
+        "• ▾ Explore 3 items · 1 failed · 1 interrupted",
         "  ├ Listed /workspace",
         "  ├ Failed Reading /workspace/missing.py",
         "  └ Reading /workspace/hold.py",
@@ -219,11 +210,11 @@ def test_golden_explore_single_multi_mixed_and_expanded() -> None:
     expanded.blocks[1].output = "x = 1"
     assert _snapshot(expanded, 80) == [
         "",
-        "• Listed /workspace",
+        "• ▾ Listed /workspace",
         "  config.py",
         "  app.py",
         "",
-        "• Read /workspace/config.py",
+        "• ▾ Read /workspace/config.py",
         "  x = 1",
     ]
 
@@ -240,7 +231,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     running = CliState(blocks=[ToolBlock("w-run", "write", args, status="running")])
     assert _snapshot(running, 80) == [
         "",
-        "⠼ Writing workspace/app.py (+8 -0)",
+        "⠼ ▾ Writing workspace/app.py (+8 -0)",
         "     1+ import os",
         "     2+ import sys",
         "     3+",
@@ -255,7 +246,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     running.diffs_expanded = True
     assert _snapshot(running, 80) == [
         "",
-        "⠼ Writing workspace/app.py (+8 -0)",
+        "⠼ ▾ Writing workspace/app.py (+8 -0)",
         "     1+ import os",
         "     2+ import sys",
         "     3+",
@@ -269,7 +260,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     waiting = CliState(blocks=[ToolBlock("w-wait", "write", args, status="waiting")])
     assert _snapshot(waiting, 80) == [
         "",
-        "• Writing workspace/app.py (+8 -0) — waiting for input",
+        "• ▾ Writing workspace/app.py (+8 -0) — waiting for input",
         "     1+ import os",
         "     2+ import sys",
         "     3+",
@@ -284,7 +275,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     ])
     assert _snapshot(created, 80) == [
         "",
-        "• Created /workspace/app.py (+8 -0)",
+        "• ▾ Created /workspace/app.py (+8 -0)",
         "  └   1+ import os",
         "      2+ import sys",
         "      3+",
@@ -298,7 +289,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     ])
     assert _snapshot(overwritten, 80) == [
         "",
-        "• Wrote /workspace/app.py (+8 -0)",
+        "• ▾ Wrote /workspace/app.py (+8 -0)",
         "  └   1+ import os",
         "      2+ import sys",
         "      3+",
@@ -316,7 +307,7 @@ def test_golden_write_running_waiting_completed_and_failed() -> None:
     ])
     assert _snapshot(failed, 80) == [
         "",
-        "• Failed Writing workspace/app.py",
+        "• ▾ Failed Writing workspace/app.py",
         "  └ output",
         "    Permission denied: read-only path",
     ]
@@ -328,7 +319,7 @@ def test_golden_create_single_empty_multi_and_expanded() -> None:
     ])
     assert _snapshot(empty, 80) == [
         "",
-        "• Created /workspace/empty.py",
+        "• ▾ Created /workspace/empty.py",
     ]
 
     long_content = "import os\nimport sys\n\ndef main():\n    pass\n    return 0\n"
@@ -337,7 +328,7 @@ def test_golden_create_single_empty_multi_and_expanded() -> None:
     ])
     assert _snapshot(single, 80) == [
         "",
-        "• Created /workspace/app.py (+6 -0)",
+        "• ▾ Created /workspace/app.py (+6 -0)",
         "  └   1+ import os",
         "      2+ import sys",
         "      3+",
@@ -349,7 +340,7 @@ def test_golden_create_single_empty_multi_and_expanded() -> None:
     single.diffs_expanded = True
     assert _snapshot(single, 80) == [
         "",
-        "• Created /workspace/app.py (+6 -0)",
+        "• ▾ Created /workspace/app.py (+6 -0)",
         "  └   1+ import os",
         "      2+ import sys",
         "      3+",
@@ -364,7 +355,7 @@ def test_golden_create_single_empty_multi_and_expanded() -> None:
     ])
     assert _snapshot(multi, 80) == [
         "",
-        "• Created 2 files (+7 -0)",
+        "• ▾ Created 2 files (+7 -0)",
         "  ├ /workspace/a.py (+6 -0)",
         "  │   1+ import os",
         "  │   2+ import sys",
@@ -392,7 +383,7 @@ def test_golden_edit_single_consecutive_multi_and_replace_all() -> None:
     ])
     assert _snapshot(consecutive, 80) == [
         "",
-        "• Edited /workspace/config.py (+3 -2)",
+        "• ▾ Edited /workspace/config.py (+3 -2)",
         "  └  24+ b",
         "     24- a",
         "     25+ c",
@@ -420,7 +411,7 @@ def test_golden_edit_single_consecutive_multi_and_replace_all() -> None:
     ])
     assert _snapshot(multi_repeated, 80) == [
         "",
-        "• Edited 2 files (+3 -3)",
+        "• ▾ Edited 2 files (+3 -3)",
         "  ├ /workspace/config.py (+2 -2)",
         "  │  10+ new1",
         "  │  10- old1",
@@ -440,7 +431,7 @@ def test_golden_edit_single_consecutive_multi_and_replace_all() -> None:
     ])
     assert _snapshot(replace_all, 80) == [
         "",
-        "• Edited /workspace/app.py (+2 -0)",
+        "• ▾ Edited /workspace/app.py (+2 -0)",
         "  └   3+ new",
         "      6+ new",
     ]
@@ -456,7 +447,7 @@ def test_golden_overwrite_single_and_multi() -> None:
     ])
     assert _snapshot(single, 80) == [
         "",
-        "• Wrote /workspace/config.yaml (+5 -0)",
+        "• ▾ Wrote /workspace/config.yaml (+5 -0)",
         "  └   1+ version: 2",
         "      2+ enabled: true",
         "      3+ timeout: 120",
@@ -471,7 +462,7 @@ def test_golden_overwrite_single_and_multi() -> None:
     ])
     assert _snapshot(multi, 80) == [
         "",
-        "• Wrote 2 files (+2 -0)",
+        "• ▾ Wrote 2 files (+2 -0)",
         "  ├ /workspace/a.yaml (+1 -0)",
         "  │   1+ a: 1",
         "  └ /workspace/b.yaml (+1 -0)",
@@ -525,7 +516,7 @@ def test_golden_execute_sync_yield_pty_truncated_and_write_stdin_hidden() -> Non
     ])
     assert _snapshot(running, 80) == [
         "",
-        "⠼ Running npm run dev · exec_123 · interactive",
+        "⠼ ▾ Running npm run dev · exec_123 · interactive",
         "  └ output",
         "    VITE ready in 321 ms",
         "    Local: http://localhost:5173/",
@@ -548,7 +539,7 @@ def test_golden_execute_sync_yield_pty_truncated_and_write_stdin_hidden() -> Non
     ])
     assert _snapshot(truncated, 100) == [
         "",
-        "• Ran pytest -q",
+        "• ▾ Ran pytest -q",
         "  └ output",
         "    … 3 earlier output lines hidden · Ctrl+O to expand",
         "    row 3",
@@ -567,7 +558,7 @@ def test_golden_execute_sync_yield_pty_truncated_and_write_stdin_hidden() -> Non
     assert len(live.blocks) == 1
     assert _snapshot(live, 80) == [
         "",
-        "⠼ Running cat · exec_9 · interactive",
+        "⠼ ▾ Running cat · exec_9 · interactive",
         "  └ output",
         "    hi",
         "    bye",
@@ -586,10 +577,10 @@ def test_golden_web_and_mcp_cards() -> None:
     ])
     assert _snapshot(web, 80) == [
         "",
-        '• Searched Web "LangGraph latest version"',
+        '• ▾ Searched Web "LangGraph latest version"',
         "  … 10 results · 0.8s · Ctrl+O to expand",
         "",
-        "• Fetched https://example.com/docs",
+        "• ▾ Fetched https://example.com/docs",
         "  … Documentation · Ctrl+O to expand",
     ]
 
@@ -612,24 +603,24 @@ def test_golden_web_and_mcp_cards() -> None:
 
     assert _snapshot(CliState(blocks=[mcp_running, mcp_done, mcp_no_server, mcp_raw]), 80) == [
         "",
-        "⠼ MCP · Parallel · web_search",
+        "⠼ ▾ MCP · Parallel · web_search",
         "  query: LangGraph",
         "",
-        "• MCP · Parallel · web_search",
+        "• ▾ MCP · Parallel · web_search",
         "  query: LangGraph",
         "  … 2 output lines hidden · Ctrl+O to expand",
         "  item 2",
         "  item 3",
         "  item 4",
         "",
-        "• MCP · ping",
+        "• ▾ MCP · ping",
         "",
-        "• mcp__x__raw",
+        "• ▾ mcp__x__raw",
     ]
 
     assert _snapshot(CliState(blocks=[mcp_done], tools_expanded=True), 80) == [
         "",
-        "• MCP · Parallel · web_search",
+        "• ▾ MCP · Parallel · web_search",
         "  Host (outside sandbox)",
         "    query: LangGraph",
         "  item 0",
@@ -657,12 +648,12 @@ def test_golden_subagent_nested_background_and_ctrl_a_expand() -> None:
     state = CliState(blocks=[nested, bg])
     assert _snapshot(state, 100) == [
         "",
-        "⠼ Running SubAgent · Review execution architecture",
+        "⠼ ▾ Running SubAgent · Review execution architecture",
         "  ├ • SubAgent · Review sandbox lifecycle",
         "  │   Found duplicated state projections.",
         "  └ ⠼ Running SubAgent · Review permissions",
         "",
-        "• SubAgent · Review configuration · background",
+        "• ▾ SubAgent · Review configuration · background",
         "  … 3 output lines hidden · Ctrl+A to expand",
         "  finding 3",
         "  finding 4",
@@ -672,12 +663,12 @@ def test_golden_subagent_nested_background_and_ctrl_a_expand() -> None:
     state.tasks_expanded = True
     assert _snapshot(state, 100) == [
         "",
-        "⠼ Running SubAgent · Review execution architecture",
+        "⠼ ▾ Running SubAgent · Review execution architecture",
         "  ├ • SubAgent · Review sandbox lifecycle",
         "  │   Found duplicated state projections.",
         "  └ ⠼ Running SubAgent · Review permissions",
         "",
-        "• SubAgent · Review configuration · background",
+        "• ▾ SubAgent · Review configuration · background",
         "  finding 0",
         "  finding 1",
         "  finding 2",
@@ -695,12 +686,12 @@ def test_golden_human_input_plain_and_secret_ref_only() -> None:
     ]
     assert _snapshot(CliState(blocks=blocks), 80) == [
         "",
-        "• Asking Which database should I use?",
+        "• ▾ Asking Which database should I use?",
         "",
-        "• Asked Which database should I use?",
+        "• ▾ Asked Which database should I use?",
         "  PostgreSQL",
         "",
-        "• Asked Provide the API credential",
+        "• ▾ Asked Provide the API credential",
         "  API_KEY",
     ]
 
@@ -753,11 +744,11 @@ def test_golden_history_restore_matches_live_rendering() -> None:
 
     assert _snapshot(restored, 90) == _snapshot(live, 90) == [
         "",
-        "• Edited /workspace/app.py (+1 -1)",
+        "• ▾ Edited /workspace/app.py (+1 -1)",
         "  └   5+ b",
         "      5- a",
         "",
-        "• Ran echo hi",
+        "• ▾ Ran echo hi",
         "  └ output",
         "    part1",
         "    part2",
@@ -825,7 +816,7 @@ def test_golden_long_line_numbers_align_across_single_multi_collapsed_and_expand
     # Max line is 12347 (5 digits) -> unified gutter = 6 (1 space after └/│ + 5 digits).
     assert _snapshot(single, 80) == [
         "",
-        "• Edited /workspace/huge.py (+4 -4)",
+        "• ▾ Edited /workspace/huge.py (+4 -4)",
         "  └    99+ X",
         "       99- x",
         "    12345+ A",
@@ -837,7 +828,7 @@ def test_golden_long_line_numbers_align_across_single_multi_collapsed_and_expand
     single.diffs_expanded = True
     assert _snapshot(single, 80) == [
         "",
-        "• Edited /workspace/huge.py (+4 -4)",
+        "• ▾ Edited /workspace/huge.py (+4 -4)",
         "  └    99+ X",
         "       99- x",
         "    12345+ A",
@@ -862,7 +853,7 @@ def test_golden_long_line_numbers_align_across_single_multi_collapsed_and_expand
     ])
     assert _snapshot(multi, 80) == [
         "",
-        "• Edited 2 files (+4 -4)",
+        "• ▾ Edited 2 files (+4 -4)",
         "  ├ /workspace/huge.py (+3 -3)",
         "  │ 12345+ A",
         "  │ 12345- a",
@@ -883,7 +874,7 @@ def test_golden_overwrite_final_empty_hides_stale_previous_content() -> None:
     ])
     assert _snapshot(same_path, 80) == [
         "",
-        "• Wrote /workspace/notes.txt",
+        "• ▾ Wrote /workspace/notes.txt",
     ]
 
     multi = CliState(blocks=[
@@ -893,7 +884,7 @@ def test_golden_overwrite_final_empty_hides_stale_previous_content() -> None:
     ])
     assert _snapshot(multi, 80) == [
         "",
-        "• Wrote 2 files (+1 -0)",
+        "• ▾ Wrote 2 files (+1 -0)",
         "  ├ /workspace/a.txt",
         "  └ /workspace/b.txt (+1 -0)",
         "      1+ keep",
@@ -909,11 +900,11 @@ def test_golden_edit_without_valid_position_metadata_renders_summary_only() -> N
     ]
     assert _snapshot(CliState(blocks=blocks), 100) == [
         "",
-        "⠼ Editing /workspace/app.py",
+        "⠼ ▾ Editing /workspace/app.py",
         "",
-        "• Editing /workspace/app.py — waiting for input",
+        "• ▾ Editing /workspace/app.py — waiting for input",
         "",
-        "• Edited 2 files",
+        "• ▾ Edited 2 files",
         "  ├ /workspace/legacy.py",
         "  └ /workspace/scalar.py",
     ]
@@ -1824,5 +1815,93 @@ def test_golden_theme_switching_lain_violet_tokyo_night_and_terminal() -> None:
             runner.close()
 
     asyncio.run(driver())
+
+
+# ---------------------------------------------------------------------------
+# 10. Single-Card Clickable Disclosure Triangles & Global Pink/Gray Styling
+# ---------------------------------------------------------------------------
+
+
+def test_golden_card_disclosure_collapse_and_pink_gray_colors() -> None:
+    """Lock single-card collapse: expanded ▾ is muted gray (#96829b), collapsed ▸ is pink (#f18ab6)."""
+    state = CliState(blocks=[
+        ToolBlock("r-1", "read", {"file_path": "/workspace/a.py"}, output="print(1)", status="completed"),
+        ToolBlock("r-2", "ls", {"path": "/workspace"}, output="a.py", status="completed"),
+        ToolBlock(
+            "e-1", "edit",
+            {"file_path": "/workspace/a.py", "old_string": "x = 1", "new_string": "x = 2"},
+            artifact={"edit_start_lines": [10], "edit_occurrences": 1},
+            status="completed",
+        ),
+        ToolBlock(
+            "x-1", "execute", {"command": "pytest -q"},
+            output="8 passed", artifact={"exit_code": 0, "running": False}, status="completed",
+        ),
+        ToolBlock(
+            "sa-1", "start_task", {"description": "Review module"},
+            output="all good",
+            subtasks=(SubtaskView(run_id="c-1", description="Check tests", status="completed", result="ok"),),
+            status="completed",
+        ),
+    ])
+
+    expanded_lines = _snapshot(state, 90)
+    assert expanded_lines == [
+        "",
+        "• ▾ Explored 2 items",
+        "  ├ Read /workspace/a.py",
+        "  └ Listed /workspace",
+        "  Ctrl+O to expand",
+        "",
+        "• ▾ Edited /workspace/a.py (+1 -1)",
+        "  └  10+ x = 2",
+        "     10- x = 1",
+        "",
+        "• ▾ Ran pytest -q",
+        "  └ output",
+        "    8 passed",
+        "",
+        "• ▾ SubAgent · Review module",
+        "  all good",
+        "  └ • SubAgent · Check tests",
+        "      ok",
+    ]
+    # Expanded state: ▾ is muted gray (#96829b), no collapsed pink ▸ present.
+    expanded_ansi = _ansi(state, 90)
+    assert "\x1b[38;2;150;130;155m▾ \x1b[0m" in expanded_ansi
+    assert "\x1b[38;2;241;138;182m▸ \x1b[0m" not in expanded_ansi
+    # Fixed semantic action verb colors stay intact alongside disclosure triangles.
+    assert "\x1b[1;38;2;192;132;252mExplored\x1b[0m" in expanded_ansi
+    assert "\x1b[1;38;2;241;138;182mEdited\x1b[0m" in expanded_ansi
+    assert "\x1b[1;38;2;246;193;119mRan\x1b[0m" in expanded_ansi
+    assert "\x1b[1;38;2;126;226;184mSubAgent\x1b[0m" in expanded_ansi
+
+    # Collapse Explore group, Edit card, Execute card, and SubAgent card individually.
+    for card_id in ("card:r-1", "card:e-1", "card:x-1", "card:sa-1"):
+        assert state.toggle_card(card_id) is True
+
+    collapsed_lines = _snapshot(state, 90)
+    assert collapsed_lines == [
+        "",
+        "• ▸ Explored 2 items",
+        "",
+        "• ▸ Edited /workspace/a.py (+1 -1)",
+        "",
+        "• ▸ Ran pytest -q",
+        "",
+        "• ▸ SubAgent · Review module",
+    ]
+    collapsed_ansi = _ansi(state, 90)
+    assert "\x1b[38;2;241;138;182m▸ \x1b[0m" in collapsed_ansi
+    assert "\x1b[38;2;150;130;155m▾ \x1b[0m" not in collapsed_ansi
+    # Re-expanding one card restores its body and flips its triangle back to gray ▾.
+    assert state.toggle_card("card:x-1") is True
+    mixed_lines = _snapshot(state, 90)
+    assert "• ▾ Ran pytest -q" in mixed_lines
+    assert "    8 passed" in mixed_lines
+    assert "• ▸ Edited /workspace/a.py (+1 -1)" in mixed_lines
+    mixed_ansi = _ansi(state, 90)
+    assert "\x1b[38;2;150;130;155m▾ \x1b[0m" in mixed_ansi
+    assert "\x1b[38;2;241;138;182m▸ \x1b[0m" in mixed_ansi
 
 
