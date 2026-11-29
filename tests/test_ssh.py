@@ -1546,3 +1546,237 @@ def test_sftp_upload_preserves_existing_file_permissions_and_applies_default_for
         assert uploaded_mode == written_mode
     finally:
         backend.close()
+
+
+def test_ssh_restricted_rejects_dotdot_escape_for_write_delete_and_upload(tmp_path: Path) -> None:
+    """P1: follow_final=False path checks must normalize special components (.. / .) without following final symlinks."""
+    import shutil
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_keep = outside_dir / "keep.txt"
+    outside_keep.write_text("do-not-touch", encoding="utf-8")
+    sibling_dir = tmp_path / "sibling"
+    sibling_dir.mkdir()
+    sibling_keep = sibling_dir / "safe.txt"
+    sibling_keep.write_text("safe", encoding="utf-8")
+
+    backend, remote_dir, local_dir = _make_local_ssh_backend(tmp_path, alias="dotdotbox")
+    (remote_dir / "sub").mkdir()
+    (remote_dir / "sub" / "inside.txt").write_text("inside", encoding="utf-8")
+    (local_dir / "upload.txt").write_text("payload", encoding="utf-8")
+    link_to_outside = remote_dir / "link_outside.txt"
+    link_to_outside.symlink_to(outside_keep)
+    link_to_outside_dir = remote_dir / "link_outside_dir"
+    link_to_outside_dir.symlink_to(outside_dir)
+
+    def fake_upload(local_p: Path, remote_p: str, *, max_bytes: int = 50 * 1024 * 1024) -> int:
+        shutil.copyfile(local_p, Path(remote_p))
+        return local_p.stat().st_size
+
+    backend.connection.upload_file.side_effect = fake_upload
+
+    try:
+        # 1. Special '..' and '.' delete attempts must NEVER escape remote_dir or delete remote_dir itself.
+        for bad_delete in (
+            "..",
+            f"{remote_dir}/..",
+            f"{remote_dir}/../sibling",
+            f"{remote_dir}/sub/../..",
+            f"{remote_dir}/link_outside_dir/..",
+            ".",
+            f"{remote_dir}/.",
+            f"{remote_dir}/sub/..",
+        ):
+            res = backend.delete(bad_delete)
+            assert res.error is not None and "Permission denied" in res.error, (bad_delete, res)
+        assert outside_keep.exists() and outside_keep.read_text(encoding="utf-8") == "do-not-touch"
+        assert sibling_keep.exists() and sibling_keep.read_text(encoding="utf-8") == "safe"
+        assert (remote_dir / "sub" / "inside.txt").exists()
+
+        # 2. Special '..' write and upload attempts must be blocked in restricted scope.
+        for bad_write in (
+            "..",
+            f"{remote_dir}/..",
+            f"{remote_dir}/../escaped.txt",
+            f"{remote_dir}/sub/../../escaped.txt",
+            f"{remote_dir}/link_outside_dir/escaped.txt",
+        ):
+            res = backend.write(bad_write, "pwn")
+            assert res.error is not None and "Permission denied" in res.error, (bad_write, res)
+            with pytest.raises(PermissionError):
+                backend.upload_local_file("upload.txt", bad_write)
+        assert not (tmp_path / "escaped.txt").exists()
+        assert not (outside_dir / "escaped.txt").exists()
+
+        # 3. Writing through a final symlink is refused, while deleting the symlink unlinks ONLY the symlink.
+        write_sym = backend.write("link_outside.txt", "overwrite")
+        assert write_sym.error is not None and "symlink" in write_sym.error.lower()
+        assert outside_keep.read_text(encoding="utf-8") == "do-not-touch"
+
+        del_sym = backend.delete("link_outside.txt")
+        assert del_sym.error is None
+        assert not os.path.lexists(link_to_outside)
+        assert outside_keep.exists() and outside_keep.read_text(encoding="utf-8") == "do-not-touch"
+
+        del_dir_sym = backend.delete("link_outside_dir/")
+        assert del_dir_sym.error is None
+        assert not os.path.lexists(link_to_outside_dir)
+        assert outside_dir.is_dir() and outside_keep.exists()
+    finally:
+        backend.close()
+
+
+def test_ssh_restricted_symlink_boundary_unified_across_ls_glob_and_both_grep_paths(tmp_path: Path) -> None:
+    """P1 & P2: ls, glob, rg-grep, and Python-fallback grep must share identical restricted symlink boundaries."""
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "secret.txt"
+    outside_file.write_text("SECRET_MARKER_OUTSIDE\nSHARED_NEEDLE\n", encoding="utf-8")
+
+    # Build a worker whose PATH has NO `rg` to deterministically exercise the pure-Python grep fallback.
+    backend_rg, remote_dir, _ = _make_local_ssh_backend(tmp_path / "with_rg", alias="rgbox")
+    inside_file = remote_dir / "inside.txt"
+    inside_file.write_text("SHARED_NEEDLE\n", encoding="utf-8")
+    (remote_dir / "ext_file_link.txt").symlink_to(outside_file)
+    (remote_dir / "ext_dir_link").symlink_to(outside_dir)
+
+    no_rg_dir = tmp_path / "no_rg_bin"
+    no_rg_dir.mkdir()
+    bootstrap = build_remote_worker_bootstrap()
+    fallback_pool = SandboxPool(
+        lambda _net: [
+            sys.executable, "-u", "-c",
+            "import os, sys; os.environ['PATH'] = sys.argv[2]; " + _BOOTSTRAP_LOADER,
+            str(len(bootstrap)),
+            str(no_rg_dir),
+        ],
+        bootstrap_provider=lambda _net: bootstrap,
+        id_prefix="ssh-fallback",
+        start_timeout=10.0,
+    )
+    fake_conn = MagicMock(spec=SSHConnection)
+    fake_conn.is_alive.return_value = True
+    fake_conn.list_forwards.return_value = {}
+    fake_conn.last_error = ""
+    backend_py = SSHExecutionBackend(
+        SSHHostProfile(alias="pybox", host="192.0.2.11", remote_dir=str(remote_dir), scope="restricted"),
+        fake_conn,
+        local_workspace=tmp_path / "local_py",
+        worker_pool_override=fallback_pool,
+        bootstrap_bytes=bootstrap,
+    )
+    (tmp_path / "local_py").mkdir()
+    backend_py.initialize()
+    assert backend_py.remote_info.get("has_rg") is False
+
+    try:
+        for backend in (backend_rg, backend_py):
+            # ls hides outside symlinks
+            ls_res = backend.ls(str(remote_dir))
+            assert ls_res.error is None and ls_res.entries is not None
+            ls_paths = {entry["path"] for entry in ls_res.entries}
+            assert str(inside_file) in ls_paths
+            assert str(remote_dir / "ext_file_link.txt") not in ls_paths
+            assert str(remote_dir / "ext_dir_link") not in ls_paths
+
+            # glob hides outside symlinks (no stat/size/mtime metadata leak)
+            glob_res = backend.glob("*.txt")
+            assert glob_res.error is None and glob_res.matches is not None
+            glob_paths = {entry["path"] for entry in glob_res.matches}
+            assert glob_paths == {str(inside_file)}
+
+            # grep (both rg and Python fallback) never reads outside symlinks
+            grep_secret = backend.grep("SECRET_MARKER_OUTSIDE")
+            assert grep_secret.error is None and grep_secret.matches == []
+            grep_shared = backend.grep("SHARED_NEEDLE")
+            assert grep_shared.error is None and grep_shared.matches is not None
+            assert {m["path"] for m in grep_shared.matches} == {str(inside_file)}
+
+        # In full-access scope, Python fallback and glob/ls allow following the symlink to outside_file.
+        backend_py.set_scope("full-access")
+        ls_full = backend_py.ls(str(remote_dir))
+        assert str(remote_dir / "ext_file_link.txt") in {e["path"] for e in (ls_full.entries or [])}
+        glob_full = backend_py.glob("*.txt")
+        assert str(remote_dir / "ext_file_link.txt") in {e["path"] for e in (glob_full.matches or [])}
+        grep_full = backend_py.grep("SECRET_MARKER_OUTSIDE")
+        assert any(m["path"] == str(remote_dir / "ext_file_link.txt") for m in (grep_full.matches or []))
+    finally:
+        backend_rg.close()
+        backend_py.close()
+
+
+def test_sftp_download_preserves_existing_file_permissions_and_applies_umask_for_new(tmp_path: Path) -> None:
+    """P2: SFTP atomic download must preserve existing file modes (e.g. 0755/0600) and apply umask for new files."""
+    import stat
+
+    remote_src = tmp_path / "remote_src.sh"
+    remote_src.write_text("#!/bin/sh\necho downloaded\n", encoding="utf-8")
+    local_dir = tmp_path / "local_dl"
+    local_dir.mkdir()
+
+    # Fake sftp binary that parses `get "<src>" "<dst>"` and copies bytes into the mkstemp target.
+    fake_sftp = tmp_path / "fake_sftp.py"
+    fake_sftp.write_text(
+        f"#!{sys.executable}\n"
+        "import shlex, shutil, sys\n"
+        "for line in sys.stdin:\n"
+        "    parts = shlex.split(line)\n"
+        "    if len(parts) == 3 and parts[0] == 'get':\n"
+        "        shutil.copyfile(parts[1], parts[2])\n",
+        encoding="utf-8",
+    )
+    fake_sftp.chmod(0o755)
+
+    sock_file = tmp_path / "dl.sock"
+    sock_file.touch()
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    conn = SSHConnection(SSHHostProfile(alias="dlbox", host="127.0.0.1"), sftp_bin=str(fake_sftp))
+    conn._master = sleeper
+    conn._socket_path = sock_file
+
+    try:
+        mode_cases = {
+            "deploy.sh": 0o755,
+            "secret.env": 0o600,
+            "config.yaml": 0o640,
+            "readme.txt": 0o644,
+        }
+        for name, mode in mode_cases.items():
+            dst = local_dir / name
+            dst.write_text("old", encoding="utf-8")
+            dst.chmod(mode)
+            conn.download_file(str(remote_src), dst)
+            assert dst.read_text(encoding="utf-8") == "#!/bin/sh\necho downloaded\n"
+            assert stat.S_IMODE(dst.stat().st_mode) == mode, (
+                f"Expected {name} to keep mode {oct(mode)}, got {oct(stat.S_IMODE(dst.stat().st_mode))}"
+            )
+
+        # New downloaded file must follow default file creation mode (not mkstemp's 0600).
+        probe = local_dir / "probe_default.txt"
+        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.close(fd)
+        expected_new_mode = stat.S_IMODE(probe.stat().st_mode)
+
+        fresh = local_dir / "fresh.txt"
+        conn.download_file(str(remote_src), fresh)
+        assert stat.S_IMODE(fresh.stat().st_mode) == expected_new_mode
+
+        # Overwriting a symlink or directory is rejected and cleans up temp files.
+        outside = tmp_path / "outside_target.txt"
+        outside.write_text("keep", encoding="utf-8")
+        sym = local_dir / "sym.txt"
+        sym.symlink_to(outside)
+        with pytest.raises(PermissionError, match="symlink"):
+            conn.download_file(str(remote_src), sym)
+        assert outside.read_text(encoding="utf-8") == "keep"
+
+        subdir = local_dir / "adir"
+        subdir.mkdir()
+        with pytest.raises(IsADirectoryError):
+            conn.download_file(str(remote_src), subdir)
+        assert not list(local_dir.glob(".ssh-dl-*.tmp"))
+    finally:
+        if sleeper.poll() is None:
+            sleeper.terminate()
+            sleeper.wait(timeout=2)

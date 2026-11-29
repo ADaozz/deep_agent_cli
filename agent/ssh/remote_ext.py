@@ -76,11 +76,21 @@ def _remote_path_lock(resolved):
 
 
 def _is_within_dir(target, root):
-    root_norm = root.rstrip("/") or "/"
-    target_norm = target.rstrip("/") or "/"
+    root_norm = os.path.normpath(root).rstrip("/") or "/"
+    target_norm = os.path.normpath(target).rstrip("/") or "/"
     if root_norm == "/":
-        return True
+        return target_norm.startswith("/")
     return target_norm == root_norm or target_norm.startswith(root_norm + "/")
+
+
+def _within_remote_scope(path):
+    """Return True when `path` (following symlinks) is allowed under the active SSH scope."""
+    if _REMOTE_SCOPE != "restricted":
+        return True
+    try:
+        return _is_within_dir(os.path.realpath(path), WORKDIR)
+    except OSError:
+        return False
 
 
 def _resolve_remote_path(raw_path, *, follow_final=True, allow_missing=False):
@@ -96,10 +106,16 @@ def _resolve_remote_path(raw_path, *, follow_final=True, allow_missing=False):
     if follow_final:
         resolved = os.path.realpath(text)
     else:
-        parent = os.path.dirname(text.rstrip("/")) or "/"
-        name = os.path.basename(text.rstrip("/"))
-        real_parent = os.path.realpath(parent)
-        resolved = os.path.join(real_parent, name) if name else real_parent
+        stripped = text.rstrip("/")
+        if not stripped:
+            resolved = "/"
+        else:
+            parent, name = os.path.split(stripped)
+            if name in ("", ".", ".."):
+                resolved = os.path.realpath(stripped)
+            else:
+                real_parent = os.path.realpath(parent or "/")
+                resolved = os.path.join(real_parent, name)
     if _REMOTE_SCOPE == "restricted" and not _is_within_dir(resolved, WORKDIR):
         raise PermissionError(
             "Permission denied: paths must be under " + WORKDIR +
@@ -246,12 +262,8 @@ def _fs_ls(message):
     with os.scandir(resolved) as it:
         for item in it:
             full = os.path.join(resolved, item.name)
-            if _REMOTE_SCOPE == "restricted":
-                try:
-                    if not _is_within_dir(os.path.realpath(full), WORKDIR):
-                        continue
-                except OSError:
-                    continue
+            if not _within_remote_scope(full):
+                continue
             entries.append(_entry_info(full))
     entries.sort(key=lambda row: row["path"])
     return {"entries": entries}
@@ -410,12 +422,18 @@ def _fs_glob(message):
     truncated = False
     pat_clean = pattern.lstrip("/")
     for root, dirs, files in os.walk(base):
-        dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__"))
+        dirs[:] = sorted(
+            d for d in dirs
+            if d not in (".git", "node_modules", "__pycache__")
+            and _within_remote_scope(os.path.join(root, d))
+        )
         if time.monotonic() >= deadline:
             truncated = True
             break
         for name in sorted(files):
             full = os.path.join(root, name)
+            if not _within_remote_scope(full):
+                continue
             rel = os.path.relpath(full, base).replace(os.sep, "/")
             if _fnmatch.fnmatch(rel, pat_clean) or _fnmatch.fnmatch(name, pat_clean):
                 matches.append(_entry_info(full))
@@ -459,7 +477,7 @@ def _fs_grep(message):
                     continue
                 data = ev.get("data") or {}
                 mpath = (data.get("path") or {}).get("text") or ""
-                if _REMOTE_SCOPE == "restricted" and not _is_within_dir(os.path.realpath(mpath), WORKDIR):
+                if not _within_remote_scope(mpath):
                     continue
                 matches.append({
                     "path": mpath,
@@ -479,19 +497,32 @@ def _fs_grep(message):
     targets = [base] if os.path.isfile(base) else []
     if not targets and os.path.isdir(base):
         for root, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in (".git", "node_modules", "__pycache__"))
+            dirs[:] = sorted(
+                d for d in dirs
+                if d not in (".git", "node_modules", "__pycache__")
+                and _within_remote_scope(os.path.join(root, d))
+            )
             for name in sorted(files):
                 if include_glob and not _fnmatch.fnmatch(name, str(include_glob)):
                     continue
-                targets.append(os.path.join(root, name))
+                full = os.path.join(root, name)
+                if not _within_remote_scope(full):
+                    continue
+                targets.append(full)
     for fpath in targets:
         if time.monotonic() >= deadline:
             truncated = True
             break
+        if not _within_remote_scope(fpath):
+            continue
         try:
-            if os.path.getsize(fpath) > 2 * 1024 * 1024:
+            real_fpath = os.path.realpath(fpath)
+            if _REMOTE_SCOPE == "restricted" and not _is_within_dir(real_fpath, WORKDIR):
                 continue
-            with open(fpath, "rb") as handle:
+            if os.path.getsize(real_fpath) > 2 * 1024 * 1024:
+                continue
+            fd = os.open(real_fpath, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "rb") as handle:
                 raw_bytes = handle.read()
             if b"\x00" in raw_bytes[:4096]:
                 continue

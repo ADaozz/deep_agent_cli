@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field, replace
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 from deepagents import (
@@ -16,7 +17,6 @@ from deepagents.middleware.summarization import (
     compute_summarization_defaults,
 )
 from deepagents._models import get_model_identifier, get_model_provider
-from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model
 from langchain.agents.middleware import AgentMiddleware, TodoListMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
@@ -549,7 +549,36 @@ def _default_skill_sources(backend: BackendProtocol) -> list[str] | None:
     return None
 
 
-_NO_GP = HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
+_TODO_PROMPT_TOKEN = "write_todos"
+
+_NO_GP = HarnessProfile(
+    general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+    excluded_tools=frozenset({_TODO_PROMPT_TOKEN}),
+)
+
+
+def _strip_todo_prompt_sections(suffix: str) -> str:
+    """Drop only markdown sections or lines referencing `write_todos`, keeping all other model guidance."""
+    if _TODO_PROMPT_TOKEN not in suffix.lower():
+        return suffix
+    sections = re.split(r"(?m)(?=^#{1,6}\s+)", suffix.strip())
+    if len(sections) > 1:
+        kept = [section.strip() for section in sections if section.strip() and _TODO_PROMPT_TOKEN not in section.lower()]
+        return "\n\n".join(kept)
+    kept_lines = [line for line in suffix.splitlines() if _TODO_PROMPT_TOKEN not in line.lower()]
+    return "\n".join(kept_lines).strip()
+
+
+def _lookup_harness_profile(model: BaseChatModel) -> HarnessProfile | None:
+    """Best-effort lookup of upstream built-in HarnessProfile; degrades safely if private API changes."""
+    try:
+        from deepagents.profiles.harness.harness_profiles import _harness_profile_for_model
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        return _harness_profile_for_model(model, None)
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _node_kind(spec: AgentSpec, controller: RunController, cfg: Settings) -> NodeKind:
@@ -573,15 +602,25 @@ def _disable_general_purpose_task(model: BaseChatModel) -> None:
         key = provider
     else:
         return
-    existing = _harness_profile_for_model(model, None)
+    existing = _lookup_harness_profile(model)
+    if existing is None:
+        register_harness_profile(key, _NO_GP)
+        return
     has_todo_mw = any(isinstance(mw, TodoListMiddleware) for mw in existing.materialize_extra_middleware())
-    if has_todo_mw:
+    raw_suffix = existing.system_prompt_suffix
+    cleaned_suffix = (
+        _strip_todo_prompt_sections(raw_suffix)
+        if raw_suffix and _TODO_PROMPT_TOKEN in raw_suffix.lower()
+        else None
+    )
+    if has_todo_mw or cleaned_suffix is not None:
         register_harness_profile(
             key,
             HarnessProfile(
                 general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
-                excluded_middleware=frozenset({TodoListMiddleware}),
-                system_prompt_suffix="" if "write_todos" in (existing.system_prompt_suffix or "") else None,
+                excluded_tools=frozenset({_TODO_PROMPT_TOKEN}),
+                excluded_middleware=frozenset({TodoListMiddleware}) if has_todo_mw else frozenset(),
+                system_prompt_suffix=cleaned_suffix,
             ),
         )
     else:

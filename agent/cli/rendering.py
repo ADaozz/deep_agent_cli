@@ -413,6 +413,9 @@ class TranscriptUnitMemo:
     units: list[TranscriptUnit[Any]] = field(default_factory=list)
     # Exclusive end index into ``blocks`` of each unit, ascending.
     ends: list[int] = field(default_factory=list)
+    view_revision: int = -1
+    collapsed_cards: set[str] = field(default_factory=set)
+    card_unit_indices: dict[str, set[int]] = field(default_factory=dict)
 
     def first_changed(self, blocks: list[Any]) -> int:
         """Index of the first block that is new, mutated or still animating."""
@@ -426,6 +429,39 @@ class TranscriptUnitMemo:
             ):
                 return index
         return limit
+
+
+def _refresh_toggled_cards(
+    memo: TranscriptUnitMemo,
+    blocks: list[Any],
+    limit_unit: int,
+    state: CliState,
+    timezone: ZoneInfo,
+    limits: UiDisplayLimits,
+    *,
+    theme: TuiTheme,
+) -> int | None:
+    """Rebuild only units whose card disclosure flipped; returns fallback index on boundary drift."""
+    toggled = state.collapsed_cards ^ memo.collapsed_cards
+    if not toggled:
+        return None
+    indices = sorted(
+        idx
+        for card_id in toggled
+        for idx in memo.card_unit_indices.get(card_id, ())
+        if idx < limit_unit
+    )
+    for unit_idx in indices:
+        start_idx = memo.ends[unit_idx - 1] if unit_idx else 0
+        previous = blocks[start_idx - 1] if start_idx else None
+        after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
+        new_unit, next_idx = _next_unit(
+            blocks, start_idx, blocks[start_idx], after_user, state, timezone, limits, theme=theme,
+        )
+        if next_idx != memo.ends[unit_idx]:
+            return unit_idx
+        memo.units[unit_idx] = new_unit
+    return None
 
 
 def _header_unit(theme: TuiTheme = DEFAULT_THEME) -> TranscriptUnit[Any]:
@@ -462,15 +498,35 @@ def transcript_units(
         return [_header_unit(theme), *units]
     settings = (
         timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
-        state.tools_expanded, state.tasks_expanded, state.diffs_expanded, state.view_revision, theme.key,
+        state.tools_expanded, state.tasks_expanded, state.diffs_expanded, theme.key,
     )
     kept = 0
     if memo.settings == settings:
         changed = memo.first_changed(blocks)
+        cards_changed = (
+            memo.view_revision != state.view_revision
+            or memo.collapsed_cards != state.collapsed_cards
+        )
         if changed == len(blocks) == len(memo.blocks) and memo.header is not None:
-            return [memo.header, *memo.units]
-        # A unit ending right at a changed block may absorb it into its group.
-        kept = bisect_left(memo.ends, changed) if changed < len(blocks) else bisect_right(memo.ends, changed)
+            if not cards_changed:
+                return [memo.header, *memo.units]
+            fallback = _refresh_toggled_cards(
+                memo, blocks, len(memo.units), state, timezone, limits, theme=theme,
+            )
+            if fallback is None:
+                memo.collapsed_cards = set(state.collapsed_cards)
+                memo.view_revision = state.view_revision
+                return [memo.header, *memo.units]
+            kept = fallback
+        else:
+            # A unit ending right at a changed block may absorb it into its group.
+            kept = bisect_left(memo.ends, changed) if changed < len(blocks) else bisect_right(memo.ends, changed)
+            if cards_changed and kept > 0:
+                fallback = _refresh_toggled_cards(
+                    memo, blocks, kept, state, timezone, limits, theme=theme,
+                )
+                if fallback is not None:
+                    kept = min(kept, fallback)
     else:
         memo.settings = settings
         memo.header = None
@@ -478,11 +534,28 @@ def transcript_units(
         memo.header = _header_unit(theme)
     start = memo.ends[kept - 1] if kept else 0
     units, ends = _units_from(blocks, start, state, timezone, limits, theme=theme)
+    if kept == 0:
+        memo.card_unit_indices.clear()
+    else:
+        for idx in range(kept, len(memo.units)):
+            target = memo.units[idx].click_target
+            if target is not None and target[0] == "card":
+                slots = memo.card_unit_indices.get(target[1])
+                if slots is not None:
+                    slots.discard(idx)
+                    if not slots:
+                        del memo.card_unit_indices[target[1]]
     del memo.units[kept:], memo.ends[kept:]
+    for offset, unit in enumerate(units):
+        target = unit.click_target
+        if target is not None and target[0] == "card":
+            memo.card_unit_indices.setdefault(target[1], set()).add(kept + offset)
     memo.units.extend(units)
     memo.ends.extend(ends)
     memo.blocks = blocks
     memo.revisions = [getattr(block, "revision", 0) for block in blocks]
+    memo.collapsed_cards = set(state.collapsed_cards)
+    memo.view_revision = state.view_revision
     return [memo.header, *memo.units]
 
 
@@ -682,7 +755,7 @@ def _tool_unit(
     del width
     full = expanded or files_full
     return RenderUnit(
-        key=("tool", id(block), expanded, tasks_expanded, files_full, disclosure, body_hidden),
+        key=("tool", id(block), expanded, tasks_expanded, files_full),
         fingerprint=(
             block.revision, expanded, tasks_expanded, files_full, _live_tick(block),
             limits, after_user, theme.key, disclosure, body_hidden,
@@ -710,7 +783,7 @@ def _explore_unit(
     members = tuple(blocks)
     tick = next((item for item in (_live_tick(block) for block in members) if item is not None), None)
     return RenderUnit(
-        key=("explore", id(members[0]), disclosure, body_hidden),
+        key=("explore", id(members[0])),
         fingerprint=(tuple(item.revision for item in members), tick, limits, after_user, theme.key, disclosure, body_hidden),
         prepare=lambda: [build_tool_preview(block, limits=limits) for block in members],
         layout=lambda previews, w: _explore_group(
@@ -787,7 +860,7 @@ def _file_mutation_group_unit(
     del width
     members = tuple(blocks)
     return RenderUnit(
-        key=("file_mutation_group", id(members[0]), expanded, files_full, disclosure, body_hidden),
+        key=("file_mutation_group", id(members[0]), expanded, files_full),
         fingerprint=tuple(block.revision for block in members) + (
             tuple(id(block) for block in members), expanded, files_full, limits, after_user, theme.key,
             disclosure, body_hidden,

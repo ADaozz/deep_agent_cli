@@ -7,6 +7,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -18,6 +19,21 @@ from agent.ssh.config import SSHHostProfile
 
 
 LOG = logging.getLogger(__name__)
+
+# Probe initial umask once during single-threaded module import as fallback when /proc/self/status is unavailable.
+_INITIAL_UMASK = os.umask(0o022)
+os.umask(_INITIAL_UMASK)
+
+
+def _current_umask() -> int:
+    try:
+        with open("/proc/self/status", encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    return _INITIAL_UMASK
 
 DEFAULT_CONNECT_TIMEOUT = 15.0
 DEFAULT_TRANSFER_TIMEOUT = 60.0
@@ -289,6 +305,21 @@ class SSHConnection:
             size = temp_path.stat().st_size
             if size > max_bytes:
                 raise ValueError(f"Downloaded file exceeds transfer limit ({size} > {max_bytes} bytes)")
+            try:
+                existing_st = os.lstat(local_path)
+            except FileNotFoundError:
+                existing_st = None
+            if existing_st is not None:
+                if stat.S_ISLNK(existing_st.st_mode):
+                    raise PermissionError(f"Refusing to overwrite local symlink: {local_path}")
+                if stat.S_ISDIR(existing_st.st_mode):
+                    raise IsADirectoryError(f"Local path is a directory: {local_path}")
+                if not stat.S_ISREG(existing_st.st_mode):
+                    raise PermissionError(f"Refusing to overwrite non-regular file: {local_path}")
+                target_mode = stat.S_IMODE(existing_st.st_mode)
+            else:
+                target_mode = 0o644 & ~_current_umask()
+            os.chmod(temp_path, target_mode)
             os.replace(temp_path, local_path)
             return size
         except BaseException:
