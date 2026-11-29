@@ -228,7 +228,7 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 
 ### Companion
 
-终端至少 120 列、32 行时，右侧 28% 的区域显示静态纯平真彩像素头像与状态 HUD（宽栏 12 行 24×24 半块像素，窄栏自动折叠为 2 行 Kaomoji；本机固定为 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
+终端至少 120 列、32 行时，右侧 28% 的区域显示头像与状态 HUD（宽栏 24 列 × 12 行，优先使用 Kitty Graphics 或 Sixel 分段动画，兼容模式使用静态半块像素，窄栏自动折叠为 2 行 Kaomoji；本机固定为 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
 
 按 `Ctrl+→` 进入侧栏聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Companion](companion.md)。
 

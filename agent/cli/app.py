@@ -724,7 +724,10 @@ class CliApplication:
             else:
                 self.set_status(result)
 
+        avatar = self._companion_panel.avatar
+
         def restore_focus(app):
+            avatar.before_render(app)
             if not visible():
                 sidebar.selection.clear_selection()
             self._sync_attached_pty_size()
@@ -755,6 +758,7 @@ class CliApplication:
             layout=Layout(root, focused_element=self.editor_control),
             key_bindings=merge_key_bindings([self.bindings, companion_keys]),
             before_render=restore_focus,
+            after_render=avatar.after_render,
             full_screen=True,
             mouse_support=Condition(lambda: not self._exiting),
             style=DynamicStyle(self._effective_ptk_style),
@@ -862,6 +866,7 @@ class CliApplication:
                         self.lifecycle.spawn(job(), stop=TaskStop.CANCEL, name=f"companion-{job.__name__}")
                     await self.application.run_async(pre_run=self._before_ui)
                 finally:
+                    self._companion_panel.avatar.close(self.application)
                     await self.lifecycle.shutdown()
                     await self.companion.finish()
         finally:

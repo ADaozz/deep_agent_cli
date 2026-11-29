@@ -16,13 +16,13 @@ from agent.cli.formatting import _truncate_cells
 from agent.cli.theme import CompanionPalette, to_ptk_style, to_rich_style
 from agent.cli.viewport import RenderUnit, RenderedUnit, VirtualDocument, VirtualRenderer, render_rich_unit
 
+from agent.companion.avatar import Avatar
 from agent.companion.chart import ACTIVITY_HEIGHT
 from agent.companion.monitor import format_bytes, format_rate, sparkline
 from agent.companion.pixel_icon import (
     ICON_HEIGHT,
     ICON_WIDTH,
     behavior_hud,
-    render_pixel_icon,
 )
 from agent.companion.theme import (
     ACCENT,
@@ -605,6 +605,8 @@ class ChatRows(Rows):
 
 
 def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_provider=None):
+    avatar = Avatar()
+
     def pal() -> CompanionPalette:
         return theme_provider() if theme_provider is not None else _DEFAULT_COMPANION_PALETTE
 
@@ -644,9 +646,8 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         expanded_n = len(companion.expanded_service_keys()) if hasattr(companion, "expanded_service_keys") else 0
         link_state = str(getattr(companion, "connection", "STARTING") or "STARTING")
 
-        # Wide banner: 24x24 TrueColor half-block pixel icon (12 rows) + vertically centered HUD.
         if w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
-            icon_rows = render_pixel_icon(icon_name, bg=p.background)
+            icon_rows = avatar.rows(icon_name, getattr(companion, "behavior", "idle"), p.background)
             gap = "  " if w >= ICON_WIDTH + 18 else " "
             info_w = max(4, w - ICON_WIDTH - len(gap))
             proc_text = f"{len(items)} svc · {expanded_n}/2 pin" if items else "0 active"
@@ -781,11 +782,12 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
     service_rows = ServiceRows(companion, theme_provider=theme_provider)
     chat_rows = ChatRows(companion, theme_provider=theme_provider)
 
+    avatar.window = Window(Rows(banner, muted=muted_color), height=banner_height)
     content = HSplit(
         [
             Window(Rows(header, muted=muted_color), height=header_height),
             rule(lambda: pal().accent),
-            Window(Rows(banner, muted=muted_color), height=banner_height),
+            avatar.window,
             rule(lambda: pal().accent),
             VSplit(
                 [
@@ -818,6 +820,7 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         width=lambda: companion.geometry()[0] + 4,
         style=lambda: to_ptk_style("", bg=pal().background, fg=pal().text),
     )
+    pane.avatar = avatar
     pane.chat_rows = chat_rows  # type: ignore[attr-defined]
     pane.service_rows = service_rows  # type: ignore[attr-defined]
     return pane
