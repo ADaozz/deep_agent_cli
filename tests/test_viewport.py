@@ -385,3 +385,24 @@ def test_companion_banner_collapses_on_narrow_viewport_and_restores(tmp_path: Pa
     ssh_text = "\n".join("".join(text for _, text in ssh_wide.get_line(i)) for i in range(ssh_wide.line_count))
     assert "AOI // STANDBY" in ssh_text
     assert "NAVI" not in ssh_text
+
+
+def test_transcript_content_tolerates_rows_removed_by_lazy_layout() -> None:
+    from prompt_toolkit.data_structures import Point
+
+    from agent.cli.widgets import _TranscriptControl
+
+    renderer = VirtualRenderer(render_fn=lambda text, width: RenderedUnit([], 1, ([("", text)],)))
+    document = renderer.build_document(
+        [RenderUnit(key="line", fingerprint=(), prepare=lambda: "content",
+                    layout=lambda text, width: text, estimated_lines=9)],
+        80, lazy=True,
+    )
+    control = _TranscriptControl(lambda: document, lambda: Point(0, 0),
+                                 None, None, lambda row, fragments: fragments)
+    content = control.create_content(80, 10)
+    assert content.line_count == 9
+    assert content.get_line(0) == [("", "content")]
+    assert document.line_count == 1
+    assert content.get_line(8) == []
+    assert control.create_content(80, 10).line_count == 1

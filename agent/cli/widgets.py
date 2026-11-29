@@ -391,8 +391,16 @@ class _TranscriptControl(UIControl):
 
     def create_content(self, width: int, height: int) -> UIContent:
         document = self._document()
+
+        def get_line(row: int):
+            # Lazy layout can shrink the document while prompt_toolkit is
+            # still painting with the line count captured in this UIContent.
+            if not 0 <= row < document.line_count:
+                return []
+            return self._selected_line(row, document.get_line(row))
+
         return UIContent(
-            get_line=lambda row: self._selected_line(row, document.get_line(row)),
+            get_line=get_line,
             line_count=document.line_count,
             cursor_position=self._cursor(),
             show_cursor=False,

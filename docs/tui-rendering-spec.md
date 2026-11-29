@@ -267,6 +267,8 @@
 
 ---
 
+虚拟转录区在绘制过程中细化行数估计。当前帧请求到已消失的估计行时按空行绘制，下一帧使用更新后的行数。
+
 ## 7. 交互面板（Interaction Panels）
 
 全部人工交互、工具审批与安全凭据输入共用唯一的 `InteractionController`、交互容器、输入区、焦点管理、滚动（`render_interaction_viewport`）与快捷键路由，仅区分三类展示模式（`panel_mode`），不建立独立控制器或重复状态管理器。命令选择器（`/model`、`/resume`、`/permission`、`/sandbox`、`/skill`、`/stdin`、`/mcp`、`/secrets` 辅助选择菜单）继续保持既有 `picker` 样式不变。

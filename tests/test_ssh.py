@@ -566,7 +566,7 @@ def test_runner_ssh_activate_downgrades_allow_and_deactivate_restores_local(tmp_
         runner.close()
 
 
-def test_companion_monitor_remote_transitions_avoid_false_stop_spam(tmp_path: Path) -> None:
+def test_companion_monitor_remote_transitions_avoid_false_stop_spam(tmp_path: Path, monkeypatch) -> None:
     svc1 = Service(host_pid=101, started="10", pid=101, name="uvicorn", sandbox=False, ports=(8000,), target="ssh:gpu")
     svc2 = Service(host_pid=202, started="20", pid=202, name="worker", sandbox=False, ports=(), target="ssh:gpu")
     states = iter([
@@ -594,26 +594,19 @@ def test_companion_monitor_remote_transitions_avoid_false_stop_spam(tmp_path: Pa
         telemetry_provider=provider,
     )
 
+    ticks = 0
+
+    async def wait_for_next_sample(_delay: float) -> None:
+        nonlocal ticks
+        ticks += 1
+        if ticks == 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(companion, "_wait_monitor", wait_for_next_sample)
+
     async def _run_ticks() -> None:
-        orig_sleep = asyncio.sleep
-        ticks = 0
-
-        async def fast_sleep(_delay: float) -> None:
-            nonlocal ticks
-            ticks += 1
-            if ticks >= 4:
-                raise asyncio.CancelledError
-            await orig_sleep(0)
-
-        import agent.companion.controller as ctrl_mod
-        saved_sleep = ctrl_mod.asyncio.sleep
-        ctrl_mod.asyncio.sleep = fast_sleep
-        try:
+        with pytest.raises(asyncio.CancelledError):
             await companion.monitor()
-        except asyncio.CancelledError:
-            pass
-        finally:
-            ctrl_mod.asyncio.sleep = saved_sleep
 
     asyncio.run(_run_ticks())
     messages = [msg for _stamp, speaker, msg in companion.logs if speaker == "Status"]
