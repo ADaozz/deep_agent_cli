@@ -4,13 +4,16 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ssl
 from threading import Thread
 
+import httpx
 import pytest
 
 from agent.models.profile import ModelProfile
 from agent.bootstrap.config import Settings
 from agent.models.http import HTTP_ENV_VARS
+from agent.models import proxy as routing
 from agent.models.client import build_chat_model
 from agent.mcp.adapter import build_transport
 from agent.mcp.config import parse_server
@@ -24,14 +27,14 @@ def test_global_setting_and_process_environments(monkeypatch, tmp_path, value):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTPS_PROXY", "http://host-proxy:8080")
     monkeypatch.setenv("SSL_CERT_FILE", "/host/ca.pem")
-    settings = Settings.from_mapping({"trust_env": value}, workspace=tmp_path)
+    settings = Settings.from_mapping({"trust_env": value, "http_proxy_mode": "auto"}, workspace=tmp_path)
     assert settings.trust_env is value
     config = replace(settings.sandbox, env_set={"HTTP_PROXY": "http://explicit:8080"})
     env = sandbox_environment(config)
     transport = build_transport(parse_server("local", {
         "transport": "stdio", "command": "node", "args": ["server.js"],
         "env_passthrough": ["HTTPS_PROXY"],
-    }), [], oauth_callback_timeout=1, trust_env=value)
+    }), [], oauth_callback_timeout=1, trust_env=value, http_proxy_mode=settings.http_proxy_mode)
     for child_env in (env, transport.env or {}):
         assert (child_env.get("HTTPS_PROXY") == "http://host-proxy:8080") is value
         assert (child_env.get("SSL_CERT_FILE") == "/host/ca.pem") is value
@@ -45,8 +48,16 @@ def test_global_setting_rejects_non_boolean(value):
         Settings.from_mapping({"trust_env": value})
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_model_and_mcp_clients_route_via_environment_proxy(monkeypatch, enabled):
+@pytest.mark.parametrize("value", [True, None, "proxy"])
+def test_proxy_mode_requires_supported_value(value):
+    with pytest.raises(ValueError, match="http_proxy_mode must be inherit or auto"):
+        Settings.from_mapping({"http_proxy_mode": value})
+
+
+@pytest.mark.parametrize(("trust_env", "mode", "use_proxy"), [
+    (False, "inherit", False), (True, "inherit", True), (False, "auto", True),
+])
+def test_model_and_mcp_clients_route_via_environment_proxy(monkeypatch, trust_env, mode, use_proxy):
     for name in HTTP_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
     requests = []
@@ -66,12 +77,12 @@ def test_model_and_mcp_clients_route_via_environment_proxy(monkeypatch, enabled)
     thread.start()
     endpoint = f"http://127.0.0.1:{server.server_port}"
     monkeypatch.setenv("HTTP_PROXY", endpoint)
-    target = "http://proxy-only.invalid/check" if enabled else endpoint + "/check"
-    model = build_chat_model(ModelProfile("test", "test"), trust_env=enabled)
+    target = "http://127.0.0.1:1/check" if use_proxy else endpoint + "/check"
+    model = build_chat_model(ModelProfile("test", "test"), trust_env=trust_env, http_proxy_mode=mode)
     transport = build_transport(parse_server("remote", {
         "transport": "streamable_http", "url": "http://example.invalid/mcp",
         "auth": {"type": "oauth"},
-    }), [], oauth_callback_timeout=1, trust_env=enabled)
+    }), [], oauth_callback_timeout=1, trust_env=trust_env, http_proxy_mode=mode)
 
     async def check_async():
         assert (await model.http_async_client.get(target)).text == "ok"
@@ -85,7 +96,7 @@ def test_model_and_mcp_clients_route_via_environment_proxy(monkeypatch, enabled)
     try:
         assert model.http_client.get(target).text == "ok"
         asyncio.run(check_async())
-        assert requests == [target if enabled else "/check"] * 4
+        assert requests == [target if use_proxy else "/check"] * 4
     finally:
         model.http_client.close()
         server.shutdown()
@@ -142,13 +153,13 @@ def test_runner_preserves_policy_when_switching_models(monkeypatch, enabled):
     from agent.runtime.runner import AgentRunner
     from tests.conftest import scripted_model
 
-    settings = Settings(trust_env=enabled, llm_profiles=(
+    settings = Settings(trust_env=enabled, http_proxy_mode="auto", llm_profiles=(
         ModelProfile("first", "first"), ModelProfile("second", "second"),
     ), llm_default="first")
     policies = []
 
     def build(profile, **kwargs):
-        policies.append(kwargs["trust_env"])
+        policies.append((kwargs["trust_env"], kwargs["http_proxy_mode"]))
         return scripted_model([AIMessage(content="ok")])
 
     monkeypatch.setattr("agent.runtime.runner.build_chat_model", build)
@@ -157,6 +168,153 @@ def test_runner_preserves_policy_when_switching_models(monkeypatch, enabled):
         assert runner._spec.trust_env is enabled
         runner.switch_model("second")
         assert runner.invoke("hello").status == "completed"
-        assert policies == [enabled, enabled]
+        assert policies == [(enabled, "auto"), (enabled, "auto")]
     finally:
         runner.close()
+
+
+@pytest.fixture
+def auto_proxy(monkeypatch):
+    for name in HTTP_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setattr(routing, "_preferences", routing.OrderedDict())
+
+
+def test_auto_routes_are_reused_across_model_clients_per_origin(auto_proxy, monkeypatch):
+    calls = []
+
+    def pool(proxy=None, **_):
+        def send(request):
+            calls.append((request.url.host, proxy is not None))
+            if request.url.host == "proxy-only.invalid" and proxy is None:
+                assert request.extensions["timeout"]["connect"] == 3
+                raise httpx.ConnectTimeout("direct route unavailable")
+            return httpx.Response(200, content=b"ok")
+
+        return httpx.MockTransport(send)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", pool)
+    monkeypatch.setattr(httpx, "AsyncHTTPTransport", pool)
+    for host in ("proxy-only.invalid", "direct.invalid", "proxy-only.invalid"):
+        model = build_chat_model(ModelProfile("test", "test"), http_proxy_mode="auto")
+        url = f"https://{host}/v1"
+        with model.http_client.stream("POST", url) as response:
+            assert b"".join(response.iter_bytes()) == b"ok"
+        model.http_client.close()
+        asyncio.run(model.http_async_client.aclose())
+
+    async def receive():
+        async with httpx.AsyncClient(transport=routing.auto_async_transport(httpx)) as client:
+            async with client.stream("POST", "https://proxy-only.invalid/v1") as response:
+                assert b"".join([chunk async for chunk in response.aiter_bytes()]) == b"ok"
+
+    asyncio.run(receive())
+    assert calls == [
+        ("proxy-only.invalid", False), ("proxy-only.invalid", True),
+        ("direct.invalid", False), ("proxy-only.invalid", True), ("proxy-only.invalid", True),
+    ]
+
+
+@pytest.mark.parametrize("failure", [
+    "tls", "http", "send", "read", "both", "bypass", "no_proxy", "budget", "slow_direct",
+])
+def test_auto_route_switches_only_after_eligible_connect_errors(auto_proxy, monkeypatch, failure):
+    calls = []
+
+    class BrokenStream(httpx.SyncByteStream):
+        def __iter__(self):
+            raise httpx.ReadError("stream interrupted")
+
+    def pool(proxy=None, **_):
+        def send(request):
+            calls.append((proxy is not None, request.extensions["timeout"]["connect"]))
+            if failure == "tls":
+                raise httpx.ConnectError("certificate") from ssl.SSLCertVerificationError()
+            if failure == "http":
+                return httpx.Response(503)
+            if failure == "send":
+                raise httpx.WriteError("partial write")
+            if failure == "read":
+                return httpx.Response(200, stream=BrokenStream())
+            if failure == "both" or (failure == "slow_direct" and proxy is not None):
+                raise httpx.ConnectError("unreachable")
+            if failure == "slow_direct" and request.extensions["timeout"]["connect"] > 3:
+                return httpx.Response(200)
+            raise httpx.ConnectTimeout("unreachable")
+
+        return httpx.MockTransport(send)
+
+    monkeypatch.setattr(httpx, "HTTPTransport", pool)
+    if failure == "bypass":
+        monkeypatch.setenv("NO_PROXY", "example.invalid")
+    if failure == "no_proxy":
+        monkeypatch.delenv("ALL_PROXY")
+    if failure == "budget":
+        times = iter((0, 1))
+        monkeypatch.setattr(routing, "monotonic", lambda: next(times))
+    error = {
+        "tls": httpx.ConnectError, "send": httpx.WriteError, "read": httpx.ReadError,
+        "both": httpx.ConnectError,
+    }.get(failure, httpx.ConnectTimeout)
+    timeout = 1 if failure == "budget" else 10
+    with httpx.Client(transport=routing.AutoHTTPTransport(), timeout=timeout) as client:
+        if failure == "http":
+            assert client.post("https://example.invalid").status_code == 503
+        elif failure == "slow_direct":
+            assert client.post("https://example.invalid").status_code == 200
+        else:
+            with pytest.raises(error):
+                client.post("https://example.invalid")
+    expected_routes = {"both": [False, True], "slow_direct": [False, True, False]}
+    assert [used_proxy for used_proxy, _ in calls] == expected_routes.get(failure, [False])
+    if failure in ("both", "slow_direct"):
+        assert 0 < calls[1][1] < timeout
+    elif failure in ("bypass", "no_proxy", "budget"):
+        assert calls[0][1] == timeout
+
+
+def test_auto_mcp_discovers_tools_with_unreachable_proxy(auto_proxy, tmp_path, http_mcp):
+    from agent.mcp.manager import MCPManager
+
+    manager = MCPManager(tmp_path / "mcp.json", http_proxy_mode="auto")
+    try:
+        result = manager.add_from_fields(name="local", transport="streamable_http", url=http_mcp.url)
+        assert result.ok, result.message
+        assert manager.get("local").tool_count > 0
+    finally:
+        manager.close()
+
+
+def test_mcp_session_keeps_route_until_reopened(auto_proxy, monkeypatch):
+    import httpx2
+
+    calls = []
+    proxy_reachable = True
+
+    def pool(proxy=None, **_):
+        def send(request):
+            calls.append(proxy is not None)
+            if (proxy is not None) != proxy_reachable:
+                raise httpx2.ConnectTimeout("unreachable")
+            return httpx2.Response(200)
+
+        return httpx2.MockTransport(send)
+
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", pool)
+    transport = build_transport(parse_server("remote", {
+        "transport": "streamable_http", "url": "http://example.invalid/mcp",
+    }), [], oauth_callback_timeout=1, http_proxy_mode="auto")
+
+    async def run():
+        nonlocal proxy_reachable
+        async with transport.httpx_client_factory() as client:
+            assert (await client.post(transport.url)).status_code == 200
+            proxy_reachable = False
+            with pytest.raises(httpx2.ConnectTimeout):
+                await client.post(transport.url)
+        async with transport.httpx_client_factory() as client:
+            assert (await client.post(transport.url)).status_code == 200
+
+    asyncio.run(run())
+    assert calls == [False, True, True, True, False]

@@ -12,6 +12,10 @@
 # 修改后重启生效；不会开启 execute 的沙箱网络权限。
 trust_env: false
 
+# inherit（默认）沿用 trust_env。auto 让模型 API 和 HTTP MCP 按端点在直连和环境代理间切换。
+# auto 可在 trust_env: false 时使用代理，仍遵守 NO_PROXY；CA 设置继续由 trust_env 控制。
+http_proxy_mode: inherit
+
 agent:
   # 长期用户指令，追加在内置身份说明之后。
   # instructions: |

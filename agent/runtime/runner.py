@@ -263,6 +263,7 @@ class AgentRunner:
         self.configuration.current_model_id = profile.id
         initial_model = model or (prepared.model if prepared is not None else build_chat_model(
             profile, attachment_store=self.attachment_store, trust_env=cfg.trust_env,
+            http_proxy_mode=cfg.http_proxy_mode,
             timeout=cfg.request_timeout, session_id=thread_id,
         ))
         object.__setattr__(initial_model, "_deep_agent_model_id", self.configuration.current_model_id)
@@ -667,6 +668,7 @@ class AgentRunner:
                         chat = build_chat_model(
                             profile, attachment_store=self.attachment_store,
                             trust_env=self._spec.trust_env,
+                            http_proxy_mode=self.settings.http_proxy_mode,
                             reasoning_effort=None if target_effort == "default" else target_effort,
                             timeout=self.settings.request_timeout,
                             session_id=self.thread_id,
@@ -948,6 +950,7 @@ class AgentRunner:
             chat = build_chat_model(
                 self.settings.get_profile(self.configuration.current_model_id),
                 trust_env=self._spec.trust_env,
+                http_proxy_mode=self.settings.http_proxy_mode,
                 reasoning_effort=None if self.configuration.reasoning_effort == "default" else self.configuration.reasoning_effort,
                 attachment_store=self.attachment_store,
                 timeout=self.settings.request_timeout,
@@ -1008,6 +1011,7 @@ class AgentRunner:
         return build_chat_model(
             profile, attachment_store=self.attachment_store,
             trust_env=self._spec.trust_env,
+            http_proxy_mode=self.settings.http_proxy_mode,
             reasoning_effort=None if effort == "default" else effort,
             timeout=self.settings.request_timeout, session_id=thread_id,
         )
@@ -1436,6 +1440,7 @@ class AgentRunner:
             model = build_chat_model(
                 profile, attachment_store=self.attachment_store,
                 trust_env=self._spec.trust_env,
+                http_proxy_mode=self.settings.http_proxy_mode,
                 reasoning_effort=None if plan.reasoning_effort == "default" else plan.reasoning_effort,
                 timeout=self.settings.request_timeout, session_id=thread_id,
             )

@@ -65,10 +65,12 @@ class MCPManager:
         connect_timeout: float = 20,
         oauth_callback_timeout: float = 120,
         trust_env: bool = False,
+        http_proxy_mode: str = "inherit",
         secret_store: Any | None = None,
     ) -> None:
         self.path = path
         self._trust_env = trust_env
+        self._http_proxy_mode = http_proxy_mode
         self._call_timeout = call_timeout
         self._connect_timeout = connect_timeout
         self._oauth_callback_timeout = oauth_callback_timeout
@@ -692,6 +694,7 @@ class MCPManager:
                     connect_timeout=self._connect_timeout,
                     oauth_callback_timeout=self._oauth_callback_timeout,
                     trust_env=self._trust_env,
+                    http_proxy_mode=self._http_proxy_mode,
                     oauth_storage_dir=self.path.parent / "oauth",
                     allow_oauth_browser=allow_oauth_browser,
                     oauth_browser_attempts=self._oauth_browser_attempts,

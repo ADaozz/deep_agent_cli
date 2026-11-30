@@ -64,6 +64,7 @@ class SessionSummaries:
         return await generate_session_summary(
             request, settings.get_profile(request.model_id),
             secrets=self.runner.summary_secrets(), trust_env=settings.trust_env,
+            http_proxy_mode=settings.http_proxy_mode,
         )
 
     async def _complete(self, request: SessionSummaryRequest) -> None:

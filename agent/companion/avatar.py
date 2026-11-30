@@ -21,6 +21,9 @@ from agent.companion.pixel_icon import ICON_HEIGHT, ICON_WIDTH, render_pixel_ico
 
 # Source width, height, frame duration, first loop frame. Both loops end at 12.
 CLIPS = {"lain": (304, 309, .180, 7), "aoi": (309, 309, .170, 8)}
+IDLE_PAUSE = 4.0
+BLINK_FRAME_TIME = 0.085
+BLINK_FRAMES = (2, 3, 2, 0)
 _BLANK = [[("", " " * ICON_WIDTH)] for _ in range(ICON_HEIGHT)]
 
 
@@ -80,19 +83,26 @@ class Avatar:
     def advance(self, name, working, now):
         _, _, delay, loop_start = CLIPS[name]
         if self.clip != name:
-            self.clip, self.working, self.frame, self.deadline = name, False, 0, 0.0
+            self.clip, self.working, self.frame = name, False, 0
+            self.sequence = cycle(BLINK_FRAMES)
+            self.deadline = now + IDLE_PAUSE
         if self.static:
             self.frame, self.deadline = 0, 0.0
         elif working != self.working:
             if working:
                 self.sequence = chain(range(loop_start), work_loop(loop_start, 12))
             else:
-                self.sequence = iter(range(13, 16))
+                self.sequence = chain((13, 14, 15, 0), cycle(BLINK_FRAMES))
             self.frame = next(self.sequence)
             self.deadline = now + delay
         elif self.deadline and now >= self.deadline:
-            self.frame = next(self.sequence, 0)
-            self.deadline = max(self.deadline + delay, now + delay / 2) if self.frame else 0.0
+            self.frame = next(self.sequence)
+            if not working and self.frame == 0:
+                self.deadline = now + IDLE_PAUSE
+            else:
+                if not working and self.frame in (2, 3):
+                    delay = BLINK_FRAME_TIME
+                self.deadline = max(self.deadline + delay, now + delay / 2)
         self.working = working
 
     def _probe(self, app):

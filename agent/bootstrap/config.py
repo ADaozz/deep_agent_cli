@@ -65,6 +65,7 @@ class Settings:
     hidden_tools: tuple[str, ...] = ()
     resolved_deepseek_api_key: str | None = field(default=None, repr=False)
     trust_env: bool = False
+    http_proxy_mode: str = "inherit"
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
     # Deep Agents 手动压缩门槛与模型默认 fraction 的上限共用此默认值。
     compaction_threshold: float = DEFAULT_COMPACTION_THRESHOLD
@@ -90,6 +91,8 @@ class Settings:
             raise ValueError("agent.compaction_threshold must be a number greater than 0 and at most 1")
         if not isinstance(self.trust_env, bool):
             raise ValueError("trust_env must be a boolean")
+        if self.http_proxy_mode not in ("inherit", "auto"):
+            raise ValueError("http_proxy_mode must be inherit or auto")
         profile = self.active_profile
         if self.subagents.model is not None:
             profile = next((p for p in self.llm_profiles if p.id == self.subagents.model), None)
@@ -218,6 +221,7 @@ class Settings:
             raise ValueError(f"ui.timezone is invalid: {timezone_name}") from exc
         result = cls(
             trust_env=trust_env,
+            http_proxy_mode=raw.get("http_proxy_mode", "inherit"),
             hidden_tools=tuple(dict.fromkeys(name.strip() for name in hidden_tools)),
             subagents=SubAgentConfig.from_mapping(_section(raw, "subagents")),
             llm_profiles=profiles,

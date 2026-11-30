@@ -69,6 +69,16 @@ deep-agent
 
 无需再把代理变量列入 `sandbox.env_allowlist` 或 MCP `env_passthrough`。已有用户配置不会随升级覆盖，需手动添加此项。
 
+### 模型与 HTTP MCP 自动分流（`http_proxy_mode`）
+
+在主配置顶层设置 `http_proxy_mode: auto`，并从已设置代理环境变量的终端重启。默认值 `inherit` 沿用 `trust_env`。自动模式允许配置中的模型 API 和 HTTP MCP 在 `trust_env: false` 时使用环境代理，CA 变量仍由 `trust_env` 控制。
+
+首次访问某个协议、主机和端口时优先直连。目标有适用的环境代理且未命中 `NO_PROXY` 时，连接阶段的网络错误或超时会触发一次备用线路尝试。首选线路给 HTTP 客户端设置最多 3 秒的连接超时，同步 DNS 解析仍可能受系统解析器自己的超时控制。备用线路使用原连接预算的剩余时间。CLI 在进程内记住收到 HTTP 响应的最近线路，各端点独立。证书错误、HTTP 响应错误、发送或读取失败以及流中断均不会触发线路切换。
+
+HTTP MCP 会话在收到响应后沿用已选线路，重连时重新应用自动分流。stdio MCP、`execute`、独立 Companion 客户端和 DeepSeek 网页工具继续各自使用现有网络设置。SSH 由 OpenSSH 的主机配置决定，系统级 TUN 分流由代理软件管理。
+
+若首选线路只是在 3 秒探测窗口内超时，且备用线路也在建立连接时失败，首选线路可以使用剩余连接预算再试一次。
+
 ## MCP（`mcp.json`）
 
 MCP 目录与模型配置分开，默认是 `~/.deep-agent/mcp.json`。CLI 把它放在沙箱隐藏的配置目录里。这个文件是项目自己的目录，不会原样交给 LangChain `MCPAdapter`。
@@ -112,7 +122,7 @@ MCP 服务器在宿主进程中连接和执行，不经过 Bubblewrap，也不�
 
 在私有 `mcp.json` 的某个服务对象中写入 `"auto_approve": true`，表示在 Auto 模式下信任该服务当前及后续新增的全部工具。省略时逐次人工确认。模型发起的 `mcp_add` 无法设置此标志，删除服务后同名重建需重新指定信任。新增和删除服务在 Auto 下始终需人工确认。
 
-MCP HTTP 请求与模型、DeepSeek 网页工具客户端统一受全局 `trust_env` 控制。stdio 使用 `command` 和 `args`（参数数组，不是 shell），需要的环境变量名放在 `env_passthrough`。服务器名在文件内唯一。工具在 Agent 里的名称是 `mcp__<服务器>__<远程工具>`。一个服务器连不上不会阻止其他服务器。文件损坏时启动会报错，并且拒绝覆盖原文件。用 `/mcp` 或 Agent 的 `mcp_list` / `mcp_add` / `mcp_remove` 修改。`mcp_list` 只读、免审批；`mcp_add` / `mcp_remove` 在 `ask` 下需确认，`allow` 免审批；`/mcp add` 向导在 `allow` 下也跳过最终保存确认。全局关闭时不注入这些管理工具。OAuth 浏览器授权仍由用户完成。工具表只在下一次安全点重建，不会卸掉正在执行或正在等待审批的图。
+MCP HTTP 请求默认遵循 `trust_env`，也支持 `http_proxy_mode: auto`。stdio 使用 `command` 和 `args`（参数数组，不是 shell），需要的环境变量名放在 `env_passthrough`。服务器名在文件内唯一。工具在 Agent 里的名称是 `mcp__<服务器>__<远程工具>`。一个服务器连不上不会阻止其他服务器。文件损坏时启动会报错，并且拒绝覆盖原文件。用 `/mcp` 或 Agent 的 `mcp_list` / `mcp_add` / `mcp_remove` 修改。`mcp_list` 只读、免审批；`mcp_add` / `mcp_remove` 在 `ask` 下需确认，`allow` 免审批；`/mcp add` 向导在 `allow` 下也跳过最终保存确认。全局关闭时不注入这些管理工具。OAuth 浏览器授权仍由用户完成。工具表只在下一次安全点重建，不会卸掉正在执行或正在等待审批的图。
 
 同一服务的并发连接请求合并为一次，避免启动连接、`/mcp test` 和 `mcp_add` 相互覆盖。同一 MCP 客户端连接上的工具调用由宿主排队执行，模型可一次提交多个工具，宿主会自动串行发送；不同 MCP 连接仍可并行。排队时间计入调用超时，排队期间取消的调用不会发送。会话关闭后，下一次调用会先通过 SDK 公共接口重建连接；已失败的工具不会自动重放。同名 `mcp_add` 会检查客户端实际连接状态，坏连接可直接重建，无需先删除服务。
 
@@ -178,7 +188,7 @@ llm:
 - `chat_completions`：Chat Completions。会读取流式和非流式响应中的 `reasoning_content` 或 `reasoning` 字符串字段作为思考内容，并在后续请求中原样回传。
 - `responses`：Responses API。会把 Qwen 的 `response.reasoning_text.*` 事件转换成 LangChain 能识别的格式。
 
-两种 API 的客户端统一受全局 `trust_env` 控制，默认忽略代理与 CA 环境变量。连接失败、请求超时、429、5xx 等请求故障默认额外重试 5 次，可通过来源级或模型级 `max_retries` 调整。
+两种 API 的客户端默认遵循全局 `trust_env`，也支持 `http_proxy_mode: auto`。连接失败、请求超时、429、5xx 等请求故障默认额外重试 5 次，可通过来源级或模型级 `max_retries` 调整。
 
 流式调用由单层逻辑统一重试连接错误和响应读取中断（包括缺少结束事件就直接 EOF），共享同一预算：首次请求 + 最多 5 次重试，总 HTTP 请求次数不超过 6 次。每次流式请求使用独立的 SDK 客户端副本并禁用 SDK 内部重试，不修改共享客户端；非流式调用仍使用 SDK 原生重试。
 

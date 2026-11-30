@@ -38,6 +38,7 @@ def _profile_secret(profile: ModelProfile) -> SecretRef | None:
 async def generate_session_summary(
     request: SessionSummaryRequest, profile: ModelProfile, *,
     secrets: tuple[SecretRef, ...] = (), trust_env: bool = False,
+    http_proxy_mode: str = "inherit",
 ) -> str | None:
     """Never reuse the active run's clients, callbacks, tools, or checkpoint."""
     profile_secret = _profile_secret(profile)
@@ -45,6 +46,7 @@ async def generate_session_summary(
     user = redact_summary_input(request.user_request, secrets)[:2000]
     model = build_chat_model(
         replace(profile, max_retries=0), streaming=False, trust_env=trust_env, timeout=8,
+        http_proxy_mode=http_proxy_mode,
         session_id=request.thread_id,
     )
     try:

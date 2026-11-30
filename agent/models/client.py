@@ -530,6 +530,7 @@ def build_chat_model(
     attachment_store: ImageReader | None = None,
     reasoning_effort: str | None = None,
     trust_env: bool = False,
+    http_proxy_mode: str = "inherit",
     timeout: float = DEFAULT_REQUEST_TIMEOUT,
     session_id: str | None = None,
 ) -> ChatOpenAI:
@@ -558,6 +559,12 @@ def build_chat_model(
         }
     else:
         raise ValueError(f"Unsupported model API: {profile.api}")
+    transport = async_transport = None
+    if http_proxy_mode == "auto":
+        from agent.models.proxy import AutoHTTPTransport, auto_async_transport
+
+        transport = AutoHTTPTransport(trust_env=trust_env)
+        async_transport = auto_async_transport(httpx, trust_env=trust_env)
     model = adapter(
         model=profile.model, api_key=profile.api_key, base_url=profile.base_url,
         streaming=streaming, max_retries=profile.max_retries, timeout=timeout,
@@ -565,8 +572,8 @@ def build_chat_model(
         # keepalives do not reset it. timeout is the shared HTTP wait for the
         # first bytes, including response headers.
         stream_chunk_timeout=profile.stream_chunk_timeout,
-        http_socket_options=(), http_client=httpx.Client(trust_env=trust_env),
-        http_async_client=httpx.AsyncClient(trust_env=trust_env),
+        http_socket_options=(), http_client=httpx.Client(trust_env=trust_env, transport=transport),
+        http_async_client=httpx.AsyncClient(trust_env=trust_env, transport=async_transport),
         default_headers=headers or None, **protocol_kwargs,
     )
     object.__setattr__(model, "_deep_agent_model_id", profile.id)

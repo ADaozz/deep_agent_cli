@@ -79,6 +79,7 @@ def open_server(
     connect_timeout: float,
     oauth_callback_timeout: float,
     trust_env: bool = False,
+    http_proxy_mode: str = "inherit",
     oauth_storage_dir: Path | None = None,
     allow_oauth_browser: bool = True,
     oauth_browser_attempts: dict[str, float] | None = None,
@@ -90,7 +91,7 @@ def open_server(
     try:
         transport = build_transport(
             server, secrets, oauth_callback_timeout=oauth_callback_timeout,
-            trust_env=trust_env, oauth_storage_dir=oauth_storage_dir,
+            trust_env=trust_env, http_proxy_mode=http_proxy_mode, oauth_storage_dir=oauth_storage_dir,
             allow_oauth_browser=allow_oauth_browser,
             oauth_browser_attempts=oauth_browser_attempts,
             secret_store=secret_store,
@@ -160,6 +161,7 @@ def build_transport(
     *,
     oauth_callback_timeout: float,
     trust_env: bool = False,
+    http_proxy_mode: str = "inherit",
     oauth_storage_dir: Path | None = None,
     allow_oauth_browser: bool = True,
     oauth_browser_attempts: dict[str, float] | None = None,
@@ -195,7 +197,9 @@ def build_transport(
         return StreamableHttpTransport(
             server.url or "",
             auth=auth,
-            httpx_client_factory=partial(_http_client, trust_env=trust_env),
+            httpx_client_factory=partial(
+                _http_client, trust_env=trust_env, http_proxy_mode=http_proxy_mode,
+            ),
         )
 
     from fastmcp.client.transports import StdioTransport
@@ -224,13 +228,17 @@ def build_transport(
     )
 
 
-def _http_client(*, trust_env: bool = False, **kwargs: Any) -> Any:
+def _http_client(*, trust_env: bool = False, http_proxy_mode: str = "inherit", **kwargs: Any) -> Any:
     """Apply the global environment policy to MCP HTTP and OAuth requests."""
     import httpx2
 
     if kwargs.get("timeout") is None:
         kwargs["timeout"] = httpx2.Timeout(30.0, read=300.0)
     kwargs["trust_env"] = trust_env
+    if http_proxy_mode == "auto":
+        from agent.models.proxy import auto_async_transport
+
+        kwargs["transport"] = auto_async_transport(httpx2, pin_on_response=True, trust_env=trust_env)
     return httpx2.AsyncClient(**kwargs)
 
 

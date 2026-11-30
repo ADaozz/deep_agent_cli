@@ -353,6 +353,7 @@ def build_agent(
                 # concurrent SubAgents never share a session header value.
                 child_model = build_chat_model(
                     profile, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout,
+                    http_proxy_mode=cfg.http_proxy_mode,
                     reasoning_effort=effort, session_id=controller.session_id or None,
                 )
             else:
@@ -542,6 +543,7 @@ def create_agent(
 def _default_model(cfg: Settings, *, session_id: str | None = None) -> BaseChatModel:
     return build_chat_model(
         cfg.active_profile, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout,
+        http_proxy_mode=cfg.http_proxy_mode,
         session_id=session_id,
     )
 
