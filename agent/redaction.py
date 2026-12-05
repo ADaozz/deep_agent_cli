@@ -1,17 +1,16 @@
-"""Exact named credential replacement and shared display-text sanitization."""
+"""Compiled trie-regex single-pass named credential replacement and display-text sanitization (Layer 0)."""
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 import re
 from typing import Any
 
-
 REDACTED = "[REDACTED]"
-LEGACY_HIDDEN = "[已隐藏]"
-REDACTION_MARKERS = (REDACTED, LEGACY_HIDDEN)
-# Shared PEM header. Callers keep their own tails: evidence spans versus the source-open gate.
+REDACTION_MARKERS = (REDACTED,)
 PRIVATE_KEY_HEADER = r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"
 
 # Covers OSC/DCS/CSI and other C0 ESC forms used by untrusted tool/MCP text.
@@ -21,18 +20,19 @@ _CONTROL_SEQUENCE = re.compile(
     r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]|\x1b[@-_]",
     re.DOTALL,
 )
+_NON_PRINTABLE_KEEP_NL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]+")
+_NON_PRINTABLE_STRIP_NL = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 
 
 @dataclass(frozen=True)
 class SecretRef:
     """A credential value and the display name used as its placeholder.
 
-    ``raw=True`` keeps ``name`` as-is (config ``redaction.replacements``).
-    ``raw=False`` prefixes ``$`` for config field paths like ``llm.models.deepseek.api_key``.
+    ``value`` is excluded from ``repr`` so plaintext secrets never leak in logs or tracebacks.
     """
 
     name: str
-    value: str
+    value: str = field(repr=False)
     raw: bool = False
 
     @property
@@ -40,6 +40,196 @@ class SecretRef:
         if self.raw or self.name.startswith("$"):
             return self.name
         return f"${self.name}"
+
+
+def _build_trie_regex(words: Iterable[str]) -> str:
+    """Compile literal words into a compact prefix-factored regex (longest branches first)."""
+    root: dict[str, Any] = {}
+    for word in words:
+        node = root
+        for ch in word:
+            node = node.setdefault(ch, {})
+        node[""] = True
+
+    def emit(node: dict[str, Any]) -> str:
+        # Compress single-child non-terminal chains to keep regex compact and fast.
+        prefix: list[str] = []
+        while len(node) == 1 and "" not in node:
+            ch, nxt = next(iter(node.items()))
+            prefix.append(re.escape(ch))
+            node = nxt
+        head = "".join(prefix)
+        has_end = "" in node
+        children = [(ch, child) for ch, child in node.items() if ch != ""]
+        if not children:
+            return head
+        if len(children) == 1 and not has_end:
+            return head + re.escape(children[0][0]) + emit(children[0][1])
+        # Emit longer sub-branches before terminal match so longest-match wins inside the trie.
+        alts = [re.escape(ch) + emit(child) for ch, child in children]
+        if all(len(a) == 1 for a in alts) and not has_end:
+            body = f"[{''.join(alts)}]"
+        else:
+            body = f"(?:{'|'.join(alts)})"
+        if has_end:
+            body = f"(?:{body})?"
+        return head + body
+
+    return emit(root)
+
+
+def _has_priority_overlap(ordered: list[str]) -> bool:
+    """O(sum(len)) check: True when an earlier-starting lower-priority value could shadow a higher-priority one."""
+    if len(ordered) < 2:
+        return False
+    seen_prefixes: set[str] = set()
+    for word in ordered:
+        wlen = len(word)
+        if wlen > 256:
+            return True
+        if seen_prefixes:
+            for k in range(1, wlen):
+                if word[wlen - k :] in seen_prefixes:
+                    return True
+        for k in range(1, wlen):
+            seen_prefixes.add(word[:k])
+    return False
+
+
+class _CompiledRedactor:
+    """Pre-compiled trie-regex matcher + O(1)-filtered streaming holdback engine."""
+
+    __slots__ = (
+        "ordered",
+        "sorted_vals",
+        "pattern",
+        "mapping",
+        "first1",
+        "tail_re",
+        "max_len",
+        "has_overlap",
+        "_sub_fn",
+    )
+
+    def __init__(self, pairs: tuple[tuple[str, str], ...]) -> None:
+        self.mapping: dict[str, str] = dict(pairs)
+        ordered = sorted(self.mapping, key=len, reverse=True)
+        self.ordered: tuple[str, ...] = tuple(ordered)
+        self.sorted_vals: tuple[str, ...] = tuple(sorted(ordered))
+        self.max_len = len(ordered[0]) if ordered else 0
+        self.pattern = re.compile(_build_trie_regex(ordered)) if ordered else None
+        self.has_overlap = _has_priority_overlap(ordered)
+        self.first1: frozenset[str] = frozenset(v[0] for v in ordered if len(v) > 1)
+        first2 = sorted({v[:2] for v in ordered if len(v) > 2})
+        self.tail_re = re.compile(_build_trie_regex(first2)) if first2 else None
+        mapping = self.mapping
+        self._sub_fn = lambda match: mapping[match.group(0)]
+
+    def redact(self, text: str) -> str:
+        if not text or self.pattern is None:
+            return text
+        if not self.has_overlap:
+            return self.pattern.sub(self._sub_fn, text)
+        if self.pattern.search(text) is None:
+            return text
+        spans: list[tuple[int, int, str]] = []
+        for val in self.ordered:
+            placeholder = self.mapping[val]
+            step = len(val)
+            pos = text.find(val)
+            while pos != -1:
+                end = pos + step
+                if not any(s < end and pos < e for s, e, _ in spans):
+                    spans.append((pos, end, placeholder))
+                pos = text.find(val, end)
+        if not spans:
+            return text
+        spans.sort(key=lambda item: item[0])
+        out: list[str] = []
+        cursor = 0
+        for start, end, placeholder in spans:
+            out.append(text[cursor:start])
+            out.append(placeholder)
+            cursor = end
+        out.append(text[cursor:])
+        return "".join(out)
+
+    def stream_split(self, text: str) -> tuple[str, str]:
+        """Split ``text`` into ``(redacted_emit, raw_carry)`` without leaking longer-secret suffixes."""
+        if not text or self.pattern is None:
+            return text, ""
+        n = len(text)
+        hold_start = self._earliest_prefix_start(text, 0, n)
+        if hold_start == n:
+            return self.redact(text), ""
+        if self.has_overlap:
+            return self.redact(text[:hold_start]), text[hold_start:]
+
+        out_parts: list[str] = []
+        cursor = 0
+        mapping = self.mapping
+        while True:
+            match = self.pattern.search(text, cursor)
+            if match is None or match.start() >= hold_start:
+                out_parts.append(text[cursor:hold_start])
+                return "".join(out_parts), text[hold_start:]
+            out_parts.append(text[cursor:match.start()])
+            out_parts.append(mapping[match.group(0)])
+            cursor = match.end()
+            if cursor > hold_start:
+                hold_start = self._earliest_prefix_start(text, cursor, n)
+                if hold_start == n:
+                    out_parts.append(self.pattern.sub(self._sub_fn, text[cursor:]))
+                    return "".join(out_parts), ""
+
+    def _earliest_prefix_start(self, text: str, floor: int, end: int) -> int:
+        if self.max_len <= 1 or floor >= end:
+            return end
+        start = max(floor, end - (self.max_len - 1))
+        last = end - 1
+        tail_re = self.tail_re
+        if tail_re is not None and start < last:
+            sorted_vals = self.sorted_vals
+            nv = len(sorted_vals)
+            scan = start
+            while scan < last:
+                hit = tail_re.search(text, scan, end)
+                if hit is None:
+                    break
+                idx = hit.start()
+                suffix = text[idx:end]
+                pos = bisect_left(sorted_vals, suffix)
+                if pos < nv:
+                    cand = sorted_vals[pos]
+                    if len(cand) > len(suffix) and cand.startswith(suffix):
+                        return idx
+                    if cand == suffix and pos + 1 < nv and sorted_vals[pos + 1].startswith(suffix):
+                        return idx
+                scan = idx + 1
+        if text[last] in self.first1:
+            return last
+        return end
+
+
+@lru_cache(maxsize=64)
+def _compile_pairs(pairs: tuple[tuple[str, str], ...]) -> _CompiledRedactor:
+    return _CompiledRedactor(pairs)
+
+
+def _normalize_pairs(secrets: Iterable[SecretRef] | Mapping[str, str]) -> tuple[tuple[str, str], ...]:
+    chosen: dict[str, str] = {}
+    if isinstance(secrets, Mapping):
+        for value, name in secrets.items():
+            if value and name:
+                sval = str(value)
+                if sval not in chosen:
+                    chosen[sval] = str(name)
+    else:
+        for item in secrets:
+            if isinstance(item, SecretRef) and item.value and item.name:
+                if item.value not in chosen:
+                    chosen[item.value] = item.placeholder
+    return tuple(chosen.items())
 
 
 def _profile_api_key_name(profile: Any) -> str:
@@ -60,7 +250,7 @@ def _register(
     name: str,
     value: Any,
     *,
-    min_length: int,
+    min_length: int = 1,
     raw: bool = False,
 ) -> None:
     if value is None:
@@ -75,17 +265,10 @@ def _register(
 def known_secret_refs(
     settings: Any | None,
     deepseek_api_key: str | None = None,
-    sandbox: Any | None = None,
     *,
     min_length: int = 1,
 ) -> tuple[SecretRef, ...]:
-    """Collect named refs from config API keys and ``redaction.replacements``.
-
-    Sandbox / MCP environment values are not collected. ``sandbox`` is accepted
-    for call-site compatibility and ignored. Longer values win at replace time;
-    equal-length duplicates keep the first registered name.
-    """
-    del sandbox  # Environment variables are intentionally not redacted.
+    """Collect named refs from config API keys and ``redaction.replacements``."""
     refs: list[SecretRef] = []
     if settings is not None:
         for profile in settings.llm_profiles:
@@ -94,7 +277,6 @@ def known_secret_refs(
             refs, "llm.models.deepseek.api_key", settings.resolved_deepseek_api_key,
             min_length=min_length,
         )
-        # User-configured literals always register (min_length=1); they are explicit.
         for literal, display in getattr(settings, "redaction_replacements", ()) or ():
             _register(refs, display, literal, min_length=1, raw=True)
     _register(refs, "llm.models.deepseek.api_key", deepseek_api_key, min_length=min_length)
@@ -104,14 +286,13 @@ def known_secret_refs(
 def known_secrets(
     settings: Any | None,
     deepseek_api_key: str | None = None,
-    sandbox: Any | None = None,
     *,
     min_length: int = 1,
 ) -> tuple[str, ...]:
-    """Credential values only (for containment checks). Prefer ``known_secret_refs`` for replacement."""
-    return tuple(dict.fromkeys(ref.value for ref in known_secret_refs(
-        settings, deepseek_api_key, sandbox, min_length=min_length,
-    )))
+    """Credential values only (for containment checks)."""
+    return tuple(dict.fromkeys(
+        ref.value for ref in known_secret_refs(settings, deepseek_api_key, min_length=min_length)
+    ))
 
 
 def secret_values(secrets: Iterable[SecretRef] | Mapping[str, str] | Iterable[str]) -> tuple[str, ...]:
@@ -128,123 +309,95 @@ def secret_values(secrets: Iterable[SecretRef] | Mapping[str, str] | Iterable[st
     return tuple(dict.fromkeys(values))
 
 
-def _value_to_placeholder(secrets: Iterable[SecretRef] | Mapping[str, str]) -> dict[str, str]:
-    """Build value → placeholder. Equal length keeps the first name."""
-    if isinstance(secrets, Mapping):
-        # Mapping is value → display name; treat as raw custom names.
-        sequence = [
-            SecretRef(name=str(name), value=str(value), raw=True)
-            for value, name in secrets.items()
-            if value and name
-        ]
-    else:
-        sequence = [ref for ref in secrets if ref.value and ref.name]
-    chosen: dict[str, str] = {}
-    for ref in sequence:
-        if ref.value not in chosen:
-            chosen[ref.value] = ref.placeholder
-    return chosen
-
-
 def replace_known_secrets(
     text: str,
     secrets: Iterable[SecretRef] | Mapping[str, str] = (),
 ) -> str:
-    """Replace known credential values with named placeholders.
-
-    ``secrets`` may be ``SecretRef`` items or a ``value → name`` mapping (raw names).
-    """
-    if not secrets:
+    """Single-pass longest-match replacement of known credential values."""
+    if not text or not secrets:
         return text
-    if isinstance(secrets, Mapping):
-        mapping = _value_to_placeholder(secrets)
-    else:
-        sequence = [item for item in secrets if isinstance(item, SecretRef)]
-        if not sequence:
-            return text
-        mapping = _value_to_placeholder(sequence)
-    for value in sorted(mapping, key=len, reverse=True):
-        text = text.replace(value, mapping[value])
-    return text
+    pairs = _normalize_pairs(secrets)
+    if not pairs:
+        return text
+    return _compile_pairs(pairs).redact(text)
 
 
 class StreamingSecretRedactor:
-    """Exact-match streaming redactor that prevents cross-chunk credential splits.
+    """Exact-match streaming redactor preventing cross-chunk splits and longer-secret suffix leaks."""
 
-    Reuses ``replace_known_secrets`` (no regex or heuristic scanners). Holds only
-    the shortest tail that is a proper prefix of a known credential value, so
-    normal non-matching output streams immediately with zero extra buffering.
-    """
+    __slots__ = ("_provider", "_carry", "_cached_raw", "_cached_compiled")
 
     def __init__(self, provider: Callable[[], Iterable[SecretRef]]) -> None:
         self._provider = provider
         self._carry = ""
+        self._cached_raw: tuple[SecretRef, ...] | None = None
+        self._cached_compiled: _CompiledRedactor | None = None
+
+    def _compiled(self) -> _CompiledRedactor | None:
+        provided = self._provider()
+        if not provided:
+            self._cached_raw = ()
+            self._cached_compiled = None
+            return None
+        if isinstance(provided, tuple) and provided is self._cached_raw:
+            return self._cached_compiled
+        refs = provided if isinstance(provided, tuple) else tuple(provided)
+        if refs == self._cached_raw:
+            return self._cached_compiled
+        pairs = _normalize_pairs(refs)
+        compiled = _compile_pairs(pairs) if pairs else None
+        self._cached_raw = refs
+        self._cached_compiled = compiled
+        return compiled
 
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
-        refs = tuple(item for item in self._provider() if isinstance(item, SecretRef) and item.value)
         combined = self._carry + chunk
         self._carry = ""
-        if not refs:
+        compiled = self._compiled()
+        if compiled is None:
             return combined
-        replaced = replace_known_secrets(combined, refs)
-        hold = self._prefix_overlap_len(replaced, refs)
-        if hold > 0:
-            self._carry = replaced[-hold:]
-            return replaced[:-hold]
-        return replaced
+        emitted, carry = compiled.stream_split(combined)
+        self._carry = carry
+        return emitted
 
     def flush(self) -> str:
         if not self._carry:
             return ""
         pending = self._carry
         self._carry = ""
-        refs = tuple(item for item in self._provider() if isinstance(item, SecretRef) and item.value)
-        return replace_known_secrets(pending, refs) if refs else pending
-
-    @staticmethod
-    def _prefix_overlap_len(text: str, refs: tuple[SecretRef, ...]) -> int:
-        if not text:
-            return 0
-        max_hold = 0
-        text_len = len(text)
-        for ref in refs:
-            val = ref.value
-            limit = min(len(val) - 1, text_len)
-            if limit <= max_hold:
-                continue
-            for size in range(limit, max_hold, -1):
-                if text.endswith(val[:size]):
-                    max_hold = size
-                    break
-        return max_hold
+        compiled = self._compiled()
+        return compiled.redact(pending) if compiled is not None else pending
 
 
 def strip_control_sequences(text: str) -> str:
     """Remove ANSI/OSC/DCS control sequences from untrusted display text."""
+    if "\x1b" not in text and "\x9b" not in text and "\x9d" not in text:
+        return text
     return _CONTROL_SEQUENCE.sub("", text)
 
 
 def sanitize_display_text(text: str, *, keep_newlines: bool = True) -> str:
     """Strip control sequences and non-printable characters for terminal display."""
     text = strip_control_sequences(text)
+    if text.isascii():
+        pattern = _NON_PRINTABLE_KEEP_NL if keep_newlines else _NON_PRINTABLE_STRIP_NL
+        return pattern.sub("", text)
     allowed = "\n\r\t" if keep_newlines else ""
     return "".join(c for c in text if c.isprintable() or c in allowed)
 
 
 def contains_redaction_marker(text: str) -> bool:
-    return any(marker in text for marker in REDACTION_MARKERS)
+    return REDACTED in text
 
 
 def strip_redaction_markers(text: str) -> str:
-    for marker in REDACTION_MARKERS:
-        text = text.replace(marker, "")
-    return text
+    return text.replace(REDACTED, "")
 
 
 __all__ = [
-    "LEGACY_HIDDEN",
+    "PRIVATE_KEY_HEADER",
     "REDACTED",
     "REDACTION_MARKERS",
     "SecretRef",

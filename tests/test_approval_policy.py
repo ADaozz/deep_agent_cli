@@ -240,11 +240,10 @@ def test_known_secrets_collects_settings_and_replacements(tmp_path):
     assert known_secrets(None) == ()
     assert known_secrets(None, "deepseek-key") == ("deepseek-key",)
     assert known_secrets(settings, "deepseek-key") == ("profile-key", "deepseek-key", "sk-custom-literal")
-    # sandbox is ignored; replacements still apply
-    assert known_secrets(settings, "deepseek-key", sandbox) == (
+    assert known_secrets(settings, "deepseek-key") == (
         "profile-key", "deepseek-key", "sk-custom-literal",
     )
-    assert known_secrets(settings, "deepseek-key", sandbox, min_length=8) == (
+    assert known_secrets(settings, "deepseek-key", min_length=8) == (
         "profile-key", "deepseek-key", "sk-custom-literal",
     )
 
