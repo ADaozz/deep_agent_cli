@@ -506,7 +506,7 @@ def test_real_bwrap_subagent_inherits_root_sandbox_secret_without_widening_scope
         secret_store=store,
         settings=Settings(config_dir=tmp_path / "cfg"),
     )
-    runner.set_permission_mode(PermissionMode.ALLOW)
+    runner.request_permission_change(PermissionMode.ALLOW)
     try:
         result = runner.invoke("run subagent check")
         assert result.status == "completed"
@@ -517,7 +517,7 @@ def test_real_bwrap_subagent_inherits_root_sandbox_secret_without_widening_scope
         assert "HOST_EMPTY:True" in probe_file
 
         # Verify SubAgent log recorded run and contains ZERO plaintext secrets
-        log_store = runner.task_log_store()
+        log_store = runner.tasks.log_store
         assert log_store is not None
         runs = log_store.list_runs("root-sess-1")
         assert len(runs) == 1

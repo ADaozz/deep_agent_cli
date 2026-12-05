@@ -130,7 +130,7 @@ class EnvironmentFingerprint:
 
 
 def environment_fingerprint(config: SandboxConfig) -> EnvironmentFingerprint:
-    from agent.execution.mounts import effective_user_mounts
+    from agent.execution.policy import effective_user_mounts
 
     env = sandbox_environment(config)
     read_only, read_write = effective_user_mounts(config)

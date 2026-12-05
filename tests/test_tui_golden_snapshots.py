@@ -1315,7 +1315,7 @@ def test_golden_interaction_secure_credential_session_persistent_runtime_auth_an
     from agent.cli.interactions import InteractionController
     from agent.cli.rendering import render_interaction
     from agent.secrets.store import SecretMetadata
-    from agent.tools.human_interaction import build_runtime_auth_request
+    from agent.tools.human_input import build_runtime_auth_request
 
     # 1) Session credential (sandbox scope): single masked input, yellow heading, zero options, red validation error.
     sess_ctrl = InteractionController.human({

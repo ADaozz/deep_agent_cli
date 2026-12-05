@@ -50,7 +50,7 @@ from agent.runtime.contracts import RunEvent, RunResult, TurnTiming
 from agent.sessions.store import SessionStore
 from agent.sessions.transcript import messages_to_transcript
 from agent.sessions.contracts import TranscriptBlock
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from agent.bootstrap.factory import DEFAULT_FS_TOOLS, create_agent
 from tests.cli_support import (
     paint as _paint,
@@ -2207,7 +2207,7 @@ def test_mcp_card_restores_from_saved_transcript() -> None:
 
 def test_mcp_ambiguous_server_name_uses_identity_or_registered_name() -> None:
     import pytest
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
 
     with pytest.raises(ValueError, match="invalid MCP server name"):
         external_tool_name("my__srv", "search")

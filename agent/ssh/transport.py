@@ -41,6 +41,8 @@ DEFAULT_CONNECT_TIMEOUT = 15.0
 DEFAULT_TRANSFER_TIMEOUT = 60.0
 MAX_TRANSFER_BYTES = 50 * 1024 * 1024
 _WORKER_PATH = Path(__file__).resolve().parents[1] / "execution" / "worker.py"
+_CORE_DIR = Path(__file__).resolve().parents[1] / "core"
+_CORE_BUNDLE_MODULES = ("edit_ops", "proc_sampler", "repo_search")
 _REMOTE_EXT_PATH = Path(__file__).with_name("remote_ext.py")
 
 # Executed remotely by python3 -I -S -u -c '...'; reads exact N bytes from raw fd 0 so
@@ -69,10 +71,27 @@ class SSHDisconnectedError(SSHError):
 
 
 def build_remote_worker_bootstrap() -> bytes:
-    """Assemble and zlib-compress the pure-stdlib remote worker script (worker.py + remote_ext.py + main())."""
+    """Assemble and zlib-compress the pure-stdlib remote worker script (worker.py + core modules + remote_ext.py + main())."""
     base = _WORKER_PATH.read_text(encoding="utf-8")
+    core_sources = {
+        name: (_CORE_DIR / f"{name}.py").read_text(encoding="utf-8")
+        for name in _CORE_BUNDLE_MODULES
+    }
+    loader = (
+        "\nimport types as _types\n"
+        f"_CORE_SOURCES = {core_sources!r}\n"
+        "def _load_core_mod(_n):\n"
+        "    _m = _types.ModuleType(f'agent_remote_core.{_n}')\n"
+        "    sys.modules[_m.__name__] = _m\n"
+        "    exec(compile(_CORE_SOURCES[_n], f'<core:{_n}>', 'exec'), _m.__dict__)\n"
+        "    return _m\n"
+        "_core_edit_ops = _load_core_mod('edit_ops')\n"
+        "_core_proc_sampler = _load_core_mod('proc_sampler')\n"
+        "_core_repo_search = _load_core_mod('repo_search')\n"
+        "del _CORE_SOURCES, _load_core_mod\n"
+    )
     ext = _REMOTE_EXT_PATH.read_text(encoding="utf-8")
-    combined = f"{base}\n\n# --- SSH remote extension ---\n{ext}\n\nmain()\n"
+    combined = f"{base}\n{loader}\n# --- SSH remote extension ---\n{ext}\n\nmain()\n"
     return zlib.compress(combined.encode("utf-8"), level=6)
 
 

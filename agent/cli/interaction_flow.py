@@ -111,7 +111,7 @@ class InteractionFlow:
                 return
             exec_id = str(interaction.values.get("execution_id") or "")
             match = next(
-                (item for item in self.runner.list_active_executions() if item.get("execution_id") == exec_id),
+                (item for item in self.runner.executions.list_active() if item.get("execution_id") == exec_id),
                 None,
             )
             if match is None:
@@ -193,7 +193,7 @@ class InteractionFlow:
             self.run_dispatch()._start_run("", resume_call=resume_call)
             return
         # Agent human_input: shared security confirmation flow (persistence decline & overwrite check).
-        status = interaction.prepare_secret_submission(self.runner.check_secret_overwrites)
+        status = interaction.prepare_secret_submission(self.runner.secrets.find_conflicts)
         if status == "declined":
             self._restore_approval_draft()
             interaction.clear_secrets()

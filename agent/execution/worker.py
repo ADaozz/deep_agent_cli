@@ -6,7 +6,6 @@
 文件路径或 socket。
 
 宿主 -> Worker: {"op": "run", "id": N, "command": str, "stdin_mode"?: "none"|"pipe"|"pty"}
-                | {"op": "run_argv", "id": N, "argv": list[str], "cwd": str, ...}
                 | {"op": "write", "id": N, "write_id": str, "data": base64}
                 | {"op": "close_stdin", "id": N}
                 | {"op": "resize", "id": N, "rows": int, "cols": int}
@@ -227,28 +226,6 @@ def _kill_group(pid):
             pass
 
 
-def _open_cwd(path, mount_identity):
-    """Retain grep's no-symlink path checks inside the existing mount namespace."""
-    if not isinstance(path, str) or not path.startswith("/") or ".." in path.split("/"):
-        raise ValueError("invalid argv working directory")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
-    current = ""
-    try:
-        for part in filter(None, path.split("/")):
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            current += "/" + part
-            if mount_identity and current == mount_identity[0]:
-                info = os.fstat(fd)
-                if (info.st_dev, info.st_ino) != tuple(mount_identity[1:]):
-                    raise ValueError("search mount changed; retry after restoring the workspace")
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
-
-
 def _register_input_queue(request_id: int, stdin_mode: str) -> _InputQueue:
     mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
     with _running_lock:
@@ -277,28 +254,15 @@ def _fail_queue_items(request_id: int, state: _InputQueue, error: str, *, remove
             _write_ack(request_id, write_id, ok=False, error=error, written=written)
 
 
-def _run(
-    request_id, command=None, argv=None, cwd=None, mount_identity=None, file=None,
-    owner=None, stdin_mode="none", env=None,
-):
+def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=None):
     if cwd is None:
         cwd = WORKDIR
-    descriptors = []
-    structured = argv is not None
     stdin_mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
     with _running_lock:
         state = _inputs.get(request_id)
         if state is None:
             state = _register_input_queue(request_id, stdin_mode)
-    if structured and stdin_mode != "none":
-        _fail_queue_items(request_id, state, "ValueError: interactive stdin is unsupported for argv runs", remove=True)
-        _send({"op": "spawn_error", "id": request_id, "message": "ValueError: interactive stdin is unsupported for argv runs"})
-        return
-    with _running_lock:
-        if state.killed:
-            killed_before_spawn = True
-        else:
-            killed_before_spawn = False
+        killed_before_spawn = state.killed
     if killed_before_spawn:
         _fail_queue_items(request_id, state, "process killed before start", remove=True)
         _send({"op": "exit", "id": request_id, "code": 137})
@@ -307,26 +271,6 @@ def _run(
     master_fd = None
     slave_fd = None
     try:
-        if structured:
-            if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
-                raise ValueError("argv must be a non-empty list of strings")
-            requested_cwd = cwd
-            directory_fd = _open_cwd(cwd, mount_identity)
-            descriptors.append(directory_fd)
-            cwd = f"/proc/self/fd/{directory_fd}"
-            if file is not None:
-                if not file or "/" in file or file in (".", "..") or argv[-1] != file:
-                    raise ValueError("invalid search file")
-                fd = os.open(file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
-                descriptors.append(fd)
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode):
-                    raise ValueError("search file is not a regular file")
-                if mount_identity:
-                    file_virtual = f"/{file}" if requested_cwd == "/" else f"{requested_cwd.rstrip('/')}/{file}"
-                    if mount_identity[0] == file_virtual and (info.st_dev, info.st_ino) != tuple(mount_identity[1:]):
-                        raise ValueError("search mount changed; retry after restoring the workspace")
-                argv = [*argv[:-1], f"/proc/self/fd/{fd}"]
         child_env = _build_child_env(owner, env)
         popen_kwargs = {
             "env": child_env,
@@ -334,7 +278,6 @@ def _run(
             "cwd": cwd,
             "start_new_session": True,
             "close_fds": True,
-            "pass_fds": tuple(descriptors),
         }
         if stdin_mode == "pty":
             import pty as _pty
@@ -351,7 +294,7 @@ def _run(
                     stderr=subprocess.DEVNULL,
                     start_new_session=False,
                     close_fds=True,
-                    pass_fds=tuple(descriptors) + (slave_fd, status_w),
+                    pass_fds=(slave_fd, status_w),
                 )
             except Exception:
                 for fd_close in (status_r, status_w):
@@ -388,12 +331,11 @@ def _run(
                 raise OSError(detail)
         elif stdin_mode == "pipe":
             process = subprocess.Popen(
-                argv if structured else ["/bin/sh", "-lc", command],
+                ["/bin/sh", "-lc", command],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                **{k: v for k, v in popen_kwargs.items() if k != "pass_fds"},
-                pass_fds=tuple(descriptors),
+                **popen_kwargs,
             )
             if process.stdin is not None:
                 _set_nonblocking(process.stdin.fileno())
@@ -403,20 +345,17 @@ def _run(
                 _set_nonblocking(process.stderr.fileno())
         else:
             process = subprocess.Popen(
-                argv if structured else ["/bin/sh", "-lc", command],
+                ["/bin/sh", "-lc", command],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                **{k: v for k, v in popen_kwargs.items() if k != "pass_fds"},
-                pass_fds=tuple(descriptors),
+                **popen_kwargs,
             )
             if process.stdout is not None:
                 _set_nonblocking(process.stdout.fileno())
             if process.stderr is not None:
                 _set_nonblocking(process.stderr.fileno())
     except Exception as exc:  # noqa: BLE001
-        # OSError embeds paths; only return its path-free diagnostic.
-        detail = exc.strerror if structured and isinstance(exc, OSError) else str(exc)
         if master_fd is not None:
             try:
                 os.close(master_fd)
@@ -428,11 +367,8 @@ def _run(
             except OSError:
                 pass
         _fail_queue_items(request_id, state, f"spawn failed: {type(exc).__name__}", remove=True)
-        _send({"op": "spawn_error", "id": request_id, "message": f"{type(exc).__name__}: {detail}"})
+        _send({"op": "spawn_error", "id": request_id, "message": f"{type(exc).__name__}: {exc}"})
         return
-    finally:
-        for fd in descriptors:
-            os.close(fd)
 
     wake_r, wake_w = os.pipe()
     _set_nonblocking(wake_r)
@@ -627,10 +563,7 @@ def _run(
                     except Exception:  # noqa: BLE001
                         chunk = b""
                     if chunk:
-                        message = {"op": "out", "id": request_id, "data": base64.b64encode(chunk).decode("ascii")}
-                        if structured:
-                            message["stream"] = key.data
-                        _send(message)
+                        _send({"op": "out", "id": request_id, "data": base64.b64encode(chunk).decode("ascii")})
                     else:
                         if key.data == "pty":
                             write_watched = False
@@ -880,13 +813,6 @@ def main():
                         "env": message.get("env"),
                     },
                     daemon=True,
-                ).start()
-            elif op == "run_argv":
-                _register_input_queue(request_id, "none")
-                threading.Thread(
-                    target=_run, kwargs={"request_id": request_id, "argv": message["argv"],
-                                         "cwd": message["cwd"], "mount_identity": message.get("mount_identity"),
-                                         "file": message.get("file")}, daemon=True,
                 ).start()
             elif op == "write":
                 _write(request_id, message.get("write_id"), message.get("data", ""))

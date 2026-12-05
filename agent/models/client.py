@@ -18,7 +18,7 @@ from langchain_core.messages.content import create_image_block, create_text_bloc
 from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_openai import ChatOpenAI
 
-from agent.sessions.ports import ImageReader
+from agent.sessions.contracts import ImageReader
 from agent.sessions.images import ATTACHMENT_META_KEY, refs_from_message
 from agent.models.profile import DEFAULT_REQUEST_TIMEOUT
 from agent.models.profile import ModelProfile
@@ -152,7 +152,7 @@ def _normalize_response_usage(response: Any) -> Any:
     copier = getattr(response, "model_copy", None)
     if callable(copier):
         return copier(update={"usage": None})
-    return _NoUsageResponse(response)
+    return _no_usage_response(response)
 
 
 def materialize_attachment_refs(input_: Any, store: ImageReader | None) -> Any:
@@ -195,15 +195,18 @@ def materialize_attachment_refs(input_: Any, store: ImageReader | None) -> Any:
 
 
 class _Delegate:
-    def __init__(self, target: Any) -> None:
+    def __init__(self, target: Any, **overrides: Any) -> None:
         self._target = target
+        self._overrides = overrides
 
     def __getattr__(self, name: str) -> Any:
+        if name in self._overrides:
+            return self._overrides[name]
         return getattr(self._target, name)
 
 
-class _NoUsageResponse(_Delegate):
-    usage = None
+def _no_usage_response(response: Any) -> _Delegate:
+    return _Delegate(response, usage=None)
 
 
 class _EventStream(_Delegate):
@@ -231,16 +234,6 @@ class _EventStream(_Delegate):
             yield normalize_responses_event(event)
 
 
-class _RawStreamResponse(_Delegate):
-    def __init__(self, target: Any, *, stream: bool = True) -> None:
-        super().__init__(target)
-        self._stream = stream
-
-    def parse(self, *args, **kwargs):
-        value = self._target.parse(*args, **kwargs)
-        return _EventStream(value) if self._stream else _normalize_response_usage(value)
-
-
 class _ResponsesResource(_Delegate):
     def __init__(self, target: Any, *, raw: bool = False) -> None:
         super().__init__(target)
@@ -254,17 +247,18 @@ class _ResponsesResource(_Delegate):
         return self._call("create", kwargs)
 
     def parse(self, **kwargs):
-        # Pydantic 结构化输出走 SDK parse，需与普通 create 共用响应兼容逻辑。
         return self._call("parse", kwargs)
 
     def _call(self, method: str, kwargs: dict[str, Any]):
         import inspect
         result = getattr(self._target, method)(**kwargs)
+        stream = bool(kwargs.get("stream"))
+
         def wrap(value):
-            stream = bool(kwargs.get("stream"))
             if self._raw:
-                return _RawStreamResponse(value, stream=stream)
+                return _Delegate(value, parse=lambda *a, **kw: _EventStream(value.parse(*a, **kw)) if stream else _normalize_response_usage(value.parse(*a, **kw)))
             return _EventStream(value) if stream else _normalize_response_usage(value)
+
         if inspect.isawaitable(result):
             async def resolve():
                 return wrap(await result)
@@ -273,19 +267,17 @@ class _ResponsesResource(_Delegate):
 
 
 class _ResponsesClient(_Delegate):
+    def __init__(self, target: Any, *, raw: bool = False) -> None:
+        super().__init__(target)
+        self._raw = raw
+
     @property
     def responses(self):
-        return _ResponsesResource(self._target.responses)
+        return _ResponsesResource(self._target.responses, raw=self._raw)
 
     @property
     def with_raw_response(self):
-        return _RawResponsesClient(self._target.with_raw_response)
-
-
-class _RawResponsesClient(_Delegate):
-    @property
-    def responses(self):
-        return _ResponsesResource(self._target.responses, raw=True)
+        return _ResponsesClient(self._target.with_raw_response, raw=True)
 
 
 class ProtocolChatOpenAI(ChatOpenAI):

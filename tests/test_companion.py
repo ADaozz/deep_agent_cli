@@ -30,7 +30,7 @@ from agent.companion.pixel_icon import (
     icon_for_target,
     render_pixel_icon,
 )
-from agent.execution.process import _run_process
+from tests.host_command import _run_process
 from agent.runtime.contracts import RunEvent
 from agent.runtime.runner import AgentRunner
 from tests.cli_support import paint

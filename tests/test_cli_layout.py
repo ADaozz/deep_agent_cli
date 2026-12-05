@@ -1548,7 +1548,7 @@ def test_process_stdin_sync_and_async_share_result_handling(monkeypatch) -> None
         def fail(*_args, **_kwargs):
             raise OSError("ack failed")
 
-        monkeypatch.setattr(runner, "send_execution_input", fail)
+        monkeypatch.setattr(runner.executions, "send_input", fail)
         assert app._deliver_stdin_sync("exec-1", "pipe", "x", "write") is False
 
         async def dispatch() -> bool:

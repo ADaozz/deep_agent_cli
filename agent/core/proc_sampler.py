@@ -49,6 +49,8 @@ class Service:
     io_write_total: int | None = None
     external: bool = False
     watch_key: str = ""
+    root_pid: int = 0
+    root_started: str = ""
 
     @property
     def key(self) -> str:
@@ -594,6 +596,8 @@ class ProcServiceSampler:
                 io_write_total=io_w_total if has_io_total else None,
                 external=external,
                 watch_key=f"{prefix_tag}:{root_node.pid}:{root_node.started}",
+                root_pid=root_node.pid,
+                root_started=root_node.started,
             )
 
         effective_cli: set[int] = set()

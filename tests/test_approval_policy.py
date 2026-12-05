@@ -10,10 +10,16 @@ from agent.execution.filesystem import WorkspaceCompositeBackend
 from agent.execution.network import network_requested
 from agent.execution.policy import SandboxConfig
 from agent.redaction import known_secrets, replace_known_secrets
-from agent.runtime.approval.evidence import build_evidence
-from agent.runtime.approval.fingerprint import build_policy
-from agent.runtime.approval.policy import BLOCK_REASONS, INSTRUCTIONS, REASONS, parse_verdict
-from agent.runtime.approval.rules import REVOCABLE, static_rule
+from agent.runtime.approval_policy import (
+    BLOCK_REASONS,
+    INSTRUCTIONS,
+    REASONS,
+    REVOCABLE,
+    build_evidence,
+    build_policy,
+    parse_verdict,
+    static_rule,
+)
 from agent.runtime.permissions import ask_interrupt_on
 from agent.subagents.notifications import notification_message
 

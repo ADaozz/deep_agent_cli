@@ -65,9 +65,24 @@ from agent.ssh.backend import SSHExecutionBackend
 from agent.ssh.manager import SSHManager
 from agent.models.client import build_chat_model
 from agent.models.stream_lifecycle import reset_stream_owner, set_stream_owner
-from agent.middleware.attachments import reset_attachment_store, set_attachment_store
-from agent.middleware.recovery import reset_recovery_context, set_recovery_context
-from agent.sessions.recovery import RecoveryContext
+from agent.middleware.model_hooks import (
+    reset_attachment_store,
+    reset_recovery_context,
+    set_attachment_store,
+    set_recovery_context,
+)
+from agent.sessions.contracts import RecoveryContext, SessionInfo, StopReason
+from agent.runtime.reconciler import (
+    ExecutionsPort,
+    SecretsPort,
+    TasksPort,
+    apply_pending_runtime_config,
+    apply_restore_plan,
+    apply_sandbox_mode,
+    ensure_runtime_ready,
+    load_and_commit_switch,
+    rebuild_prepared,
+)
 from agent.runtime.events import (
     _emit,
     _last_message_id,
@@ -106,7 +121,7 @@ from agent.sessions.contracts import SessionInfo, StopReason
 from agent.sessions.locks import SessionLockBusyError
 from agent.sessions.lifecycle import RestorePlan, SessionLeaseLike, SessionRuntime
 from agent.models.messages import DeltaHandler, StreamDeltaCallback, merge_stream_callbacks, message_text
-from agent.tools.human_interaction import validate_human_input_values
+from agent.tools.human_input import validate_human_input_values
 
 # Stream the compiled graph and resume with Command.
 # Interrupt classification and terminal RunResult / RunEvent construction live in run_events.
@@ -229,6 +244,9 @@ class AgentRunner:
             )
         )
         self.secret_store = secret_store if secret_store is not None else SecretStore(secrets_dir)
+        self.secrets = SecretsPort(self)
+        self.executions = ExecutionsPort(self)
+        self.tasks = TasksPort(self)
         self._committed_secret_interactions: dict[str, dict[str, str]] = {}
         self.control.secret_refs_provider = self.summary_secrets
         if self.mcp is not None:
@@ -278,7 +296,7 @@ class AgentRunner:
         self._pause_condition = prepared.pause_condition if prepared is not None else (lambda: False)
         self._custom_interrupt_on = None
         if prepared is not None and prepared.interrupt_on and prepared.permission_mode is not PermissionMode.AUTO:
-            from agent.mcp.names import is_managed_mcp_name
+            from agent.mcp.contracts import is_managed_mcp_name
 
             native_interrupt = {
                 name: rule for name, rule in prepared.interrupt_on.items() if not is_managed_mcp_name(name)
@@ -342,7 +360,7 @@ class AgentRunner:
             if saved is not None:
                 plan = self._runtime.restore_plan(saved, execution_mode=self.prepared.execution_mode, auto_available=self.auto_available())
                 try:
-                    self._apply_restore_plan(plan)
+                    apply_restore_plan(self, plan)
                 except Exception:
                     self._runtime.release()
                     raise
@@ -351,12 +369,8 @@ class AgentRunner:
                 self.configuration.pending_reasoning_effort = saved.pending_reasoning_effort
                 self.configuration.pending_model_id = saved.pending_model_id
                 self.configuration.pending_permission_mode = parse_permission_mode(saved.pending_permission_mode or "")
-        # The initial model may predate the resolved thread (draft or prepared
-        # model); bind session headers before the first request, not by mutating
-        # an existing client.
-        self._ensure_model_session()
         try:
-            self._ensure_approval_guard(self.thread_id)
+            ensure_runtime_ready(self, self.thread_id)
         except Exception:
             self._runtime.release()
             raise
@@ -561,7 +575,7 @@ class AgentRunner:
                     self.configuration.pending_sandbox_mode is not None
                     or self.configuration.pending_ssh_action is not None
                 )
-            if has_env_switch and self.background_task_count():
+            if has_env_switch and self.tasks.background_count:
                 return False
             self._apply_pending_runtime_config(handler)
             return True
@@ -569,259 +583,10 @@ class AgentRunner:
             self._operation_lock.release()
 
     def _apply_pending_runtime_config(self, handler: RunEventHandler | None = None) -> None:
-        failures: list[str] = []
-        ssh_notices: list[str] = []
-        ssh_cleanup: dict[str, Any] | None = None
-        applied_sandbox = None
-        applied_ssh = False
-        activated_ssh_backend: SSHExecutionBackend | None = None
-        replaced_ssh_backend: SSHExecutionBackend | None = None
-        failed_pending_ssh_backend: SSHExecutionBackend | None = None
-        with self.configuration.lock:
-            model_id = self.configuration.pending_model_id
-            mode = self.configuration.pending_permission_mode
-            effort = self.configuration.pending_reasoning_effort
-            sandbox_mode = self.configuration.pending_sandbox_mode
-            ssh_action = self.configuration.pending_ssh_action
-            mcp_dirty = self.mcp is not None and self.mcp.toolset_dirty()
-            if (
-                model_id is None and mode is None and effort is None
-                and sandbox_mode is None and ssh_action is None and not mcp_dirty
-            ):
-                return
-            profile = self.current_model()
-            if model_id is not None:
-                try:
-                    if self.settings is None:
-                        raise KeyError(model_id)
-                    profile = self.settings.get_profile(model_id)
-                    # Pending switches saved before effort support use the new model's default.
-                    if effort is None:
-                        effort = "default"
-                except KeyError:
-                    failures.append(f"Pending model {model_id} is unavailable")
-                    model_id = None
-                    effort = None
-            if effort is not None and effort != "default" and (
-                profile is None or effort not in profile.reasoning_efforts
-            ):
-                failures.append(f"Pending reasoning effort {effort} is unavailable; using default")
-                effort = "default"
-
-            next_execution_mode = self.prepared.execution_mode
-            next_backend_selection = self.prepared.backend_selection
-            next_spec_backend = self._spec.backend
-            if ssh_action is not None:
-                action_kind, action_payload = ssh_action
-                if action_kind == "activate":
-                    ssh_backend = action_payload
-                    next_execution_mode = ExecutionMode.REMOTE_SSH
-                    next_backend_selection = BackendSelection(
-                        ssh_backend,
-                        ExecutionMode.REMOTE_SSH,
-                        warning=(
-                            f"Remote SSH ({ssh_backend.profile.alias}): "
-                            "no local Bubblewrap sandbox isolation; commands run with remote SSH user permissions."
-                        ),
-                    )
-                    next_spec_backend = ssh_backend
-                    effective_mode = mode or self.configuration.permission_mode
-                    if effective_mode is PermissionMode.ALLOW:
-                        mode = PermissionMode.ASK
-                        ssh_notices.append(
-                            f"Permission downgraded from allow to ask on SSH connect ({ssh_backend.profile.alias}); "
-                            "remote SSH has no local bwrap sandbox."
-                        )
-                elif action_kind == "deactivate":
-                    next_backend_selection = self._local_backend_selection
-                    next_execution_mode = (
-                        self._local_backend_selection.mode
-                        if self._local_backend_selection is not None else ExecutionMode.CUSTOM
-                    )
-                    next_spec_backend = self._local_spec_backend
-
-            if mode is PermissionMode.ALLOW and not allow_mode_available(next_execution_mode):
-                failures.append(allow_mode_unavailable_reason(next_execution_mode))
-                mode = None
-            if mode is PermissionMode.AUTO and not permission_available(
-                PermissionMode.AUTO,
-                execution_mode=next_execution_mode,
-                has_deepseek_key=bool(self._spec.deepseek_api_key),
-            ):
-                failures.append(AUTO_FALLBACK_REASON)
-                mode = PermissionMode.ASK
-
-            previous = self.prepared, self._chat_model, self._spec
-            applied_mcp = False
-            rebuild_needed = (
-                model_id is not None or mode is not None or effort is not None
-                or mcp_dirty or ssh_action is not None
-            )
-            rebuild_succeeded = False
-            target_mode = mode or self.configuration.permission_mode
-            target_effort = effort if effort is not None else self.configuration.reasoning_effort
-            if rebuild_needed:
-                # Phase 1: Fallible preparation & graph rebuild (fully rollback-safe).
-                try:
-                    chat = self._chat_model
-                    if profile is not None and (model_id is not None or effort is not None):
-                        chat = build_chat_model(
-                            profile, attachment_store=self.attachment_store,
-                            trust_env=self._spec.trust_env,
-                            http_proxy_mode=self.settings.http_proxy_mode,
-                            reasoning_effort=None if target_effort == "default" else target_effort,
-                            timeout=self.settings.request_timeout,
-                            session_id=self.thread_id,
-                        )
-                    if ssh_action is not None:
-                        self._spec = replace(self._spec, backend=next_spec_backend)
-                    self._rebuild_prepared(
-                        model=chat,
-                        permission_mode=target_mode,
-                        backend_selection=next_backend_selection,
-                    )
-                    rebuild_succeeded = True
-                except Exception as exc:  # noqa: BLE001
-                    self.prepared, self._chat_model, self._spec = previous
-                    if ssh_action is not None and ssh_action[0] == "activate":
-                        failed_pending_ssh_backend = ssh_action[1]
-                    failures.append(str(exc))
-                    model_id = None
-                    mode = None
-                    effort = None
-                    applied_mcp = False
-                    applied_ssh = False
-
-            # Phase 2: Irreversible commit point. Once committed, auxiliary metadata/cache
-            # failures are reported without rolling back the active runtime or closing it.
-            if rebuild_succeeded:
-                applied_mcp = mcp_dirty
-                if ssh_action is not None:
-                    applied_ssh = True
-                    if ssh_action[0] == "activate":
-                        activated_ssh_backend = ssh_action[1]
-                        replaced_ssh_backend = self.ssh.commit_active_backend(
-                            activated_ssh_backend,
-                            session_id=self.thread_id,
-                        )
-                        self.configuration.sandbox_mode = activated_ssh_backend.scope
-                    elif ssh_action[0] == "deactivate":
-                        try:
-                            ssh_cleanup = self.ssh.disconnect(stop_services=bool(ssh_action[1]))
-                        except Exception as exc:  # noqa: BLE001
-                            failures.append(f"SSH disconnect cleanup error: {exc}")
-                        self.configuration.sandbox_mode = (
-                            self._sandbox_config.mode
-                            if self._sandbox_config is not None else self._configured_sandbox_mode
-                        )
-                    try:
-                        self._environment.invalidate(self.thread_id)
-                    except Exception as exc:  # noqa: BLE001
-                        failures.append(f"Environment cache invalidation failed: {exc}")
-                if model_id is not None:
-                    self._context_usage_invalidated = True
-                    self.configuration.current_model_id = profile.id
-                if mode is not None:
-                    self.configuration.permission_mode = mode
-                if effort is not None:
-                    self.configuration.reasoning_effort = effort
-                if self.session_store is not None:
-                    try:
-                        self.session_store.touch(
-                            self.thread_id,
-                            model_id=self.configuration.current_model_id,
-                            permission_mode=target_mode.value,
-                            reasoning_effort=target_effort,
-                        )
-                    except Exception as exc:  # noqa: BLE001
-                        failures.append(f"Session metadata update failed: {exc}")
-            applied_sandbox = None
-            if sandbox_mode is not None:
-                try:
-                    self._apply_sandbox_mode(sandbox_mode)
-                    applied_sandbox = sandbox_mode
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(str(exc))
-            self.configuration.pending_model_id = None
-            self.configuration.pending_permission_mode = None
-            self.configuration.pending_reasoning_effort = None
-            self.configuration.pending_sandbox_mode = None
-            self.configuration.pending_ssh_action = None
-            if applied_sandbox is not None:
-                self.configuration.sandbox_mode = applied_sandbox
-            try:
-                self._save_pending_config()
-            except Exception as exc:  # noqa: BLE001
-                failures.append(f"Failed to clear pending session config: {exc}")
-
-        # Phase 3: Post-commit teardown and reconnect port-forward restoration (outside config lock).
-        forwards_to_restore: dict[int, int] = {}
-        if activated_ssh_backend is not None and activated_ssh_backend._restore_forwards_on_activate:
-            if (
-                replaced_ssh_backend is not None
-                and replaced_ssh_backend.profile.alias == activated_ssh_backend.profile.alias
-                and replaced_ssh_backend.connection.closed is not True
-            ):
-                forwards_to_restore = replaced_ssh_backend.connection.list_forwards()
-            else:
-                forwards_to_restore = dict(activated_ssh_backend._saved_forwards_for_restore)
-            activated_ssh_backend._restore_forwards_on_activate = False
-            activated_ssh_backend._saved_forwards_for_restore = {}
-        if replaced_ssh_backend is not None:
-            try:
-                replaced_ssh_backend.close(stop_services=False)
-            except Exception:  # noqa: BLE001
-                pass
-        if activated_ssh_backend is not None and forwards_to_restore:
-            restored_labels: list[str] = []
-            for local_port, remote_port in forwards_to_restore.items():
-                try:
-                    activated_ssh_backend.connection.forward_port(local_port, remote_port)
-                    restored_labels.append(f"127.0.0.1:{local_port}→:{remote_port}")
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(
-                        f"Failed to restore SSH port forward 127.0.0.1:{local_port}→:{remote_port}: {exc}"
-                    )
-            if restored_labels:
-                ssh_notices.append(f"Restored SSH port forward(s): {', '.join(restored_labels)}")
-        if failed_pending_ssh_backend is not None:
-            try:
-                failed_pending_ssh_backend.close(stop_services=False)
-            except Exception:  # noqa: BLE001
-                pass
-        for failure in failures:
-            _emit(handler or self.on_event, RunEvent(type="runtime_config_failed", content=failure, is_error=True))
-        if (
-            model_id is not None or mode is not None or effort is not None
-            or applied_sandbox is not None or applied_mcp or applied_ssh
-        ):
-            _emit(handler or self.on_event, RunEvent(
-                type="runtime_config_applied",
-                result={"model_id": self.configuration.current_model_id, "permission_mode": self.configuration.permission_mode.value,
-                        "reasoning_effort": self.configuration.reasoning_effort, "reasoning_changed": effort is not None,
-                        "model_changed": model_id is not None, "permission_changed": mode is not None,
-                        "sandbox_mode": self.configuration.sandbox_mode, "sandbox_changed": applied_sandbox is not None,
-                        "mcp_changed": applied_mcp,
-                        "ssh_changed": applied_ssh,
-                        "ssh_active": self.is_ssh_active(),
-                        "ssh_status": self.ssh_status(),
-                        "ssh_notices": ssh_notices,
-                        "ssh_cleanup": ssh_cleanup},
-            ))
+        apply_pending_runtime_config(self, handler)
 
     def _apply_sandbox_mode(self, mode: SandboxMode) -> None:
-        backend = self.prepared.backend
-        if isinstance(backend, SSHExecutionBackend):
-            self.ssh.set_scope(mode)
-            self._environment.invalidate(self.thread_id)
-            return
-        if not isinstance(backend, WorkspaceCompositeBackend):
-            raise ValueError("Sandbox mode can only be changed for a Bubblewrap or SSH backend")
-        backend.apply_sandbox_mode(mode)
-        if self._sandbox_config is not None:
-            self._sandbox_config = replace(self._sandbox_config, mode=mode)
-        if self._spec.sandbox is not None:
-            self._spec = replace(self._spec, sandbox=replace(self._spec.sandbox, mode=mode))
+        apply_sandbox_mode(self, mode)
 
     def supports_input(self, kind: InputKind) -> bool:
         profile = self.current_model()
@@ -926,16 +691,11 @@ class AgentRunner:
             self._busy = False
             self.control.end_run()
 
-    def switch_model(self, id_or_prefix: str) -> ModelProfile:
-        """Deferred model switch, applied at the next safe boundary."""
-        return self.request_model_change(id_or_prefix)
-
     def permission_mode(self) -> PermissionMode:
         return self.configuration.permission_mode
 
-    def set_permission_mode(self, mode: PermissionMode | str) -> PermissionMode:
-        """Deferred permission switch, applied at the next safe boundary."""
-        return self.request_permission_change(mode)
+    def _build_chat_model(self, *args: Any, **kwargs: Any) -> BaseChatModel:
+        return build_chat_model(*args, **kwargs)
 
     def _rebuild_prepared(
         self,
@@ -945,34 +705,12 @@ class AgentRunner:
         thread_id: str | None = ...,
         backend_selection: BackendSelection | None = ...,
     ) -> None:
-        mode = permission_mode or self.configuration.permission_mode
-        chat = model if model is not None else self._chat_model
-        if chat is None and self.settings is not None:
-            chat = build_chat_model(
-                self.settings.get_profile(self.configuration.current_model_id),
-                trust_env=self._spec.trust_env,
-                http_proxy_mode=self.settings.http_proxy_mode,
-                reasoning_effort=None if self.configuration.reasoning_effort == "default" else self.configuration.reasoning_effort,
-                attachment_store=self.attachment_store,
-                timeout=self.settings.request_timeout,
-                session_id=self._runtime.thread_id if self._runtime is not None else None,
-            )
-        if thread_id is ...:
-            thread_id = self._runtime.thread_id if self._runtime is not None else None
-        effective_selection = self.prepared.backend_selection if backend_selection is ... else backend_selection
-        self.prepared = build_agent(
-            self._spec, chat, mode, self._checkpointer,
-            self.control, self._pause_condition,
-            interrupt_on_override=self._custom_interrupt_on if mode is PermissionMode.ASK else None,
-            backend_selection=effective_selection,
-            mcp=self.mcp, settings=self.settings,
-            thread_id=thread_id,
+        rebuild_prepared(
+            self, model=model, permission_mode=permission_mode,
+            thread_id=thread_id, backend_selection=backend_selection,
         )
-        self._bind_backend_secrets()
-        self._chat_model = chat
 
     def _bind_backend_secrets(self) -> None:
-        """Bind store-level sandbox credential & redaction providers onto the active backend."""
         bind = getattr(self.prepared.backend, "set_secret_provider", None)
         if callable(bind):
             bind(
@@ -984,112 +722,12 @@ class AgentRunner:
                 ),
             )
 
-    def _session_model(self, thread_id: str | None) -> BaseChatModel | None:
-        """A new client for ``thread_id`` when the current profile needs rebinding.
-
-        Returning a fresh model — never mutating ``default_headers`` on the live
-        client — keeps concurrent SubAgents on their own session identities.
-        """
-        if self.settings is None:
-            return None
-        # Only models built from a profile can be rebuilt from it; an injected
-        # custom BaseChatModel has no session binding and must be preserved.
-        if not hasattr(self._chat_model, "_deep_agent_session_id"):
-            return None
-        model_id = getattr(self._chat_model, "_deep_agent_model_id", None)
-        if not isinstance(model_id, str) or not model_id:
-            return None
-        try:
-            profile = self.settings.get_profile(model_id)
-        except KeyError:
-            return None
-        if not profile.has_session_headers:
-            return None
-        expected = profile.resolved_headers(thread_id)
-        if dict(getattr(self._chat_model, "default_headers", None) or {}) == expected:
-            return None
-        effort = self.configuration.reasoning_effort
-        return build_chat_model(
-            profile, attachment_store=self.attachment_store,
-            trust_env=self._spec.trust_env,
-            http_proxy_mode=self.settings.http_proxy_mode,
-            reasoning_effort=None if effort == "default" else effort,
-            timeout=self.settings.request_timeout, session_id=thread_id,
-        )
-
-    def _ensure_model_session(self, thread_id: str | None = ...) -> None:
-        """Rebuild the active model when its session headers no longer match."""
-        if self._runtime is None:
-            return
-        if thread_id is ...:
-            thread_id = self._runtime.thread_id
-        model = self._session_model(thread_id)
-        if model is not None:
-            self._rebuild_prepared(model=model, thread_id=thread_id)
-
-    def _ensure_approval_guard(self, thread_id: str | None) -> None:
-        """Rebuild when Ask needs a different Auto replay guard for ``thread_id`` than the current graph has."""
-        from agent.runtime.auto_approval import ApprovalJournal
-
-        if self.prepared.permission_mode is not PermissionMode.ASK:
-            return
-        needed = bool(thread_id) and ApprovalJournal.has_thread(self._checkpointer, thread_id)
-        if needed != self.prepared.approval_guard:
-            self._rebuild_prepared(thread_id=thread_id)
-
     @property
     def sandbox_pool(self) -> SandboxPool | None:
-        """本 Runner 跨会话复用的持久沙箱。"""
-        return self.prepared.sandbox_pool
-
-    def execution_snapshots(self, thread_id: str | None = None) -> dict[str, dict[str, Any]]:
-        """Read-only snapshots of active or unconsumed executions owned by ``thread_id``."""
-        from agent.execution.ports import interactive_backend
-
-        owner = self.thread_id if thread_id is None else thread_id
-        backend = interactive_backend(self.prepared.backend)
-        return backend.execution_snapshots(owner) if backend is not None and owner else {}
-
-    def list_active_executions(self, thread_id: str | None = None) -> list[dict[str, Any]]:
-        """List active interactive (pipe/pty) processes owned by the active session."""
-        from agent.execution.ports import interactive_backend
-
-        owner = self.thread_id if thread_id is None else thread_id
-        backend = interactive_backend(self.prepared.backend)
-        return list(backend.list_active_executions(owner)) if backend is not None and owner else []
-
-    def send_execution_input(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        action: str = "write",
-        write_timeout: float = 15.0,
-    ) -> None:
-        """Send direct user input to an owned running process without fabricating tool calls."""
-        from agent.execution.ports import interactive_backend
-
-        backend = interactive_backend(self.prepared.backend)
-        if backend is None:
-            raise NotImplementedError("Active backend does not support direct process input")
-        backend.send_execution_input(
-            execution_id,
-            chars=chars,
-            action=action,
-            write_timeout=write_timeout,
-            thread_id=self.thread_id,
-        )
-
-    def resize_execution(self, execution_id: str, rows: int, cols: int) -> None:
-        """Forward terminal dimensions to an owned running PTY process."""
-        from agent.execution.ports import interactive_backend
-
-        backend = interactive_backend(self.prepared.backend)
-        if backend is not None and self.thread_id:
-            backend.resize_execution(execution_id, rows, cols, thread_id=self.thread_id)
+        return self.executions.pool
 
     def _end_sandbox_session(self, reason: str) -> None:
-        pool = self.sandbox_pool
+        pool = self.executions.pool
         if pool is not None:
             pool.shutdown(reason)
         if self._local_backend_selection is not None:
@@ -1106,57 +744,16 @@ class AgentRunner:
         self.control.request_pause()
 
     def request_cancel(self) -> None:
-        """Request hard cancel of the model stream, cancellable tools, and the graph.
-
-        Returns without waiting; the operation in progress reports the outcome.
-        Also cancels a run reserved with ``reserve_run`` that has not started.
-        Only the run's own exit path records its stop reason: the cancel may
-        arrive after the run already finished, and a run that never reaches
-        that path stays PENDING, which recovery already handles.
-        """
         self.control.cancel()
-        # An idle parent has no run to cancel, but its background subagents
-        # are still the user's work in progress.
-        manager = self._subagent_manager()
-        if manager is not None:
-            manager.cancel_all()
-
-    def _subagent_manager(self) -> Any:
-        return getattr(self.control, "subagent_manager", None)
-
-    def background_task_count(self) -> int:
-        """Background subagents of this runner that are still running."""
-        manager = self._subagent_manager()
-        return manager.background_count if manager is not None else 0
-
-    def task_log_store(self) -> Any:
-        """The tree's task log, or None when this runner has no subagent manager."""
-        manager = self._subagent_manager()
-        return getattr(manager, "log_store", None) if manager is not None else None
-
-    def cancel_background_tasks(self) -> None:
-        """Stop background subagents without cancelling the parent run."""
-        manager = self._subagent_manager()
-        if manager is not None:
-            manager.cancel_all()
-
-    def _drop_background_tasks(self, *, wait: float | None = None) -> bool:
-        """Leave the conversation: stop its background tasks and forget their results."""
-        manager = self._subagent_manager()
-        stopped = manager.cancel_all(wait=wait, discard=True) if manager is not None else True
-        self.control.clear_notifications()
-        return stopped
+        self.tasks.cancel_all()
 
     def reserve_run(self) -> int:
-        """Mark that the caller is dispatching a run so an early cancel is not lost."""
         return self.control.reserve_run()
 
     def release_run_reservation(self, reservation: int) -> None:
         self.control.release_reservation(reservation)
 
     def steer(self, text: str) -> None:
-        # No _exclusive_operation: steering must enter while a run holds the
-        # operation lock, but never while the runner is detached or closed.
         if self._closed:
             raise RuntimeError("Runner is closed")
         self._require_active_session()
@@ -1172,76 +769,7 @@ class AgentRunner:
         return [item.text for item in self.control.take_unapplied()]
 
     def summary_secrets(self) -> tuple[SecretRef, ...]:
-        base = known_secret_refs(self.settings or self._spec.settings, self._spec.deepseek_api_key)
-        managed = self.secret_store.redaction_refs(session_id=self.thread_id)
-        return (*base, *managed)
-
-    def list_secrets(self) -> list[SecretMetadata]:
-        return self.secret_store.list_secrets(session_id=self.thread_id)
-
-    def check_secret_overwrites(
-        self,
-        items: Sequence[tuple[str, ManagedStorage]],
-    ) -> list[SecretMetadata]:
-        return self.secret_store.find_conflicts(items, session_id=self.thread_id)
-
-    def _notify_secrets_changed(self, names: Iterable[str]) -> None:
-        """Single secret-mutation notification hook for host consumers such as MCPManager."""
-        invalidate_mcp = getattr(self.mcp, "invalidate_credential", None)
-        if not callable(invalidate_mcp):
-            return
-        for name in dict.fromkeys(names):
-            if name:
-                invalidate_mcp(name)
-
-    def set_secret(
-        self,
-        name: str,
-        value: str,
-        *,
-        scope: SecretScope,
-        storage: ManagedStorage = "session",
-        consumers: Sequence[str] = (),
-        overwrite: bool = False,
-    ) -> SecretMetadata:
-        meta = self.secret_store.set_secret(
-            name,
-            value,
-            scope=scope,
-            storage=storage,
-            session_id=self.thread_id,
-            consumers=consumers,
-            overwrite=overwrite,
-        )
-        self._notify_secrets_changed((meta.name,))
-        return meta
-
-    def delete_secret(
-        self,
-        name: str,
-        *,
-        storage: ManagedStorage | None = None,
-    ) -> bool:
-        removed = self.secret_store.delete_secret(
-            name, storage=storage, session_id=self.thread_id,
-        )
-        if removed:
-            self._notify_secrets_changed((name,))
-        return removed
-
-    def authorize_secret_consumer(
-        self,
-        name: str,
-        consumer: str,
-        *,
-        expected_scope: SecretScope = "host",
-    ) -> bool:
-        return self.secret_store.authorize_consumer(
-            name,
-            consumer,
-            expected_scope=expected_scope,
-            session_id=self.thread_id,
-        )
+        return self.secrets.summary_refs()
 
     def list_sessions(self, *, limit: int = 50) -> list[SessionInfo]:
         assert self._runtime is not None
@@ -1315,7 +843,7 @@ class AgentRunner:
             self._runtime.clear_pending()
             lease.release()
             raise KeyError(f"Unknown session: {session_id}")
-        return self._load_and_commit_switch(info, lease)
+        return load_and_commit_switch(self, info, lease)
 
     def _begin_session_switch(self, session_id: str, *, detach_on_busy: bool) -> SessionSwitchResult:
         assert self._runtime is not None
@@ -1324,106 +852,19 @@ class AgentRunner:
             raise KeyError(f"Unknown session: {session_id}")
         if info.id != self.thread_id:
             self._require_empty_input_queue()
-            self._drop_background_tasks()
+            self.tasks.drop()
         self._runtime.clear_pending()
-        # A→A with the lease still held only reloads the snapshot; every other
-        # target is acquired first so the old thread never sees a lock gap.
         already_owned = self._runtime.owns(info.id)
         lease = None if already_owned else self._runtime.try_acquire(info.id)
         if lease is None and not already_owned:
             if not detach_on_busy:
                 return SessionSwitchResult(status="busy", target_id=info.id)
-            # The old thread must accept no further operations while waiting.
             self._runtime.detach_for_wait(info.id)
             return SessionSwitchResult(status="busy", target_id=info.id)
-        snapshot = self._load_and_commit_switch(info, lease)
+        snapshot = load_and_commit_switch(self, info, lease)
         return SessionSwitchResult(status="switched", target_id=info.id, snapshot=snapshot)
 
-    def _load_and_commit_switch(
-        self, info: SessionInfo, lease: SessionLeaseLike | None,
-    ) -> SessionSnapshot:
-        """Prepare everything, then commit the switch as the final step.
-
-        All fallible graph / catalog / checkpointer reads happen while the old
-        session is still held and before the target row is written, so a
-        failure rolls back cleanly and never dirties the target's catalog row.
-        ``touch`` is the only fallible operation left, and ``adopt`` — followed
-        by in-memory updates only — is the commit point.
-        """
-        assert self._runtime is not None
-        previous = (self._chat_model, self.configuration.current_model_id, self.configuration.permission_mode,
-                    self.configuration.pending_model_id, self.configuration.pending_permission_mode,
-                    self.configuration.reasoning_effort, self.configuration.pending_reasoning_effort)
-        plan = self._runtime.restore_plan(info, execution_mode=self.prepared.execution_mode, auto_available=self.auto_available())
-        try:
-            snapshot = self.load_session(info.id)
-            if snapshot is None:
-                raise KeyError(f"Unknown session: {info.id}")
-            self._apply_restore_plan(plan, thread_id=info.id)
-            has_checkpoint = self._runtime.thread_has_checkpoint(info.id)
-            recovery = self._runtime.recovery_context(
-                info,
-                has_checkpoint=has_checkpoint,
-                interrupt_active=snapshot.interrupt_kind is not None,
-            )
-            # Guard rebuild is fallible; keep it BEFORE touching SQLite or adopting lease.
-            self._ensure_approval_guard(info.id)
-            self.session_store.touch(
-                info.id, model_id=self.configuration.current_model_id,
-                permission_mode=self.configuration.permission_mode.value, reasoning_effort=self.configuration.reasoning_effort,
-            )
-            refreshed = self._runtime.get(info.id)
-        except Exception:
-            try:
-                old_model, old_id, old_mode, old_pending_model, old_pending_mode, old_effort, old_pending_effort = previous
-                self._rebuild_prepared(model=old_model, permission_mode=old_mode)
-                with self.configuration.lock:
-                    self.configuration.current_model_id = old_id
-                    self.configuration.permission_mode = old_mode
-                    self.configuration.pending_model_id = old_pending_model
-                    self.configuration.pending_permission_mode = old_pending_mode
-                    self.configuration.reasoning_effort = old_effort
-                    self.configuration.pending_reasoning_effort = old_pending_effort
-            finally:
-                if lease is not None:
-                    lease.release()
-            raise
-        if refreshed is not None:
-            snapshot.info = refreshed
-        if lease is not None:
-            self._runtime.adopt(snapshot.info.id, lease)
-        else:
-            self._runtime.bind(snapshot.info.id)
-        self.secret_store.prune_retired()
-        self.configuration.pending_reasoning_effort = info.pending_reasoning_effort
-        self._context_usage_invalidated = False
-        self.configuration.pending_model_id = info.pending_model_id
-        self.configuration.pending_permission_mode = parse_permission_mode(info.pending_permission_mode or "")
-        if self.configuration.pending_model_id and self.settings is not None:
-            try:
-                self.settings.get_profile(self.configuration.pending_model_id)
-            except KeyError:
-                snapshot.notices.append(f"Pending model {self.configuration.pending_model_id} is unavailable; switch cancelled.")
-                self.configuration.pending_model_id = None
-                self.configuration.pending_reasoning_effort = None
-        if self.configuration.pending_permission_mode is PermissionMode.ALLOW and not allow_mode_available(self.prepared.execution_mode):
-            snapshot.notices.append("Pending allow permission is unavailable here; switch cancelled.")
-            self.configuration.pending_permission_mode = None
-        self._save_pending_config()
-        self.control.clear_pause()
-        self.control.set_defer_steering(bool(snapshot.interrupt_kind))
-        snapshot.notices.extend(plan.notices)
-        self._resume_context = recovery
-        self._environment.invalidate(snapshot.info.id)
-        if self.is_ssh_active():
-            self.request_ssh_deactivate(stop_services=False)
-            self._apply_pending_runtime_config()
-            snapshot.notices.append("Resumed session in local mode (disconnected previous SSH target).")
-        self._restore_configured_sandbox_mode()
-        return snapshot
-
     def _restore_configured_sandbox_mode(self) -> None:
-        """Resumed sessions use the configured filesystem mode, not a prior /sandbox choice."""
         self.configuration.pending_sandbox_mode = None
         if self.configuration.sandbox_mode == self._configured_sandbox_mode:
             return
@@ -1432,40 +873,11 @@ class AgentRunner:
             backend.apply_sandbox_mode(self._configured_sandbox_mode)
         self.configuration.sandbox_mode = self._configured_sandbox_mode
 
-    def _apply_restore_plan(self, plan: RestorePlan, *, thread_id: str | None = ...) -> None:
-        if thread_id is ...:
-            thread_id = self._runtime.thread_id if self._runtime is not None else None
-        profile: ModelProfile | None = None
-        model: BaseChatModel | None = None
-        if self.settings is not None and plan.model_id and (
-            plan.model_id != self.configuration.current_model_id or plan.reasoning_effort != self.configuration.reasoning_effort
-        ):
-            profile = self.settings.get_profile(plan.model_id)
-            model = build_chat_model(
-                profile, attachment_store=self.attachment_store,
-                trust_env=self._spec.trust_env,
-                http_proxy_mode=self.settings.http_proxy_mode,
-                reasoning_effort=None if plan.reasoning_effort == "default" else plan.reasoning_effort,
-                timeout=self.settings.request_timeout, session_id=thread_id,
-            )
-        else:
-            # Same profile, different thread: a new client carries the new
-            # session header, the old shared client is left untouched.
-            model = self._session_model(thread_id)
-        if model is not None or plan.permission_mode is not self.configuration.permission_mode:
-            self._rebuild_prepared(
-                model=model, permission_mode=plan.permission_mode, thread_id=thread_id,
-            )
-        if profile is not None:
-            self.configuration.current_model_id = profile.id
-        self.configuration.reasoning_effort = plan.reasoning_effort
-        self.configuration.permission_mode = self.prepared.permission_mode or plan.permission_mode
-
     @_exclusive_operation
     def new_session(self, *, title: str = "") -> SessionInfo:
         assert self._runtime is not None
         self._require_empty_input_queue()
-        self._drop_background_tasks()
+        self.tasks.drop()
         self._resume_context = None
         self.control.clear_pause()
         self.control.set_defer_steering(False)
@@ -1479,15 +891,13 @@ class AgentRunner:
             self.configuration.pending_ssh_action = None
         self._discard_pending_ssh_action(pending_ssh)
         self._context_usage_invalidated = False
-        # New sessions have no Auto history; drop any Ask replay guard before the lease commit.
-        self._ensure_approval_guard(None)
         info = self._runtime.create_new(
             title=title, model_id=self.configuration.current_model_id,
             permission_mode=self.configuration.permission_mode.value,
             reasoning_effort=self.configuration.reasoning_effort,
         )
         self._environment.invalidate(info.id)
-        self._ensure_model_session()
+        ensure_runtime_ready(self, info.id)
         return info
 
     def close(self) -> None:
@@ -1506,7 +916,7 @@ class AgentRunner:
         self._runtime.abort_wait()
         if self._busy:
             self.request_cancel()
-        self._drop_background_tasks(wait=MODEL_STREAM_CLOSE_SECONDS)
+        self.tasks.drop(wait=MODEL_STREAM_CLOSE_SECONDS)
         drained = self._operation_lock.acquire(timeout=CLOSE_DRAIN_SECONDS)
         if drained:
             self._operation_lock.release()
@@ -1525,7 +935,7 @@ class AgentRunner:
                 "Runner close could not confirm the model request stopped; the "
                 "session lease is kept until it closes and close is retried"
             )
-        manager = self._subagent_manager()
+        manager = self.tasks._manager()
         if manager is not None:
             manager.reap_closed()
         self._close_mcp()
@@ -1654,7 +1064,7 @@ class AgentRunner:
             )
             # A blank draft gets its real thread ID here; bind headers before
             # the graph writes or sends its first request.
-            self._ensure_model_session()
+            ensure_runtime_ready(self, self.thread_id)
             summary = None
             if (self.settings is not None and isinstance(self._chat_model, ChatOpenAI)
                     and self._summary_eligibility.needs_inspection(self.thread_id)):
@@ -1823,7 +1233,7 @@ class AgentRunner:
                 session_id=self.thread_id,
                 overwrite=effective_overwrite,
             )
-            self._notify_secrets_changed(meta.name for meta in stored)
+            self.secrets.notify_changed(meta.name for meta in stored)
             if interaction_id:
                 self._committed_secret_interactions[interaction_id] = dict(resolved_refs)
         batch.clear()
@@ -2196,8 +1606,9 @@ class AgentRunner:
             thread_id = runtime.thread_id if runtime is not None else None
             if thread_id is None:
                 return None
-            if isinstance(self.prepared.backend, SSHExecutionBackend):
-                snap = self.prepared.backend.environment_snapshot(self.configuration.permission_mode)
+            env_snap_fn = getattr(self.prepared.backend, "environment_snapshot", None)
+            if callable(env_snap_fn):
+                snap = env_snap_fn(self.configuration.permission_mode)
                 if activate:
                     self._environment.snapshot = snap
                 return snap

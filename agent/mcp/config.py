@@ -17,7 +17,7 @@ from urllib.parse import unquote, urlparse
 
 from agent.core.io_atomic import atomic_write_text as _core_atomic_write_text, read_private_text
 from agent.core.path_rules import valid_env_name
-from agent.mcp.names import valid_server_name
+from agent.mcp.contracts import valid_server_name
 
 
 class MCPConfigError(ValueError):

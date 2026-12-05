@@ -16,12 +16,12 @@ from agent.cli.app import CliApplication
 from agent.cli.interactions import InteractionController
 from agent.execution.policy import SandboxConfig
 from agent.bootstrap.factory import create_agent
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from agent.execution.network import network_requested
 from agent.execution.network import get_execute_network
 from agent.tools.execute import build_execute_tool
 from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
-from agent.mcp.names import host_interrupt_on
+from agent.mcp.contracts import host_interrupt_on
 from agent.runtime.permissions import (
     ask_interrupt_on,
     AUTO_FALLBACK_REASON,
@@ -212,12 +212,12 @@ def test_custom_approval_survives_permission_round_trip() -> None:
             interrupt_on={"lookup_docs": True},
         )
         runner = AgentRunner(prepared=prepared)
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.pending_permission_mode() is PermissionMode.ALLOW
         assert runner.prepared.interrupt_on == {**ask_interrupt_on(), "lookup_docs": True}
         assert runner.invoke("x").status == "completed"
         assert runner.prepared.interrupt_on == {}
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         assert runner.invoke("y").status == "completed"
         assert runner.prepared.interrupt_on == {**ask_interrupt_on(), "lookup_docs": True}
 
@@ -363,7 +363,7 @@ def test_set_permission_mode_queues_while_busy() -> None:
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)):
         runner = AgentRunner(prepared=create_agent(model=scripted_model([AIMessage(content="unused")])))
     with runner._operation_lock:
-        mode = runner.set_permission_mode(PermissionMode.ALLOW)
+        mode = runner.request_permission_change(PermissionMode.ALLOW)
     assert mode is PermissionMode.ALLOW
     assert runner.permission_mode() is PermissionMode.ASK
     assert runner.pending_permission_mode() is PermissionMode.ALLOW
@@ -374,7 +374,7 @@ def test_set_permission_mode_deferred_keeps_pending_approval_recoverable() -> No
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)):
         runner = AgentRunner(prepared=create_agent(model=scripted_model(messages)), thread_id="legacy-allow")
     assert runner.invoke("run").status == "waiting_confirmation"
-    runner.set_permission_mode("allow")
+    runner.request_permission_change("allow")
     assert runner.permission_mode() is PermissionMode.ASK
     assert runner.pending_permission_mode() is PermissionMode.ALLOW
     assert runner.current_interrupt().pending_tools[0]["toolCallId"] == "old-legacy"
@@ -469,7 +469,7 @@ def test_sandboxed_ask_execute_with_network_interrupts(tmp_path: Path) -> None:
 @pytest.mark.sandbox
 def test_sandboxed_allow_execute_without_network_runs(tmp_path: Path) -> None:
     runner = _sandboxed_runner(tmp_path, _execute_messages("ex-sb-allow"), thread_id="sb-allow-off")
-    runner.set_permission_mode(PermissionMode.ALLOW)
+    runner.request_permission_change(PermissionMode.ALLOW)
     result = runner.invoke("run")
     assert result.status == "completed"
 
@@ -479,7 +479,7 @@ def test_sandboxed_allow_execute_with_network_runs(tmp_path: Path) -> None:
     runner = _sandboxed_runner(
         tmp_path, _execute_messages("ex-sb-allow-net", network=True, final="online"), thread_id="sb-allow-net",
     )
-    runner.set_permission_mode(PermissionMode.ALLOW)
+    runner.request_permission_change(PermissionMode.ALLOW)
     result = runner.invoke("need net")
     assert result.status == "completed"
     assert result.output == "online"
@@ -508,11 +508,11 @@ def test_allow_mode_opens_network_without_per_call_declaration() -> None:
     ):
         prepared = create_agent(model=scripted_model(messages))
         runner = AgentRunner(prepared=prepared, thread_id="perm-net-default")
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("run").status == "completed"
         assert backend.network_calls == [True]
 
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         waiting = runner.invoke("run again")
         assert waiting.status == "waiting_confirmation"
         assert not network_requested(waiting.pending_tool_calls[0].get("args") or {})
@@ -535,7 +535,7 @@ def test_custom_rejects_allow_by_default(tmp_path: Path) -> None:
     runner = _custom_runner(tmp_path, [AIMessage(content="ok")], thread_id="cu-allow")
     assert runner.prepared.execution_mode is ExecutionMode.CUSTOM
     with pytest.raises(ValueError, match="SANDBOXED"):
-        runner.set_permission_mode(PermissionMode.ALLOW)
+        runner.request_permission_change(PermissionMode.ALLOW)
     assert runner.permission_mode() is PermissionMode.ASK
 
 

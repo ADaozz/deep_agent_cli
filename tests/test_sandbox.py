@@ -12,8 +12,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 from agent.execution.policy import BindMount, SandboxConfig
 from agent.bootstrap.factory import DEFAULT_FS_TOOLS, create_agent
 from agent.bootstrap.factory import _default_skill_sources
+from agent.middleware.model_hooks import WriteOperationMiddleware
 from agent.middleware.workspace_filesystem import TOOL_DESCRIPTIONS, WorkspaceFilesystemMiddleware
-from agent.middleware.write_operation import WriteOperationMiddleware
 from agent.runtime.runner import AgentRunner
 from agent.runtime.contracts import RunEvent
 from agent.execution.backend import BubblewrapBackend, select_backend
@@ -1542,7 +1542,7 @@ def test_mode_scoped_dev_bind_is_absent_from_restricted_args(
 
 
 def test_launch_manifest_names_policy_not_a_live_mount_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from agent.execution.mounts import render_launch_manifest
+    from agent.execution.layout import render_launch_manifest
 
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     workspace = tmp_path / "work"
@@ -1678,7 +1678,7 @@ def test_route_build_failure_leaves_protections_and_does_not_stop_the_pool(
 def test_failed_switch_to_full_access_does_not_open_the_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent.execution.mounts import render_launch_manifest
+    from agent.execution.layout import render_launch_manifest
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
@@ -1712,7 +1712,7 @@ def test_failed_switch_to_full_access_does_not_open_the_host(
 def test_successful_mode_round_trip_publishes_matching_protections(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent.execution.mounts import render_launch_manifest
+    from agent.execution.layout import render_launch_manifest
 
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
@@ -1795,9 +1795,11 @@ def test_sandbox_mode_publish_stays_on_the_runner_operation() -> None:
     """
     import inspect
 
+    from agent.runtime.reconciler import apply_pending_runtime_config
     from agent.runtime.runner import AgentRunner as Runner
 
-    assert "_apply_sandbox_mode" in inspect.getsource(Runner._apply_pending_runtime_config)
+    assert "apply_pending_runtime_config" in inspect.getsource(Runner._apply_pending_runtime_config)
+    assert "apply_sandbox_mode" in inspect.getsource(apply_pending_runtime_config)
     assert "apply_sandbox_mode" in inspect.getsource(Runner._restore_configured_sandbox_mode)
 
 

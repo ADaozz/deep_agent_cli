@@ -789,7 +789,7 @@ def _phrase_parts(
     if name == "cancel_task":
         run_id = str(block.arguments.get("run_id") or "").strip()
         return labeled("Requested Task Cancellation" if success else "Cancelling Task", "agent", run_id)
-    from agent.mcp.names import is_external_mcp_tool
+    from agent.mcp.contracts import is_external_mcp_tool
 
     if is_external_mcp_tool(name):
         mcp_title = _mcp_titles(block)
@@ -950,7 +950,7 @@ def resolve_mcp_identity(
     lookup: Callable[[str], tuple[str, str] | None] | None = None,
 ) -> tuple[str | None, str | None]:
     """Resolve real MCP (serverInfo.name, remote tool name) without parsing ``mcp__...``."""
-    from agent.mcp.names import is_external_mcp_tool
+    from agent.mcp.contracts import is_external_mcp_tool
 
     if not isinstance(name, str) or not is_external_mcp_tool(name):
         return None, None
@@ -1132,7 +1132,7 @@ def _failure_lines(
 
 
 def _build_base_preview(block: ToolBlock, *, limits: UiDisplayLimits, full: bool = False) -> ToolPreview:
-    from agent.mcp.names import is_external_mcp_tool
+    from agent.mcp.contracts import is_external_mcp_tool
 
     if block.name == "write":
         return build_write_preview(block, limits=limits, full=full)

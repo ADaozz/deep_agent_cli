@@ -21,7 +21,7 @@ from agent.sessions.lifecycle import SessionRuntime
 PURE_MODULES = (
     "models/profile.py", "models/catalog.py", "execution/policy.py", "execution/types.py",
     "runtime/contracts.py", "runtime/configuration.py", "runtime/permissions.py",
-    "sessions/contracts.py", "sessions/images.py", "sessions/recovery.py", "sessions/ports.py",
+    "sessions/contracts.py", "sessions/images.py",
     "sessions/snapshots.py", "sessions/summary.py", "mcp/contracts.py", "subagents/configuration.py",
     "tools/catalog.py",
 )

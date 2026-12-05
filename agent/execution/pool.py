@@ -581,13 +581,6 @@ class PersistentSandbox:
             payload["env"] = dict(env)
         return self._start(payload, stdin_mode=mode)
 
-    def start_argv(self, argv: list[str], cwd: str, *,
-                   mount_identity: tuple[str, int, int] | None = None,
-                   file: str | None = None) -> RemoteCommand:
-        """Run argv directly; optional search paths are opened without following links."""
-        return self._start({"op": "run_argv", "argv": argv, "cwd": cwd,
-                            "mount_identity": mount_identity, "file": file})
-
     def _start(self, request: dict[str, Any], *, stdin_mode: str = "none") -> RemoteCommand:
         with self._lock:
             if self.lost_reason is not None:

@@ -18,11 +18,16 @@ from agent.core.path_rules import (
     is_within as _is_within,
     valid_env_name,
 )
-from agent.execution.policy import sandbox_workspace_root
+from agent.execution.policy import (
+    SAFE_INHERITED_ENV,
+    BindMount,
+    SandboxConfig,
+    SandboxMode,
+    default_skills_dir,
+    effective_user_mounts,
+    sandbox_workspace_root,
+)
 from agent.execution.types import SANDBOX_ROOT, SKILLS_ROOT
-from agent.execution.policy import default_skills_dir
-from agent.execution.policy import SAFE_INHERITED_ENV, BindMount, SandboxConfig
-from agent.execution.mounts import effective_user_mounts
 
 
 WORKER_SANDBOX_PATH = "/run/deep-agent/sandbox_worker.py"
@@ -521,3 +526,72 @@ def _is_device_node(path: Path) -> bool:
     except OSError:
         return False
     return stat.S_ISCHR(mode) or stat.S_ISBLK(mode)
+
+
+def render_launch_manifest(
+    config: SandboxConfig,
+    *,
+    skills_dir: Path | None,
+    pending_mode: SandboxMode | None = None,
+    rg_path: str | None = None,
+) -> str:
+    """Text for ``/sandbox mounts``. Effective policy for the next worker, not a live mount table."""
+    from agent.execution.ripgrep import resolve_rg
+
+    read_only, read_write = effective_user_mounts(config)
+    workspace = sandbox_workspace_root(config.workspace)
+    host_workspace = str(config.workspace.expanduser().resolve())
+    lines = [
+        f"Sandbox filesystem: {config.mode}",
+        f"Pending mode: {pending_mode or 'none'}",
+        "Manifest: effective launch policy (not a live kernel mount table)",
+        "",
+        "Execution mounts:",
+        f"  RW  {workspace}  <- {host_workspace} [workspace]",
+    ]
+    if skills_dir is not None:
+        lines.append(f"  RW  {SKILLS_ROOT}  <- {skills_dir} [skills]")
+    if config.mode == "restricted":
+        home, tmp = sandbox_state_dirs(config)
+        lines.extend((f"  RW  /home  <- {home} [state]", f"  RW  /tmp  <- {tmp} [state]"))
+        lines.extend(f"  RO  {p}  <- {p} [runtime]" for p in (*RUNTIME_PATHS, *RUNTIME_FILES) if Path(p).exists())
+        lines.extend(f"  RO  {p}  <- {p} [runtime, online-only]" for p in NETWORK_FILES if Path(p).exists())
+    else:
+        lines.extend((
+            "  RW  /  <- / [host filesystem, then protections below]",
+            f"  --  {sandbox_config_dir(config)} [config hidden]",
+            "  RO  agent install paths [install]",
+        ))
+    lines.extend(f"  RO  {m.destination}  <- {m.source} [user]" for m in read_only)
+    host_dev = any(m.dev_bind and m.destination.rstrip("/") == "/dev" for m in read_write)
+    lines.extend(
+        f"  RW  {m.destination}  <- {m.source} [{'host dev-bind' if m.dev_bind else 'user'}]"
+        for m in read_write
+    )
+    rg = rg_path if rg_path is not None else resolve_rg()
+    if rg:
+        lines.append(f"  RO  {SEARCH_BINARY_PATH}  <- {rg} [internal]")
+    lines.append("  --  /proc  [private]")
+    if not host_dev:
+        lines.append("  --  /dev  [private]")
+    lines.extend(["", "User mounts:"])
+    user = [*read_only, *read_write]
+    if user:
+        for m in user:
+            access = "RW" if m in read_write else "RO"
+            scope = "both modes" if m.modes is None else ",".join(m.modes)
+            lines.append(f"  {access}  {m.destination}  <- {m.source} [{scope}]")
+    else:
+        lines.append("  None")
+    lines.extend(["", "File-tool access:", f"  RW  {workspace}"])
+    if skills_dir is not None:
+        lines.append(f"  RW  {SKILLS_ROOT}")
+    lines.extend(f"  RO  {m.destination}" for m in read_only)
+    lines.extend(f"  RW  {m.destination}" for m in read_write)
+    lines.append(
+        "  RW  other host paths, except the hidden config directory and read-only install paths"
+        if config.mode == "full-access"
+        else "  --  runtime directories such as /usr and /etc are execute-only"
+    )
+    lines.extend(["", "Network:", "  Offline instance: network namespace", "  Online instance: host network"])
+    return "\n".join(lines)

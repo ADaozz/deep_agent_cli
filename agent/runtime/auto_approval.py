@@ -17,12 +17,54 @@ from langgraph.config import get_config
 
 from agent.models.stream_lifecycle import ModelStreamCancelled
 from agent.redaction import known_secret_refs
-from agent.runtime.approval.classify import classify
-from agent.runtime.approval.evidence import build_evidence, user_texts
-from agent.runtime.approval.fingerprint import build_policy
-from agent.runtime.approval.policy import MANUAL
-from agent.runtime.approval.rules import REVOCABLE, static_rule
-from agent.runtime.approval.types import Decision
+from agent.runtime.approval_policy import (
+    INSTRUCTIONS,
+    MANUAL,
+    REVOCABLE,
+    Decision,
+    build_evidence,
+    build_policy,
+    parse_verdict,
+    static_rule,
+    user_texts,
+)
+
+
+async def classify(api_key, trust_env, evidence, cancelled, *, _client=None):
+    """Send one DeepSeek Flash review request and cancel it with the run."""
+    import httpx
+
+    async def _post(client):
+        response = await client.post("https://api.deepseek.com/v1/chat/completions", json={
+            "model": "deepseek-flash", "stream": False, "reasoning_effort": "none", "max_tokens": 256,
+            "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": evidence}],
+        })
+        response.raise_for_status()
+        return parse_verdict(json.loads(response.json()["choices"][0]["message"]["content"]))
+
+    async def review():
+        if _client is not None:
+            return await _post(_client)
+        async with httpx.AsyncClient(
+            trust_env=trust_env, timeout=8, headers={"Authorization": f"Bearer {api_key}"},
+        ) as client:
+            return await _post(client)
+
+    task = asyncio.create_task(review())
+    try:
+        while not task.done():
+            if cancelled():
+                raise ModelStreamCancelled("Auto approval cancelled")
+            await asyncio.wait({task}, timeout=0.1)
+        return task.result()
+    except ModelStreamCancelled:
+        raise
+    except Exception:
+        return MANUAL
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 # Shorter values would blank out unrelated review text when replaced.
 _MIN_SECRET_LEN = 8

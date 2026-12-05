@@ -327,7 +327,7 @@ def test_alias_keeps_remote_schema_description_and_actual_call_target():
     import asyncio
     from langchain_core.tools import StructuredTool
     from agent.mcp.adapter import _bridge_tool
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
 
     async def remote(value: str) -> str:
         return value

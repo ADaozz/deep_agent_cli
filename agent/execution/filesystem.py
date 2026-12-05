@@ -264,66 +264,36 @@ def _unfollowed_host_path(backend: BackendProtocol, key: str) -> tuple[Path, Pat
     return parent, candidate, candidate.is_symlink()
 
 
-class _OutsideWorkspaceBackend(BackendProtocol):
-    """默认路由：根聚合返回空结果，明确越界返回 Permission denied。"""
+class _DeniedBackend(BackendProtocol):
+    """Reject all file-tool operations with a fixed permission error."""
 
-    def __init__(self, directories: tuple[str, ...] = (SANDBOX_ROOT,), files: tuple[str, ...] = ()) -> None:
-        self._directories = directories
-        self._files = files
-        self.denied = _permission_denied(directories, files)
+    denies_mutation = True
 
-    def _allows(self, path: str) -> bool:
-        if any(_component_within(path, root) for root in self._directories):
-            return True
-        normalized = path.rstrip("/") or "/"
-        return normalized in self._files
+    def __init__(self, error: str = CONFIG_DENIED) -> None:
+        self.denied = self.mutation_error = error
 
     def ls(self, path: str) -> LsResult:
-        if path == "/":
-            return LsResult(entries=[])
         return LsResult(error=self.denied, entries=None)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         return ReadResult(error=self.denied)
 
     def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-        *,
+        self, pattern: str, path: str | None = None, glob: str | None = None, *,
         max_count: int | None = None,
     ) -> GrepResult:
-        if path in (None, "/"):
-            return GrepResult(matches=[])
-        if self._allows(path):
-            return GrepResult(matches=[])
         return GrepResult(error=self.denied)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
-        if path not in (None, "/"):
-            if self._allows(path):
-                return GlobResult(matches=[])
-            return GlobResult(error=self.denied, matches=None)
-        prefix = _glob_literal_directory(pattern)
-        if prefix is None or prefix == "/" or self._allows(prefix):
-            return GlobResult(matches=[])
         return GlobResult(error=self.denied, matches=None)
 
     def write(self, file_path: str, content: str) -> WriteResult:
         return WriteResult(error=self.denied)
 
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
         return EditResult(error=self.denied)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
-        del file_path, ops
         return BatchEditResult(error=self.denied)
 
     def delete(self, file_path: str) -> DeleteResult:
@@ -334,6 +304,33 @@ class _OutsideWorkspaceBackend(BackendProtocol):
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         return [FileDownloadResponse(path=path, error=self.denied) for path in paths]
+
+
+class _OutsideWorkspaceBackend(_DeniedBackend):
+    """默认路由：根聚合返回空结果，明确越界返回 Permission denied。"""
+
+    def __init__(self, directories: tuple[str, ...] = (SANDBOX_ROOT,), files: tuple[str, ...] = ()) -> None:
+        self._directories = directories
+        self._files = files
+        super().__init__(_permission_denied(directories, files))
+
+    def _allows(self, path: str) -> bool:
+        return any(_component_within(path, root) for root in self._directories) or (path.rstrip("/") or "/") in self._files
+
+    def ls(self, path: str) -> LsResult:
+        return LsResult(entries=[]) if path == "/" else LsResult(error=self.denied, entries=None)
+
+    def grep(
+        self, pattern: str, path: str | None = None, glob: str | None = None, *,
+        max_count: int | None = None,
+    ) -> GrepResult:
+        return GrepResult(matches=[]) if path in (None, "/") or self._allows(path) else GrepResult(error=self.denied)
+
+    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        if path not in (None, "/"):
+            return GlobResult(matches=[]) if self._allows(path) else GlobResult(error=self.denied, matches=None)
+        prefix = _glob_literal_directory(pattern)
+        return GlobResult(matches=[]) if prefix in (None, "/") or self._allows(prefix) else GlobResult(error=self.denied, matches=None)
 
 
 class _ReadOnlyFilesystemBackend(FilesystemBackend):
@@ -348,12 +345,10 @@ class _ReadOnlyFilesystemBackend(FilesystemBackend):
     def write(self, file_path: str, content: str) -> WriteResult:
         return WriteResult(error=self.mutation_error)
 
-    def edit(self, file_path: str, old_string: str, new_string: str,
-             replace_all: bool = False) -> EditResult:
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
         return EditResult(error=self.mutation_error)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
-        del file_path, ops
         return BatchEditResult(error=self.mutation_error)
 
     def delete(self, file_path: str) -> DeleteResult:
@@ -366,149 +361,86 @@ class _ReadOnlyFilesystemBackend(FilesystemBackend):
 class _ExactFileBackend(BackendProtocol):
     """只暴露一个已挂载的文件，不开放其所在目录的其他条目。"""
 
+    _OUTSIDE = "Permission denied: path is outside the mounted file"
+    mutation_error = "Permission denied: mount is read-only"
+
     def __init__(self, source: Path, *, read_only: bool) -> None:
         self.source = source
-        self.host_dir = source.parent
+        self.host_dir = self.cwd = source.parent
         self.filename = source.name
-        self.cwd = self.host_dir
         self.max_file_size_bytes = 10 * 1024 * 1024
         self.denies_mutation = read_only
-        self.mutation_error = "Permission denied: mount is read-only"
         self._files = LineNumberedFilesystemBackend(
             root_dir=self.host_dir, virtual_mode=True, max_file_size_mb=10, preserve_inode=True,
         )
         self._virtual = f"/{self.filename}"
 
     def _exact(self, path: str) -> bool:
-        normalized = path if path.startswith("/") else f"/{path}"
-        return normalized == "/"
+        return (path if path.startswith("/") else f"/{path}") == "/"
+
+    def _mutation_error(self, path: str) -> str | None:
+        if self.denies_mutation:
+            return self.mutation_error
+        return None if self._exact(path) else self._OUTSIDE
 
     def _resolve_path(self, key: str) -> Path:
         if not self._exact(key):
-            raise ValueError("Permission denied: path is outside the mounted file")
+            raise ValueError(self._OUTSIDE)
         return self._files._resolve_path(self._virtual)
 
-    def _outside(self, path: str) -> str:
-        return "Permission denied: path is outside the mounted file"
-
     def ls(self, path: str) -> LsResult:
-        if not self._exact(path):
-            return LsResult(error=self._outside(path), entries=None)
-        return LsResult(error=f"Path '{path}': not_a_directory", entries=None)
+        return LsResult(error=f"Path '{path}': not_a_directory" if self._exact(path) else self._OUTSIDE, entries=None)
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        if not self._exact(file_path):
-            return ReadResult(error=self._outside(file_path))
-        return self._files.read(self._virtual, offset=offset, limit=limit)
+        return self._files.read(self._virtual, offset=offset, limit=limit) if self._exact(file_path) else ReadResult(error=self._OUTSIDE)
 
-    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *,
-             max_count: int | None = None) -> GrepResult:
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None) -> GrepResult:
         if path not in (None, "/", self._virtual):
-            return GrepResult(error=self._outside(path or ""))
+            return GrepResult(error=self._OUTSIDE)
         return self._files.grep(pattern, self._virtual, glob, max_count=max_count)
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         return GlobResult(matches=[])
 
     def write(self, file_path: str, content: str) -> WriteResult:
-        if self.denies_mutation:
-            return WriteResult(error=self.mutation_error)
-        if not self._exact(file_path):
-            return WriteResult(error=self._outside(file_path))
-        return self._files.write(self._virtual, content)
+        err = self._mutation_error(file_path)
+        return WriteResult(error=err) if err else self._files.write(self._virtual, content)
 
-    def edit(self, file_path: str, old_string: str, new_string: str,
-             replace_all: bool = False) -> EditResult:
-        if self.denies_mutation:
-            return EditResult(error=self.mutation_error)
-        if not self._exact(file_path):
-            return EditResult(error=self._outside(file_path))
-        return self._files.edit(self._virtual, old_string, new_string, replace_all=replace_all)
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        err = self._mutation_error(file_path)
+        return EditResult(error=err) if err else self._files.edit(self._virtual, old_string, new_string, replace_all=replace_all)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
-        if self.denies_mutation:
-            return BatchEditResult(error=self.mutation_error)
-        if not self._exact(file_path):
-            return BatchEditResult(error=self._outside(file_path))
-        return self._files.edit_batch(self._virtual, ops)
+        err = self._mutation_error(file_path)
+        return BatchEditResult(error=err) if err else self._files.edit_batch(self._virtual, ops)
 
     def delete(self, file_path: str) -> DeleteResult:
-        if not self._exact(file_path):
-            return DeleteResult(error=self._outside(file_path))
-        return DeleteResult(error=_MOUNT_DELETE)
+        return DeleteResult(error=_MOUNT_DELETE if self._exact(file_path) else self._OUTSIDE)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        responses: list[FileUploadResponse] = []
+        out: list[FileUploadResponse] = []
         for path, content in files:
-            if self.denies_mutation:
-                responses.append(FileUploadResponse(path=path, error=self.mutation_error))
-                continue
-            if not self._exact(path):
-                responses.append(FileUploadResponse(path=path, error=self._outside(path)))
-                continue
-            result = self._files.upload_files([(self._virtual, content)])[0]
-            responses.append(FileUploadResponse(path=path, error=result.error))
-        return responses
+            err = self._mutation_error(path)
+            out.append(FileUploadResponse(path=path, error=err or self._files.upload_files([(self._virtual, content)])[0].error))
+        return out
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        responses: list[FileDownloadResponse] = []
+        out: list[FileDownloadResponse] = []
         for path in paths:
             if not self._exact(path):
-                responses.append(FileDownloadResponse(path=path, error="permission_denied"))
-                continue
-            result = self._files.download_files([self._virtual])[0]
-            responses.append(FileDownloadResponse(path=path, content=result.content, error=result.error))
-        return responses
+                out.append(FileDownloadResponse(path=path, error="permission_denied"))
+            else:
+                res = self._files.download_files([self._virtual])[0]
+                out.append(FileDownloadResponse(path=path, content=res.content, error=res.error))
+        return out
 
 
 def _directory_backend(point: _MountPoint, executor: SandboxBackendProtocol) -> BackendProtocol:
-    destination = point.virtual
-    if destination == sandbox_workspace_root(executor.config.workspace):
+    if point.virtual == sandbox_workspace_root(executor.config.workspace):
         return executor
     if point.read_only:
         return _ReadOnlyFilesystemBackend(point.source, reason="mount is read-only")
     return LineNumberedFilesystemBackend(root_dir=point.source, virtual_mode=True, max_file_size_mb=10)
-
-
-class _DeniedBackend(BackendProtocol):
-    """Hide agent configuration from file tools."""
-
-    denies_mutation = True
-    mutation_error = CONFIG_DENIED
-
-    def ls(self, path: str) -> LsResult:
-        return LsResult(error=CONFIG_DENIED, entries=None)
-
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        return ReadResult(error=CONFIG_DENIED)
-
-    def grep(
-        self, pattern: str, path: str | None = None, glob: str | None = None, *,
-        max_count: int | None = None,
-    ) -> GrepResult:
-        return GrepResult(error=CONFIG_DENIED)
-
-    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
-        return GlobResult(error=CONFIG_DENIED, matches=None)
-
-    def write(self, file_path: str, content: str) -> WriteResult:
-        return WriteResult(error=CONFIG_DENIED)
-
-    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
-        return EditResult(error=CONFIG_DENIED)
-
-    def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
-        del file_path, ops
-        return BatchEditResult(error=CONFIG_DENIED)
-
-    def delete(self, file_path: str) -> DeleteResult:
-        return DeleteResult(error=CONFIG_DENIED)
-
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        return [FileUploadResponse(path=path, error=CONFIG_DENIED) for path, _content in files]
-
-    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        return [FileDownloadResponse(path=path, error=CONFIG_DENIED) for path in paths]
 
 
 @dataclass(frozen=True)
@@ -914,30 +846,11 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         return isinstance(plan, tuple) and plan[0] is self.executor
 
     def _mutation_plan(self, file_path: str) -> tuple[BackendProtocol, str] | str:
-        """Choose the backend that may write ``file_path``, or an error string.
-
-        The host path is always fully resolved, whether or not the final
-        component is a symlink. A result that lands in a more specific
-        read-only mount nested under the virtual route is rejected before any
-        write. A same-directory read-only alias is not such a mount: its
-        permission stays with the virtual path that was requested. A symlink
-        that leaves the route is rejected instead of being retargeted.
-        """
+        """Choose the backend that may write ``file_path``, or an error string."""
         protected = self._protection_error(file_path, write=True)
-        if protected is not None:
-            return protected
-        return self._mutation_plan_unprotected(file_path)
+        return protected if protected is not None else self._mutation_plan_unprotected(file_path)
 
     def _mutation_plan_unprotected(self, file_path: str) -> tuple[BackendProtocol, str] | str:
-        """Choose the backend that may write ``file_path``, or an error string.
-
-        The host path is always fully resolved, whether or not the final
-        component is a symlink. A result that lands in a more specific
-        read-only mount nested under the virtual route is rejected before any
-        write. A same-directory read-only alias is not such a mount: its
-        permission stays with the virtual path that was requested. A symlink
-        that leaves the route is rejected instead of being retargeted.
-        """
         backend, stripped = self._get_backend_and_key(file_path)
         resolve = getattr(backend, "_resolve_path", None)
         if resolve is None:
@@ -1139,137 +1052,77 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
     def id(self) -> str:
         return self.executor.id
 
+    def _interactive_executor(self) -> InteractiveExecutionBackend | None:
+        return interactive_backend(self.executor)
+
     @property
     def supports_interactive_execution(self) -> bool:
         return self._interactive_executor() is not None
 
     def execute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-        yield_time: float | None = None,
-        stdin_mode: str = "none",
+        self, command: str, *, timeout: int | None = None,
+        yield_time: float | None = None, stdin_mode: str = "none",
     ) -> ExecuteResponse:
-        executor = self._interactive_executor()
-        if executor is not None:
-            return executor.execute(
-                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode,
-            )
+        if (ex := self._interactive_executor()) is not None:
+            return ex.execute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
         return self.executor.execute(command, timeout=timeout)
 
     async def aexecute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-        yield_time: float | None = None,
-        stdin_mode: str = "none",
+        self, command: str, *, timeout: int | None = None,
+        yield_time: float | None = None, stdin_mode: str = "none",
     ) -> ExecuteResponse:
-        executor = self._interactive_executor()
-        if executor is not None:
-            return await executor.aexecute(
-                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode,
-            )
+        if (ex := self._interactive_executor()) is not None:
+            return await ex.aexecute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
         return await self.executor.aexecute(command, timeout=timeout)
 
-    def _interactive_executor(self) -> InteractiveExecutionBackend | None:
-        return interactive_backend(self.executor)
-
     def write_stdin(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        yield_time: float = 1.0,
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
+        self, execution_id: str, *, chars: str = "", yield_time: float = 1.0,
+        action: str = "write", write_timeout: float = 15.0, thread_id: str | None = None,
     ) -> ExecuteResponse:
-        executor = self._interactive_executor()
-        if executor is None:
+        if (ex := self._interactive_executor()) is None:
             raise NotImplementedError("Executor does not support write_stdin")
-        return executor.write_stdin(
-            execution_id,
-            chars=chars,
-            yield_time=yield_time,
-            action=action,
-            write_timeout=write_timeout,
-            thread_id=thread_id,
+        return ex.write_stdin(
+            execution_id, chars=chars, yield_time=yield_time,
+            action=action, write_timeout=write_timeout, thread_id=thread_id,
         )
 
-    def execution_info(
-        self,
-        execution_id: str,
-        *,
-        thread_id: str | None = None,
-    ) -> dict[str, object] | None:
-        executor = self._interactive_executor()
-        return executor.execution_info(execution_id, thread_id=thread_id) if executor is not None else None
+    def execution_info(self, execution_id: str, *, thread_id: str | None = None) -> dict[str, object] | None:
+        ex = self._interactive_executor()
+        return ex.execution_info(execution_id, thread_id=thread_id) if ex is not None else None
 
-    def execution_metadata(
-        self,
-        execution_id: str,
-        *,
-        thread_id: str | None = None,
-    ) -> dict[str, object] | None:
-        executor = self._interactive_executor()
-        return executor.execution_metadata(execution_id, thread_id=thread_id) if executor is not None else None
+    def execution_metadata(self, execution_id: str, *, thread_id: str | None = None) -> dict[str, object] | None:
+        ex = self._interactive_executor()
+        return ex.execution_metadata(execution_id, thread_id=thread_id) if ex is not None else None
 
     def execution_snapshots(self, thread_id: str) -> dict[str, dict[str, object]]:
-        executor = self._interactive_executor()
-        return executor.execution_snapshots(thread_id) if executor is not None else {}
+        ex = self._interactive_executor()
+        return ex.execution_snapshots(thread_id) if ex is not None else {}
 
     def cleanup_executions(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
-        executor = self._interactive_executor()
-        return executor.cleanup_executions(thread_id, join_timeout=join_timeout) if executor is not None else 0
+        ex = self._interactive_executor()
+        return ex.cleanup_executions(thread_id, join_timeout=join_timeout) if ex is not None else 0
 
     def list_active_executions(self, thread_id: str) -> list[dict[str, object]]:
-        executor = self._interactive_executor()
-        return executor.list_active_executions(thread_id) if executor is not None else []
+        ex = self._interactive_executor()
+        return ex.list_active_executions(thread_id) if ex is not None else []
 
     def send_execution_input(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
+        self, execution_id: str, *, chars: str = "", action: str = "write",
+        write_timeout: float = 15.0, thread_id: str | None = None,
     ) -> None:
-        executor = self._interactive_executor()
-        if executor is None:
+        if (ex := self._interactive_executor()) is None:
             raise NotImplementedError("Executor does not support direct process input")
-        executor.send_execution_input(
-            execution_id,
-            chars=chars,
-            action=action,
-            write_timeout=write_timeout,
-            thread_id=thread_id,
-        )
+        ex.send_execution_input(execution_id, chars=chars, action=action, write_timeout=write_timeout, thread_id=thread_id)
 
-    def resize_execution(
-        self,
-        execution_id: str,
-        rows: int,
-        cols: int,
-        *,
-        thread_id: str | None = None,
-    ) -> None:
-        executor = self._interactive_executor()
-        if executor is not None:
-            executor.resize_execution(execution_id, rows, cols, thread_id=thread_id)
+    def resize_execution(self, execution_id: str, rows: int, cols: int, *, thread_id: str | None = None) -> None:
+        if (ex := self._interactive_executor()) is not None:
+            ex.resize_execution(execution_id, rows, cols, thread_id=thread_id)
 
-    def set_secret_provider(
-        self,
-        sandbox_env_provider=None,
-        redaction_provider=None,
-        redaction_hold_hooks=None,
-    ) -> None:
+    def set_secret_provider(self, sandbox_env_provider=None, redaction_provider=None, redaction_hold_hooks=None) -> None:
         fn = getattr(self.executor, "set_secret_provider", None)
         if callable(fn):
             fn(sandbox_env_provider, redaction_provider, redaction_hold_hooks)

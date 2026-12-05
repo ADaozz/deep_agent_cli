@@ -172,9 +172,9 @@ class AppLifecycle:
         if self.state.running:
             self.runner.request_cancel()
         else:
-            cancel_bg = getattr(self.runner, "cancel_background_tasks", None)
-            if callable(cancel_bg):
-                cancel_bg()
+            tasks = getattr(self.runner, "tasks", None)
+            if tasks is not None:
+                tasks.cancel_all()
         self._owners_signalled = True
 
     async def shutdown(self, *, task_timeout: float = 2.0) -> None:

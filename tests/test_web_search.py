@@ -165,7 +165,7 @@ def test_agent_exposes_web_search_when_key_exists(monkeypatch) -> None:
     prepared = create_agent(model=model, backend=StateBackend(), skills=[], settings=Settings(resolved_deepseek_api_key="test-key"))
     assert {"web_search", "web_fetch"} <= set(prepared.exposed_tool_names)
     runner = AgentRunner(prepared=prepared)
-    runner.set_permission_mode("ask")
+    runner.request_permission_change("ask")
     assert {"web_search", "web_fetch"} <= set(runner.prepared.exposed_tool_names)
     direct = AgentRunner(model=scripted_model([AIMessage(content="done")]),
                          backend=StateBackend(), settings=Settings(resolved_deepseek_api_key="test-key"))
@@ -240,10 +240,10 @@ def test_search_approval_returns_after_allow_to_ask_switch(monkeypatch):
             AIMessage(content="", tool_calls=[{"id": "ask-search", "name": "web_search", "args": {"query": "second"}}]),
             AIMessage(content="done"),
         ]), settings=Settings(resolved_deepseek_api_key="test-key"))
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("搜索").status == "completed"
         assert len(requests) == 1
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         assert runner.invoke("再搜索").status == "waiting_confirmation"
         assert len(requests) == 1
         assert runner.approve_tool("ask-search").status == "completed"

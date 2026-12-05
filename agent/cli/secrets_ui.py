@@ -32,7 +32,7 @@ def format_secrets_table(items: list[SecretMetadata]) -> str:
 async def handle_secrets_command(app: Any, arg: str) -> None:
     text = arg.strip()
     if not text or text == "list":
-        items = app.runner.list_secrets()
+        items = app.runner.secrets.list()
         app.state.add_command_panel("/secrets", format_secrets_table(items))
         return
     command, _, rest = text.partition(" ")
@@ -76,7 +76,7 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
         except ValueError as exc:
             app.state.add_system(str(exc), error=True)
             return
-        existing = [item for item in app.runner.list_secrets() if item.name == name]
+        existing = [item for item in app.runner.secrets.list() if item.name == name]
         if not existing:
             app.state.add_system(f"No managed credential named {name}.", error=True)
             return
@@ -151,7 +151,7 @@ def finish_secrets_interaction(
     if kind == "secret_value":
         name = str(draft.get("name") or "")
         scope = validate_secret_scope(draft.get("scope") or "host")
-        status = interaction.prepare_secret_submission(app.runner.check_secret_overwrites)
+        status = interaction.prepare_secret_submission(app.runner.secrets.find_conflicts)
         if status == "declined":
             interaction.clear_secrets()
             app._clear_secret_buffer()
@@ -171,7 +171,7 @@ def finish_secrets_interaction(
             app._secret_draft = {}
             return
         try:
-            meta = app.runner.set_secret(
+            meta = app.runner.secrets.set(
                 name,
                 submission.value,
                 scope=scope,
@@ -191,7 +191,7 @@ def finish_secrets_interaction(
 
     if kind == "secret_pick_delete":
         name = str(interaction.values.get("name") or "")
-        existing = [item for item in app.runner.list_secrets() if item.name == name]
+        existing = [item for item in app.runner.secrets.list() if item.name == name]
         if not existing:
             app.dialogs.current = None
             app.state.add_system(f"No managed credential named {name}.", error=True)
@@ -207,7 +207,7 @@ def finish_secrets_interaction(
         if decision != "delete" or not name:
             app.set_status("Credential delete cancelled")
             return
-        removed = app.runner.delete_secret(name)
+        removed = app.runner.secrets.delete(name)
         if removed:
             app.state.add_system(f"Deleted credential {name}.")
         else:
@@ -308,7 +308,7 @@ def _open_secret_value_prompt(
 
 
 def _begin_pick_for_update(app: Any) -> None:
-    items = app.runner.list_secrets()
+    items = app.runner.secrets.list()
     if not items:
         app.state.add_system("No managed credentials to update. Use /secrets set to add one.")
         return
@@ -335,7 +335,7 @@ def _begin_pick_for_update(app: Any) -> None:
 
 
 def _begin_pick_for_delete(app: Any) -> None:
-    items = app.runner.list_secrets()
+    items = app.runner.secrets.list()
     if not items:
         app.state.add_system("No managed credentials to delete.")
         return

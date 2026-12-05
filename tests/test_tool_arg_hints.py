@@ -1,6 +1,6 @@
 from langchain_core.messages import ToolMessage
 
-from agent.middleware.tool_arg_hints import ToolArgHintMiddleware
+from agent.middleware.model_hooks import ToolArgHintMiddleware
 from agent.tools.human_input import build_human_input_tools
 
 

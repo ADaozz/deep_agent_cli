@@ -27,13 +27,17 @@ from agent.bootstrap.config import Settings
 from agent.execution.policy import SandboxConfig
 from agent.runtime.control import RunController
 from agent.bootstrap.factory import AgentSpec, build_agent, create_agent
-from agent.middleware.attachments import (
-    AttachmentMaterializationMiddleware, reset_attachment_store, set_attachment_store,
+from agent.middleware.model_hooks import (
+    AttachmentMaterializationMiddleware,
+    RecoveryContextMiddleware,
+    reset_attachment_store,
+    reset_recovery_context,
+    set_attachment_store,
+    set_recovery_context,
 )
-from agent.middleware.recovery import RecoveryContextMiddleware, reset_recovery_context, set_recovery_context
-from agent.sessions.recovery import RecoveryContext
+from agent.sessions.contracts import RecoveryContext
 from agent.runtime.permissions import PermissionMode
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from agent.runtime.runner import AgentRunner
 from agent.execution.types import ExecutionMode
 from agent.sessions.store import SessionStore
@@ -73,7 +77,7 @@ def test_spec_rebuild_keeps_static_inputs_and_rereads_project_instructions(
     assert "## Project instructions\n规则一" in prepared.system_prompt
     assert "custom_lookup" in prepared.exposed_tool_names
     (tmp_path / "AGENTS.md").write_text("规则二", encoding="utf-8")
-    runner.switch_model("beta")
+    runner.request_model_change("beta")
     with patch("agent.runtime.runner.build_chat_model",
                side_effect=lambda profile, **_kw: profiled_scripted([AIMessage(content="unused")], profile)):
         assert runner.invoke("rebuild").status == "completed"
@@ -84,7 +88,7 @@ def test_spec_rebuild_keeps_static_inputs_and_rereads_project_instructions(
     assert runner.prepared.spec is spec
     (tmp_path / "AGENTS.md").write_text("规则三", encoding="utf-8")
     with pytest.raises(ValueError, match="SANDBOXED"):
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
     assert runner.prepared.spec.skills == ()
 
 
@@ -98,7 +102,7 @@ def test_configured_instructions_reach_runner_and_create_agent(tmp_path: Path) -
     runner = AgentRunner(model=scripted_model([AIMessage(content="unused")]),
                          backend=StateBackend(), settings=settings)
     assert "## User instructions\n配置说明" in runner.prepared.system_prompt
-    runner.switch_model("beta")
+    runner.request_model_change("beta")
     with patch("agent.runtime.runner.build_chat_model",
                side_effect=lambda profile, **_kw: profiled_scripted([AIMessage(content="unused")], profile)):
         assert runner.invoke("switch").status == "completed"
@@ -121,7 +125,7 @@ def test_session_restores_model(tmp_path: Path) -> None:
     runner = AgentRunner(model=scripted_model([AIMessage(content="ok")]), backend=StateBackend(),
                          settings=settings, session_store=store)
     thread = runner.thread_id
-    runner.switch_model("beta")
+    runner.request_model_change("beta")
     assert store.get(thread).pending_model_id == "beta"
     with patch("agent.runtime.runner.build_chat_model",
                side_effect=lambda profile, **_kw: profiled_scripted([AIMessage(content="unused")], profile)):
@@ -299,7 +303,7 @@ def test_resume_restores_saved_allow_when_sandbox_is_available(
     runner = AgentRunner(model=scripted_model([AIMessage(content="unused")]),
                          settings=_settings(tmp_path), session_store=store)
     thread = runner.thread_id
-    runner.set_permission_mode("allow")
+    runner.request_permission_change("allow")
     assert store.get(thread).pending_permission_mode == "allow"
     assert runner.invoke("go").status == "completed"
     assert store.get(thread).permission_mode == "allow"

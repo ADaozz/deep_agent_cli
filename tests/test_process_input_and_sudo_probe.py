@@ -15,7 +15,6 @@ from agent.cli.app import CliApplication
 from agent.execution.backend import select_backend
 from agent.execution.ownership import reset_execution_thread_id, set_execution_thread_id
 from agent.execution.policy import SandboxConfig
-from agent.execution.sudo_probe import probe_sudo_feasibility
 from agent.runtime.contracts import RunEvent
 from agent.runtime.runner import AgentRunner
 from tests.conftest import scripted_model
@@ -79,7 +78,7 @@ def test_direct_process_input_pipe_detach_eof_and_no_fabricated_messages(tmp_pat
                 # 3) Esc detaches WITHOUT terminating the running process!
                 app.detach_process_input()
                 assert app.attached_execution_id is None
-                assert any(item["execution_id"] == exec_id for item in runner.list_active_executions())
+                assert any(item["execution_id"] == exec_id for item in runner.executions.list_active())
 
                 # 4) Re-attach by ID and send EOF -> process finishes cleanly
                 app.handle_stdin_command(exec_id)
@@ -136,8 +135,8 @@ def test_direct_process_input_multi_picker_session_reset_and_ownership(tmp_path:
         asyncio.run(scenario())
 
         # Clean up both processes
-        runner.send_execution_input(p1.execution_id, action="cancel")
-        runner.send_execution_input(p2.execution_id, action="cancel")
+        runner.executions.send_input(p1.execution_id, action="cancel")
+        runner.executions.send_input(p2.execution_id, action="cancel")
     finally:
         reset_execution_thread_id(tok)
         runner.close()
@@ -158,8 +157,8 @@ def test_direct_process_input_pty_resize_and_max_input_limit(tmp_path: Path) -> 
         exec_id = started.execution_id
 
         # Sync PTY size via runner.resize_execution -> Worker TIOCSWINSZ
-        runner.resize_execution(exec_id, 42, 111)
-        runner.send_execution_input(exec_id, chars="go\n", action="write")
+        runner.executions.resize(exec_id, 42, 111)
+        runner.executions.send_input(exec_id, chars="go\n", action="write")
         done = runner.prepared.backend.write_stdin(exec_id, chars="", yield_time=3.0, thread_id="pty-proc")
         assert not done.running
         assert "SIZE:42x111" in done.output
@@ -169,9 +168,9 @@ def test_direct_process_input_pty_resize_and_max_input_limit(tmp_path: Path) -> 
         assert big.running and big.execution_id
         try:
             with pytest.raises(OSError, match="buffer full"):
-                runner.send_execution_input(big.execution_id, chars="A" * (1024 * 1024 + 64))
+                runner.executions.send_input(big.execution_id, chars="A" * (1024 * 1024 + 64))
         finally:
-            runner.send_execution_input(big.execution_id, action="cancel")
+            runner.executions.send_input(big.execution_id, action="cancel")
     finally:
         reset_execution_thread_id(tok)
         runner.close()
@@ -188,13 +187,12 @@ def test_real_bwrap_sudo_feasibility_blocked_by_no_new_privs(tmp_path: Path, mod
         pytest.skip(f"bubblewrap unavailable ({mode}): {exc}")
 
     try:
-        feasibility = probe_sudo_feasibility(selection.backend)
-        assert feasibility.supported is False
-        assert feasibility.sandbox_mode == mode
-        assert feasibility.no_new_privs is True
-        assert "NoNewPrivs" in feasibility.reason
-        assert "disabled" in feasibility.reason.lower()
-        if "command not found" not in feasibility.sudo_output.lower():
-            assert "no new privileges" in feasibility.sudo_output.lower()
+        status = selection.backend.execute("grep -m1 '^NoNewPrivs:' /proc/self/status", timeout=5)
+        assert status.exit_code == 0
+        assert status.output.strip().endswith("1")
+        sudo_probe = selection.backend.execute("sudo -n true 2>&1", timeout=5)
+        assert sudo_probe.exit_code != 0
+        if "command not found" not in sudo_probe.output.lower():
+            assert "no new privileges" in sudo_probe.output.lower()
     finally:
         selection.backend.executor.pool.shutdown("probe finished")

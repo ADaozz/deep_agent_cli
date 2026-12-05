@@ -2,7 +2,7 @@
 import logging
 import stat
 
-from agent.mcp.logging import MCPLogHandler
+from agent.mcp.contracts import MCPLogHandler
 
 
 def test_mcp_background_log_rotation_is_private_and_silent(tmp_path, capsys):

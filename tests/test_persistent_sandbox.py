@@ -573,7 +573,7 @@ def test_permission_change_keeps_sandboxes(workspace: Path) -> None:
         from agent.runtime.permissions import PermissionMode
 
         pool = runner.sandbox_pool
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("start a background job").status == "completed"
         assert runner.permission_mode() is PermissionMode.ALLOW
         online = pool.sandbox(True)
@@ -587,7 +587,7 @@ def test_permission_change_keeps_sandboxes(workspace: Path) -> None:
 
         # Permission only decides whether later commands need approval; what
         # allow already started stays authorized and keeps running.
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         assert runner.invoke("back to ask").status == "completed"
         assert runner.permission_mode() is PermissionMode.ASK
         assert pool.sandbox(True) is online
@@ -595,7 +595,7 @@ def test_permission_change_keeps_sandboxes(workspace: Path) -> None:
         assert _host_pids_with_arg(marker)
         assert _host_pids_with_arg(offline_marker)
 
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("allow again").status == "completed"
         assert pool.sandbox(True) is online
         assert _host_pids_with_arg(marker)
@@ -747,29 +747,11 @@ def _command_events(handle):
         handle.release()
 
 
-def test_worker_argv_and_shell_share_ids_and_keep_streams_separate(backend, workspace):
-    sandbox = _pool(backend).run(False, lambda current: current)
-    shell = sandbox.start_command("sleep 0.1; printf shell; printf shellerr >&2")
-    literal = "$(touch INJECTED); `touch INJECTED`; 中文\n'\""
-    argv = sandbox.start_argv([
-        "python3", "-c", "import sys; print(sys.argv[1]); print('error', file=sys.stderr)", literal,
-    ], backend.workspace_root)
-    assert argv.request_id == shell.request_id + 1
-    direct = _command_events(argv)
-    assert b"".join(data for kind, data in direct if kind == "out").decode() == literal + "\n"
-    assert b"".join(data for kind, data in direct if kind == "err") == b"error\n"
-    legacy = _command_events(shell)
-    assert {kind for kind, _ in legacy} == {"out", "exit"}
-    assert b"".join(data for kind, data in legacy if kind == "out") == b"shellshellerr"
-    assert not (workspace / "INJECTED").exists()
-    assert _pool(backend).sandbox(False) is sandbox
-
-
 def test_persistent_rg_mount_is_read_only(backend):
     from agent.execution.layout import SEARCH_BINARY_PATH
 
     sandbox = _pool(backend).run(False, lambda current: current)
-    result = _command_events(sandbox.start_argv([SEARCH_BINARY_PATH, "--version"], backend.workspace_root))
+    result = _command_events(sandbox.start_command(f"{SEARCH_BINARY_PATH} --version"))
     assert b"ripgrep " in b"".join(data for kind, data in result if kind == "out")
     assert run(backend, f"test -x {SEARCH_BINARY_PATH} && ! (printf bad > {SEARCH_BINARY_PATH}) 2>/dev/null").exit_code == 0
 
@@ -813,10 +795,10 @@ def test_grep_execute_permission_switch_and_session_cleanup(workspace, monkeypat
         assert runner.approve_tool("net", on_event=events.append).status == "completed"
         online = pool.sandbox(True)
         assert online is not None and pool.sandbox(False) is offline
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("allow search and execute", on_event=events.append).status == "completed"
         assert pool.sandbox(True) is online
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         assert runner.invoke("ask search again", on_event=events.append).status == "completed"
         assert pool.sandbox(False) is offline and pool.sandbox(True) is online
         assert started == [(False, offline.host_pid), (True, online.host_pid)]

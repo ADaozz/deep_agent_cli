@@ -14,7 +14,6 @@ from typing import Any, Callable
 from uuid import uuid4
 
 from agent.models.catalog import ModelCatalog
-from agent.sessions.recovery import RecoveryContext
 from agent.runtime.permissions import (
     SAVED_ALLOW_FALLBACK_NOTICE,
     SAVED_AUTO_FALLBACK_NOTICE,
@@ -22,8 +21,7 @@ from agent.runtime.permissions import (
     allow_mode_available,
     parse_permission_mode,
 )
-from agent.sessions.ports import SessionRepository, SessionLease
-from agent.sessions.contracts import SessionInfo, StopReason
+from agent.sessions.contracts import RecoveryContext, SessionInfo, SessionLease, SessionRepository, StopReason
 from agent.sessions.locks import InProcessSessionLockManager, SessionLockBusyError
 
 

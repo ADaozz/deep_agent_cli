@@ -33,18 +33,25 @@ from agent.redaction import known_secret_refs
 from agent.runtime.control import RunController
 from agent.execution.environment import EnvironmentContextMiddleware
 from agent.models.client import ProtocolChatOpenAI, build_chat_model
-from agent.middleware.cancel_tools import ToolCancelMiddleware
-from agent.middleware.current_time import CurrentTimeMiddleware
-from agent.middleware.attachments import AttachmentMaterializationMiddleware
+from agent.middleware.model_hooks import (
+    AttachmentMaterializationMiddleware,
+    CurrentTimeMiddleware,
+    PauseGateMiddleware,
+    RecoveryContextMiddleware,
+    RuntimeConfigGateMiddleware,
+    ToolArgHintMiddleware,
+    ToolCancelMiddleware,
+    UsageIdentityMiddleware,
+    WriteOperationMiddleware,
+)
 from agent.middleware.payload_recovery import PayloadRecoveryMiddleware
-from agent.middleware.pause import PauseGateMiddleware
-from agent.middleware.usage import UsageIdentityMiddleware
-from agent.middleware.recovery import RecoveryContextMiddleware
 from agent.middleware.steering import SteeringMiddleware
-from agent.middleware.tool_arg_hints import ToolArgHintMiddleware
-from agent.middleware.edit_batch import EditBatchCoordinator, EditBatchPlanMiddleware
-from agent.middleware.write_operation import WriteOperationMiddleware
-from agent.middleware.workspace_filesystem import EditBatchExecuteMiddleware, WorkspaceFilesystemMiddleware
+from agent.middleware.workspace_filesystem import (
+    EditBatchCoordinator,
+    EditBatchExecuteMiddleware,
+    EditBatchPlanMiddleware,
+    WorkspaceFilesystemMiddleware,
+)
 from agent.runtime.permissions import (
     AUTO_FALLBACK_REASON,
     PermissionMode,
@@ -70,7 +77,6 @@ from agent.execution.pool import SandboxPool
 from agent.tools.execute import build_execute_tool, build_write_stdin_tool
 from agent.tools.human_input import build_human_input_tools
 from agent.tools.ssh_transfer import build_ssh_transfer_tools
-from agent.middleware.runtime_config import RuntimeConfigGateMiddleware
 from agent.tools.web import build_web_fetch_tool, build_web_search_tool
 
 # Assembly entry: create_deep_agent() only. Do not fork Deep Agents core.
@@ -275,8 +281,8 @@ def build_agent(
     mcp_tools: list[Any] = []
     include_mcp = False
     if mcp is not None and kind == "root":
-        from agent.mcp.middleware import MCPMiddleware, MCP_HOST_PROMPT
-        from agent.mcp.names import host_interrupt_on
+        from agent.mcp.manager import MCPMiddleware, MCP_HOST_PROMPT
+        from agent.mcp.contracts import host_interrupt_on
 
         mcp_revision, mcp_tools = mcp.snapshot()
         include_mcp = bool(mcp.snapshot_includes_mcp(mcp_revision))

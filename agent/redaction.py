@@ -388,6 +388,11 @@ def sanitize_display_text(text: str, *, keep_newlines: bool = True) -> str:
     return "".join(c for c in text if c.isprintable() or c in allowed)
 
 
+def redact_diagnostic_text(text: str, secrets: Iterable[SecretRef] | Mapping[str, str] = ()) -> str:
+    """Strip terminal control sequences and replace known named secrets."""
+    return replace_known_secrets(strip_control_sequences(text), secrets)
+
+
 def contains_redaction_marker(text: str) -> bool:
     return REDACTED in text
 
@@ -405,6 +410,7 @@ __all__ = [
     "contains_redaction_marker",
     "known_secret_refs",
     "known_secrets",
+    "redact_diagnostic_text",
     "replace_known_secrets",
     "sanitize_display_text",
     "secret_values",

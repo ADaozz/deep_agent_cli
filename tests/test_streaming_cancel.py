@@ -13,7 +13,7 @@ from agent.cli.rendering import render_transcript
 from agent.cli.state import CliState
 from agent.runtime.control import RunController
 from agent.execution.filesystem import WorkspaceCompositeBackend
-from agent.execution.process import _run_process
+from tests.host_command import _run_process
 from tests.host_command import HostCommandBackend
 from agent.runtime.contracts import RunEvent
 from agent.tools.execute import build_execute_tool
@@ -381,7 +381,7 @@ def test_cancellable_tool_cancel_callback_invoked_once() -> None:
 
 def test_tool_cancel_middleware_calls_cancel_once() -> None:
     from types import SimpleNamespace
-    from agent.middleware.cancel_tools import ToolCancelMiddleware
+    from agent.middleware.model_hooks import ToolCancelMiddleware
 
     class Tool:
         count = 0

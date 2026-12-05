@@ -11,7 +11,7 @@ from agent.runtime.control import RunController
 from agent.middleware.steering import SteeringMiddleware
 from agent.runtime.runner import AgentRunner
 from agent.bootstrap.factory import create_agent
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from tests.conftest import scripted_model
 
 

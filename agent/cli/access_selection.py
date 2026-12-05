@@ -162,7 +162,7 @@ class AccessSelection:
         self.invalidate()
 
     def _show_sandbox_mounts(self) -> None:
-        from agent.execution.mounts import render_launch_manifest
+        from agent.execution.layout import render_launch_manifest
 
         if self.runner.is_ssh_active():
             status = self.runner.ssh_status()

@@ -327,7 +327,7 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
     if active_backend is None:
         app.state.add_system("Not connected to any SSH host.")
         return
-    if (app.state.running or app.runner.list_active_executions()) and not force:
+    if (app.state.running or app.runner.executions.list_active()) and not force:
         app.state.add_system(
             "An agent run or interactive remote command is still active. "
             "Wait/cancel it first, or run /ssh disconnect --force.",

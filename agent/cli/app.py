@@ -124,7 +124,7 @@ from agent.cli.input_actions import (
     InputView,
 )
 from agent.runtime.metrics import model_metric_groups, tool_usage_by_model
-from agent.mcp.logging import MCPLogHandler
+from agent.mcp.contracts import MCPLogHandler
 from agent.runtime.runner import AgentRunner
 from agent.runtime.contracts import RunEvent, observation_scope
 
@@ -265,7 +265,7 @@ class CliApplication:
             model_profiles=self.runner.list_models,
             permission_modes=lambda: ["ask"] + (["auto"] if self.runner.auto_available() else []) + (["allow"] if self.access_selection._allow_available() else []),
             sandbox_modes=lambda: ["restricted", "full-access", "mounts"],
-            active_executions=self.runner.list_active_executions,
+            active_executions=self.runner.executions.list_active,
             theme_entries=lambda: [(item.name, f"{item.label} · {item.description}") for item in self.theme_registry.list_themes()],
             ssh_entries=self._ssh_completion_entries,
             watch_entries=self._watch_completion_entries,
@@ -1271,7 +1271,7 @@ class CliApplication:
         if dims == self._attached_pty_size:
             return
         try:
-            self.runner.resize_execution(exec_id, dims[0], dims[1])
+            self.runner.executions.resize(exec_id, dims[0], dims[1])
             self._attached_pty_size = dims
         except Exception:  # noqa: BLE001
             pass
@@ -1331,7 +1331,7 @@ class CliApplication:
             else:
                 self.detach_process_input()
             return
-        active = self.runner.list_active_executions()
+        active = self.runner.executions.list_active()
         if text:
             matches = [
                 item for item in active
@@ -1403,7 +1403,7 @@ class CliApplication:
     def _send_stdin(self, exec_id: str, chars: str, action: str) -> Exception | None:
         """Run the blocking delivery; return the exception for shared handling."""
         try:
-            self.runner.send_execution_input(exec_id, chars=chars, action=action)
+            self.runner.executions.send_input(exec_id, chars=chars, action=action)
         except KeyError as exc:
             return exc
         except (ValueError, OSError, TimeoutError, NotImplementedError) as exc:
@@ -1566,7 +1566,7 @@ class CliApplication:
             running=self.state.running,
             cancel_sent=self.run_view.cancel_sent,
             mcp_busy=self.mcp_controller.busy,
-            background_running=self.runner.background_task_count() > 0,
+            background_running=self.runner.tasks.background_count > 0,
             buffer_empty=not text,
             exiting=self._exiting,
         )
@@ -1628,7 +1628,7 @@ class CliApplication:
             self.application.invalidate()
             return
         if action is InputAction.CANCEL_BACKGROUND:
-            self.runner.cancel_background_tasks()
+            self.runner.tasks.cancel_all()
             self.set_status("Cancelling background subagents…")
             self.application.invalidate()
             return

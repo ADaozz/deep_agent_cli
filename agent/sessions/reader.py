@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.sessions.contracts import SessionInfo
+from agent.sessions.contracts import SessionInfo, SessionRepository
 from agent.sessions.snapshots import SessionSnapshot
-from agent.sessions.ports import SessionRepository
 from agent.sessions.transcript import messages_to_transcript, settle_restored_tools
 from agent.runtime.contracts import InterruptKind
 from agent.runtime.events import classify_interrupt

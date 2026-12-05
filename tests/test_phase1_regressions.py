@@ -25,7 +25,7 @@ from agent.execution.lifecycle import ExecutionRegistry
 from agent.mcp.adapter import _attach_mcp_identity
 from agent.mcp.bridge import SyncAsyncBridge
 from agent.mcp.config import MCPConfigError, parse_server
-from agent.mcp.names import valid_server_name
+from agent.mcp.contracts import valid_server_name
 from agent.models.messages import StreamDeltaCallback, _split_think
 from agent.models.proxy import _matches_no_proxy, _parse_no_proxy
 from agent.redaction import SecretRef, StreamingSecretRedactor

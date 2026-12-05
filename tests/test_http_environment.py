@@ -166,7 +166,7 @@ def test_runner_preserves_policy_when_switching_models(monkeypatch, enabled):
     runner = AgentRunner(settings=settings, backend=StateBackend())
     try:
         assert runner._spec.trust_env is enabled
-        runner.switch_model("second")
+        runner.request_model_change("second")
         assert runner.invoke("hello").status == "completed"
         assert policies == [(enabled, "auto"), (enabled, "auto")]
     finally:

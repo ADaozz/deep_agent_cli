@@ -57,7 +57,7 @@ def test_switch_model_defers_rebuild_until_next_invoke() -> None:
     assert runner.current_model().id == "alpha"
     graph_before = runner.prepared.graph
     thread = runner.thread_id
-    profile = runner.switch_model("be")
+    profile = runner.request_model_change("be")
     assert profile.id == "beta"
     assert runner.thread_id == thread
     assert runner.prepared.graph is graph_before
@@ -79,7 +79,7 @@ def test_switch_model_deferred_keeps_pending_approval_recoverable() -> None:
         backend=StateBackend(), settings=_settings_two_models(),
     )
     assert runner.invoke("write").status == "waiting_confirmation"
-    profile = runner.switch_model("beta")
+    profile = runner.request_model_change("beta")
     assert profile.id == "beta"
     assert runner.current_model().id == "alpha"
     assert runner.pending_model().id == "beta"
@@ -208,7 +208,7 @@ def test_switch_model_updates_deepagents_compaction_window() -> None:
     with patch("agent.runtime.runner.build_chat_model",
                side_effect=lambda profile, **_kw: profiled_scripted([AIMessage(content="unused")], profile)):
         for model_id, window in (("large", 1_000_000), ("small", 128_000)):
-            runner.switch_model(model_id)
+            runner.request_model_change(model_id)
             assert runner.invoke("go").status == "completed"
             assert runner.prepared.model.profile["max_input_tokens"] == window
             assert compute_summarization_defaults(runner.prepared.model)["trigger"] == ("fraction", 0.85)
@@ -221,7 +221,7 @@ def test_switch_model_keeps_in_memory_checkpoint() -> None:
     )
     assert runner.invoke("keep this").status == "completed"
     saver = runner.prepared.checkpointer
-    runner.switch_model("beta")
+    runner.request_model_change("beta")
     assert runner.prepared.checkpointer is saver
     state = runner.prepared.graph.get_state(runner._thread_config())
     assert [message.content for message in state.values["messages"]][-2:] == ["keep this", "remembered"]
@@ -242,7 +242,7 @@ def test_switch_model_queues_while_busy() -> None:
         thread_id="busy-model",
     )
     with runner._operation_lock:
-        profile = runner.switch_model("beta")
+        profile = runner.request_model_change("beta")
     assert profile.id == "beta"
     assert runner.current_model().id == "alpha"
     assert runner.pending_model().id == "beta"
@@ -742,7 +742,7 @@ def test_apply_pending_config_if_idle_does_not_borrow_a_held_lock() -> None:
     )
     try:
         with runner._operation_lock:
-            runner.switch_model("beta")
+            runner.request_model_change("beta")
             assert runner.apply_pending_config_if_idle(lock_timeout=0.01) is False
             assert runner.current_model().id == "alpha"
         with patch("agent.runtime.runner.build_chat_model", return_value=scripted_model([])):
@@ -761,7 +761,7 @@ def test_apply_pending_config_rejects_a_closed_runner_and_keeps_the_lock() -> No
         settings=settings,
         thread_id="closed-boundary",
     )
-    runner.switch_model("beta")
+    runner.request_model_change("beta")
     runner.close()
     with pytest.raises(RuntimeError, match="closed"):
         runner.apply_pending_config_if_idle()
@@ -777,7 +777,7 @@ def test_apply_pending_config_leaves_pending_changes_while_interrupted(monkeypat
         thread_id="interrupt-boundary",
     )
     try:
-        runner.switch_model("beta")
+        runner.request_model_change("beta")
         monkeypatch.setattr(runner, "current_interrupt", lambda: object())
         assert runner.apply_pending_config_if_idle() is False
         assert runner.pending_model().id == "beta"
@@ -848,7 +848,7 @@ def test_subagent_effort_stays_independent_after_main_model_switch(api, child_ef
         monkeypatch.setattr(factory, 'build_chat_model', build_child)
         monkeypatch.setattr(factory, 'select_backend', lambda cfg: BackendSelection(StateBackend(), ExecutionMode.SANDBOXED))
         runner = AgentRunner(model=first_model, settings=cfg)
-        runner.set_permission_mode('allow')
+        runner.request_permission_change('allow')
         try:
             assert runner.invoke('first').output == 'first parent'
             runner.request_model_change('beta', reasoning_effort='low')

@@ -414,7 +414,7 @@ def test_attach_gate_considers_pending_vision_model(tmp_path) -> None:
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             assert not await app.attachments_controller._attach_path(str(image_path))
             assert "Current or pending model does not support image input" in app.state.status
-            runner.switch_model("vision")
+            runner.request_model_change("vision")
             assert await app.attachments_controller._attach_path(str(image_path))
             assert [ref.filename for ref in app.state.attachments] == ["shot.png"]
             app._io_executor.shutdown(wait=True)

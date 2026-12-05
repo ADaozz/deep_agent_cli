@@ -107,7 +107,7 @@ class Harness:
                 settings=self.cfg, on_event=self.emit)
         else:
             self.runner = AgentRunner(model=model, settings=self.cfg, on_event=self.emit, session_store=store)
-            self.runner.set_permission_mode('allow')
+            self.runner.request_permission_change('allow')
         self.manager = self.runner.prepared.subagent_manager
 
     def emit(self, event):
@@ -137,7 +137,7 @@ def test_start_returns_immediately_and_idle_delivery_wakes_parent(tmp_path, monk
         result = runner.invoke('parent private request')
         # The child has not answered, yet the parent finished its turn.
         assert result.status == 'completed' and result.output == 'working meanwhile'
-        assert harness.manager.background_count == 1 and runner.background_task_count() == 1
+        assert harness.manager.background_count == 1 and runner.tasks.background_count == 1
         launch = next(m for m in harness.messages() if isinstance(m, ToolMessage))
         started = launch_payload(launch.content)
         assert started is not None and started["run_id"]
@@ -443,7 +443,7 @@ def test_unverified_backend_cannot_start_background_tasks(tmp_path):
         messages = runner.prepared.graph.get_state(runner._thread_config()).values['messages']
         reply = next(m for m in messages if isinstance(m, ToolMessage))
         assert reply.status == 'error' and 'not a valid tool' in reply.content
-        assert runner.background_task_count() == 0
+        assert runner.tasks.background_count == 0
     finally:
         runner.close()
 

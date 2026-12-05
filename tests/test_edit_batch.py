@@ -23,7 +23,7 @@ from agent.execution.filesystem import LineNumberedFilesystemBackend, WorkspaceC
 from agent.execution.mutations import EditOp, apply_edit_batch
 from agent.execution.policy import SandboxConfig
 from agent.execution.types import ExecutionMode
-from agent.runtime.approval.types import Decision
+from agent.runtime.approval_policy import Decision
 from agent.runtime.runner import AgentRunner
 from tests.cli_support import plain as _plain
 from tests.conftest import scripted_model
@@ -395,7 +395,7 @@ def test_auto_mode_denied_edit_is_excluded_from_merged_batch(tmp_path: Path, mon
             thread_id="auto-deny-one",
         )
         try:
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             result = runner.invoke("update cfg")
             assert result.status == "completed"
             messages = runner.prepared.graph.get_state(runner._thread_config()).values["messages"]
@@ -462,7 +462,7 @@ def test_auto_mode_merged_edit_passes_journal_claim_and_blocks_stale_peer_before
             thread_id="auto-journal-finish",
         )
         try:
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             result = runner.invoke("update app.py")
             assert result.status == "completed"
             assert target.read_text(encoding="utf-8") == "a = 10\nb = 20\n"
@@ -490,7 +490,7 @@ def test_auto_mode_merged_edit_passes_journal_claim_and_blocks_stale_peer_before
             thread_id="auto-stale-peer",
         )
         try:
-            runner2.set_permission_mode("auto")
+            runner2.request_permission_change("auto")
             assert runner2.apply_pending_config_if_idle() is True
             journal2 = runner2.prepared.graph.checkpointer._auto_approval_journal
             real_claim_batch = journal2.claim_batch
@@ -545,7 +545,7 @@ def test_auto_mode_merged_edit_cancel_after_commit_still_delivers_peer(
             thread_id="auto-cancel-after-commit",
         )
         try:
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             assert runner.apply_pending_config_if_idle() is True
             real_edit_batch = composite.edit_batch
 
@@ -575,7 +575,7 @@ def test_auto_mode_merged_edit_cancel_after_commit_still_delivers_peer(
 
 def test_invalid_edit_args_prevents_merging_in_approval_and_coordinator() -> None:
     """Same-file edits with any schema-invalid call stay unmerged in both approval UI and EditBatchCoordinator."""
-    from agent.middleware.edit_batch import EditBatchCoordinator
+    from agent.middleware.workspace_filesystem import EditBatchCoordinator
 
     approval_calls = [
         {"toolCallId": "ok1", "name": "edit", "args": {"file_path": "/app.py", "old_string": "a", "new_string": "b"}},

@@ -17,7 +17,7 @@ from deepagents.backends.protocol import BackendProtocol, ExecuteResponse, Sandb
 
 from agent.execution.filesystem import LineNumberedFilesystemBackend, WorkspaceCompositeBackend
 from agent.execution.layout import WORKER_SANDBOX_PATH
-from agent.execution.ports import ManagedExecutor
+from agent.execution.ports import ManagedExecutor, PooledExecutionMixin
 from agent.execution.layout import (
     FIXED_PATH,
     NETWORK_FILES,
@@ -39,7 +39,7 @@ from agent.execution.process import LocalExecuteResponse, _effective_timeout, _r
 from agent.execution.policy import sandbox_workspace_root
 from agent.execution.types import ExecutionMode, SandboxUnavailableError, SKILLS_ROOT
 from agent.execution.policy import SandboxConfig
-from agent.execution.mounts import effective_user_mounts
+from agent.execution.policy import effective_user_mounts
 from agent.execution.pool import SandboxPool, SandboxStartError
 
 
@@ -55,10 +55,8 @@ class BackendSelection:
     warning: str = ""
 
 
-class BubblewrapBackend(LineNumberedFilesystemBackend, SandboxBackendProtocol, ManagedExecutor):
+class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, SandboxBackendProtocol, ManagedExecutor):
     """文件系统 backend，命令执行由 Bubblewrap 隔离。"""
-
-    supports_interactive_execution = True
 
     def __init__(self, config: SandboxConfig, *, executable: str) -> None:
         workspace = _validate_config(config)
@@ -213,136 +211,6 @@ class BubblewrapBackend(LineNumberedFilesystemBackend, SandboxBackendProtocol, M
             )
         except ValueError as exc:
             return LocalExecuteResponse(f"Error: {exc}", 1, False, termination_reason="spawn_error")
-
-    async def aexecute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-        yield_time: float | None = None,
-        stdin_mode: str = "none",
-    ) -> ExecuteResponse:
-        return await asyncio.to_thread(
-            self.execute, command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode,
-        )
-
-    def write_stdin(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        yield_time: float = 1.0,
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
-    ) -> LocalExecuteResponse:
-        from agent.execution.lifecycle import StdinAction, interact
-        from typing import cast
-
-        if yield_time < 0:
-            raise ValueError("yield_time must be non-negative")
-        if action in {"close", "cancel"} and chars:
-            raise ValueError(f"{action} cannot include chars")
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        return interact(
-            session,
-            chars=chars,
-            yield_time=yield_time,
-            action=cast(StdinAction, action),
-            write_timeout=write_timeout,
-        )
-
-    def execution_info(
-        self,
-        execution_id: str,
-        *,
-        thread_id: str | None = None,
-    ) -> dict[str, object] | None:
-        """Return owned execution attributes without leaking other sessions' records."""
-        from agent.execution.ownership import execution_thread_id
-
-        if not execution_id:
-            return None
-        owner = execution_thread_id() if thread_id is None else thread_id
-        session = self.pool.executions.get(execution_id)
-        if session is None or not session.owns(owner):
-            return None
-        return session.execution_info()
-
-    def execution_metadata(
-        self,
-        execution_id: str,
-        *,
-        thread_id: str | None = None,
-    ) -> dict[str, object] | None:
-        from agent.execution.ownership import execution_thread_id
-
-        if not execution_id:
-            return None
-        owner = execution_thread_id() if thread_id is None else thread_id
-        session = self.pool.executions.get(execution_id)
-        if session is None or not session.owns(owner):
-            return None
-        return session.execution_metadata()
-
-    def execution_snapshots(self, thread_id: str) -> dict[str, dict[str, object]]:
-        if not thread_id:
-            return {}
-        return {
-            session.execution_id: session.restore_snapshot()
-            for session in self.pool.executions.list_for_thread(thread_id)
-        }
-
-    def cleanup_executions(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
-        return self.pool.executions.cleanup_owner(thread_id, join_timeout=join_timeout)
-
-    def list_active_executions(self, thread_id: str) -> list[dict[str, object]]:
-        """List running interactive (pipe/pty) executions owned by ``thread_id``."""
-        if not thread_id:
-            return []
-        return [
-            {
-                "execution_id": session.execution_id,
-                "stdin_mode": session.stdin_mode,
-                "command": session.command,
-                "network": bool(session.network),
-                "sandbox_mode": session.sandbox_mode,
-            }
-            for session in self.pool.executions.active_interactive_for_thread(thread_id)
-        ]
-
-    def send_execution_input(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
-    ) -> None:
-        """Send direct user input via the same CommandSession/Worker single-writer queue.
-
-        Unlike ``write_stdin``, does NOT consume the unread output window so the
-        agent's incremental poll semantics remain intact.
-        """
-        from agent.execution.lifecycle import StdinAction
-        from typing import cast
-
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        session.apply_stdin(chars=chars, action=cast(StdinAction, action), write_timeout=write_timeout)
-
-    def resize_execution(
-        self,
-        execution_id: str,
-        rows: int,
-        cols: int,
-        *,
-        thread_id: str | None = None,
-    ) -> None:
-        """Synchronize PTY terminal dimensions for an owned active PTY execution."""
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        if session.stdin_mode == "pty":
-            session.resize(rows, cols)
 
 
 def select_backend(config: SandboxConfig, *, check: bool = True) -> BackendSelection:

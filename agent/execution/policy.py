@@ -81,3 +81,14 @@ def sandbox_workspace_root(workspace: Path) -> str:
 
 def default_skills_dir() -> Path:
     return Path.home() / ".deep-agent" / "skills"
+
+
+def mount_applies(mount: BindMount, mode: SandboxMode) -> bool:
+    return mount.modes is None or mode in mount.modes
+
+
+def effective_user_mounts(config: SandboxConfig) -> tuple[tuple[BindMount, ...], tuple[BindMount, ...]]:
+    """Read-only then read-write mounts that the current mode actually uses."""
+    read_only = tuple(m for m in config.extra_read_only_mounts if mount_applies(m, config.mode))
+    read_write = tuple(m for m in config.extra_read_write_mounts if mount_applies(m, config.mode))
+    return read_only, read_write

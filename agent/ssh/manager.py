@@ -8,7 +8,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from agent.companion.monitor import Service
+from agent.core.proc_sampler import Service
 from agent.secrets.store import ManagedStorage, SecretAccessError, SecretStore
 from agent.ssh.askpass import (
     AskPassSession,

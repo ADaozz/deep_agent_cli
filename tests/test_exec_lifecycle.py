@@ -25,7 +25,7 @@ from agent.execution.pool import StdinWriteUncertainError
 from agent.execution.ports import supports_interactive_execution
 from agent.execution.types import SandboxUnavailableError
 from agent.models.profile import ModelProfile
-from agent.runtime.approval.rules import static_rule
+from agent.runtime.approval_policy import static_rule
 from agent.runtime.cancellation import (
     ToolCancelContext,
     clear_cancel_context,
@@ -1160,7 +1160,7 @@ def test_session_switch_isolates_background_output_and_restores_state(
         # Switch back to Session A and reconcile against owned execution snapshots.
         snap_a = runner.switch_session(session_a)
         state.load_transcript(snap_a.transcript)
-        state.restore_executions(runner.execution_snapshots(session_a), session_a)
+        state.restore_executions(runner.executions.snapshots(session_a), session_a)
         restored_a = next(
             b for b in state.blocks if isinstance(b, ToolBlock) and b.tool_call_id == "call-sess-a"
         )

@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from agent.redaction import SecretRef, replace_known_secrets
-
-
+import asyncio
+import base64
+import binascii
 from contextlib import contextmanager
 from functools import partial
 import hashlib
-from pathlib import Path
-import asyncio
 import os
+from pathlib import Path
 import re
+import shutil
 import threading
-import warnings
+import time
 from typing import Any
+import warnings
 
 from langchain_core._api import LangChainBetaWarning
 from langchain_core.messages import ToolMessage
@@ -30,13 +31,121 @@ with warnings.catch_warnings():
     )
     from langchain.mcp import MCPAdapter
 
-from agent.runtime.cancellation import get_cancel_context
+from fastmcp.client.auth import OAuth
+from fastmcp.client.auth.oauth import ClientNotFoundError
+
 from agent.mcp.bridge import MCPCallCancelled, MCPCallTimeout, SyncAsyncBridge
 from agent.mcp.config import MCPAuthError, MCPServerConfig
-from agent.mcp.content import preserve_generic_resources
-from agent.mcp.names import MANAGEMENT_TOOLS, external_tool_name
-from agent.secrets.store import SecretAccessError
+from agent.mcp.contracts import MANAGEMENT_TOOLS, external_tool_name
+from agent.redaction import SecretRef, replace_known_secrets
+from agent.runtime.cancellation import get_cancel_context
+from agent.secrets.store import SecretAccessError, load_or_create_fernet
 from agent.tools.catalog import NATIVE_TOOL_NAMES
+
+
+_BROWSER_RETRY_INTERVAL = 60
+
+
+class ManagedOAuth(OAuth):
+    """Use cached OAuth credentials first and rate-limit repeated browser authorization."""
+
+    def __init__(
+        self, *args: Any, server_name: str, allow_browser: bool,
+        browser_attempts: dict[str, float] | None = None, **kwargs: Any,
+    ) -> None:
+        self.server_name = server_name
+        self.allow_browser = allow_browser
+        self.browser_attempts = browser_attempts if browser_attempts is not None else {}
+        super().__init__(*args, **kwargs)
+
+    def authorization_required(self, reason: str = "Browser authorization is disabled for this attempt.") -> MCPAuthError:
+        return MCPAuthError(f"{reason} Run /mcp test {self.server_name} to authorize.")
+
+    async def redirect_handler(self, authorization_url: str) -> None:
+        now = time.monotonic()
+        previous = self.browser_attempts.get(self.server_name)
+        if not self.allow_browser:
+            raise self.authorization_required()
+        if previous is not None and now - previous < _BROWSER_RETRY_INTERVAL:
+            raise self.authorization_required(
+                f"Browser authorization was already attempted within the last {_BROWSER_RETRY_INTERVAL} seconds."
+            )
+        self.browser_attempts[self.server_name] = now
+        try:
+            await super().redirect_handler(authorization_url)
+        except ClientNotFoundError:
+            self.browser_attempts.pop(self.server_name, None)
+            raise
+
+
+def _tokens_dir(directory: Path, server_name: str | None = None) -> Path:
+    base = directory / "tokens"
+    if not server_name:
+        return base
+    return base / hashlib.sha256(server_name.encode("utf-8")).hexdigest()[:24]
+
+
+def oauth_token_storage(directory: Path, *, server_name: str | None = None) -> Any:
+    from key_value.aio.stores.filetree import (
+        FileTreeStore,
+        FileTreeV1CollectionSanitizationStrategy,
+        FileTreeV1KeySanitizationStrategy,
+    )
+    from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
+
+    fernet = load_or_create_fernet(directory)
+    tokens = _tokens_dir(directory, server_name)
+    tokens.mkdir(parents=True, mode=0o700, exist_ok=True)
+    return FernetEncryptionWrapper(
+        FileTreeStore(
+            data_directory=tokens,
+            key_sanitization_strategy=FileTreeV1KeySanitizationStrategy(tokens),
+            collection_sanitization_strategy=FileTreeV1CollectionSanitizationStrategy(tokens),
+        ),
+        fernet=fernet,
+    )
+
+
+def clear_oauth_tokens(directory: Path, *, server_name: str) -> None:
+    target = _tokens_dir(directory, server_name)
+    if target.exists() and not target.is_symlink():
+        shutil.rmtree(target, ignore_errors=True)
+
+
+def preserve_generic_resources(result: Any) -> Any:
+    """Convert opaque application/octet-stream file blocks to text before media filtering drops them."""
+    if isinstance(result, tuple) and len(result) == 2:
+        content, artifact = result
+        return preserve_generic_resources(content), artifact
+    if not isinstance(result, list):
+        return result
+    return [_generic_resource(block) for block in result]
+
+
+def _generic_resource(block: Any) -> Any:
+    if not isinstance(block, dict) or block.get("type") != "file":
+        return block
+    mime = block.get("mime_type")
+    if not isinstance(mime, str) or mime.split(";", 1)[0].strip().lower() != "application/octet-stream":
+        return block
+    encoded = block.get("base64")
+    if not isinstance(encoded, str):
+        return block
+    header = f"Embedded MCP resource ({mime})"
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        text = f"{header}\nInvalid Base64 received; original data preserved below:\n{encoded}"
+    else:
+        try:
+            decoded = raw.decode("utf-8")
+            if any((ord(c) < 32 and c not in "\t\n\r") or 127 <= ord(c) < 160 for c in decoded):
+                raise ValueError("Non-text control bytes")
+        except (UnicodeDecodeError, ValueError):
+            text = f"{header}, {len(raw)} bytes\nEncoding: Base64 (binary data; decode before processing)\n{encoded}"
+        else:
+            text = f"{header}, {len(raw)} bytes\nEncoding: UTF-8\n{decoded}"
+    return {"type": "text", "text": text, **({"id": block["id"]} if "id" in block else {})}
 
 
 def mcp_secret_consumer(server: MCPServerConfig) -> str:
@@ -182,9 +291,6 @@ def build_transport(
                 )
             auth = BearerAuth(token)
         elif server.auth is not None and server.auth.type == "oauth":
-            from agent.mcp.oauth_storage import oauth_token_storage
-            from agent.mcp.oauth import ManagedOAuth
-
             auth = ManagedOAuth(
                 server.url,
                 callback_timeout=oauth_callback_timeout,
@@ -258,8 +364,6 @@ async def _load(
     call_timeout: float,
     secrets: list[SecretRef],
 ) -> LoadedServer:
-    from agent.mcp.oauth import ManagedOAuth
-
     auth = getattr(transport, "auth", None)
     if isinstance(auth, ManagedOAuth) and not auth.allow_browser:
         if await auth.token_storage_adapter.get_tokens() is None:

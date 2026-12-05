@@ -30,19 +30,18 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 
-from agent.cli.gitinfo import GitSummary, parse_status
-from agent.companion.monitor import Service
-from agent.companion.redaction import redact_diagnostic_text
+from agent.core.proc_sampler import Service
+from agent.core.repo_search import GitSummary, parse_git_status as parse_status
 from agent.execution.environment import EnvironmentSnapshot
 from agent.execution.filesystem import _ReadOnlyFilesystemBackend
 from agent.execution.layout import _component_within
-from agent.execution.lifecycle import StdinAction, interact
 from agent.execution.mutations import BatchEditResult, EditOp, EditOpOutcome, record_edit_position
-from agent.execution.pool import PersistentSandbox, SandboxLostError, SandboxPool, SandboxStartError
+from agent.execution.pool import SandboxLostError, SandboxPool, SandboxStartError
+from agent.execution.ports import PooledExecutionMixin
 from agent.execution.process import LocalExecuteResponse, _effective_timeout, _run_in_sandbox
 from agent.execution.service_observation import OWNER, OWNER_VARIABLE
 from agent.execution.types import SKILLS_ROOT
-from agent.redaction import SecretRef
+from agent.redaction import SecretRef, redact_diagnostic_text
 from agent.runtime.permissions import PermissionMode
 from agent.ssh.config import SSHHostProfile, SSHScope, validate_scope
 from agent.ssh.transport import (
@@ -66,10 +65,8 @@ class RemoteTelemetrySnapshot:
     busy: bool = False
 
 
-class SSHExecutionBackend(SandboxBackendProtocol):
+class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
     """Remote SSH backend sharing Worker JSON IPC for execute, files, telemetry, and Lain."""
-
-    supports_interactive_execution = True
 
     def __init__(
         self,
@@ -360,112 +357,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         except ValueError as exc:
             return LocalExecuteResponse(f"Error: {exc}", 1, False, termination_reason="spawn_error")
 
-    async def aexecute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-        yield_time: float | None = None,
-        stdin_mode: str = "none",
-    ) -> ExecuteResponse:
-        return await asyncio.to_thread(
-            self.execute, command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode,
-        )
-
-    def write_stdin(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        yield_time: float = 1.0,
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
-    ) -> LocalExecuteResponse:
-        if yield_time < 0:
-            raise ValueError("yield_time must be non-negative")
-        if action in {"close", "cancel"} and chars:
-            raise ValueError(f"{action} cannot include chars")
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        return interact(
-            session,
-            chars=chars,
-            yield_time=yield_time,
-            action=cast(StdinAction, action),
-            write_timeout=write_timeout,
-        )
-
-    def execution_info(self, execution_id: str, *, thread_id: str | None = None) -> dict[str, object] | None:
-        from agent.execution.ownership import execution_thread_id
-
-        if not execution_id:
-            return None
-        owner = execution_thread_id() if thread_id is None else thread_id
-        session = self.pool.executions.get(execution_id)
-        if session is None or not session.owns(owner):
-            return None
-        return session.execution_info()
-
-    def execution_metadata(self, execution_id: str, *, thread_id: str | None = None) -> dict[str, object] | None:
-        from agent.execution.ownership import execution_thread_id
-
-        if not execution_id:
-            return None
-        owner = execution_thread_id() if thread_id is None else thread_id
-        session = self.pool.executions.get(execution_id)
-        if session is None or not session.owns(owner):
-            return None
-        return session.execution_metadata()
-
-    def execution_snapshots(self, thread_id: str) -> dict[str, dict[str, object]]:
-        if not thread_id:
-            return {}
-        return {
-            session.execution_id: session.restore_snapshot()
-            for session in self.pool.executions.list_for_thread(thread_id)
-        }
-
-    def list_active_executions(self, thread_id: str) -> list[dict[str, object]]:
-        if not thread_id:
-            return []
-        return [
-            {
-                "execution_id": session.execution_id,
-                "stdin_mode": session.stdin_mode,
-                "command": session.command,
-                "network": True,
-                "sandbox_mode": "remote-ssh",
-            }
-            for session in self.pool.executions.active_interactive_for_thread(thread_id)
-        ]
-
-    def send_execution_input(
-        self,
-        execution_id: str,
-        *,
-        chars: str = "",
-        action: str = "write",
-        write_timeout: float = 15.0,
-        thread_id: str | None = None,
-    ) -> None:
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        session.apply_stdin(chars=chars, action=cast(StdinAction, action), write_timeout=write_timeout)
-
-    def resize_execution(
-        self,
-        execution_id: str,
-        rows: int,
-        cols: int,
-        *,
-        thread_id: str | None = None,
-    ) -> None:
-        session = self.pool.executions.require(execution_id, thread_id=thread_id)
-        if session.stdin_mode == "pty":
-            session.resize(rows, cols)
-
-    def cleanup_executions(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
-        return self.pool.executions.cleanup_owner(thread_id, join_timeout=join_timeout)
-
     # ---- BackendProtocol File Tools ----
 
     _READONLY_FS_ACTIONS = frozenset({"ls", "read", "read_bytes", "glob", "grep", "stat"})
@@ -537,9 +428,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             return LsResult(error=str(res["error"]), entries=None)
         return LsResult(entries=cast(list[FileInfo], list(res.get("entries") or [])))
 
-    async def als(self, path: str) -> LsResult:
-        return await asyncio.to_thread(self.ls, path)
-
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         skill_sub = self._local_skill_subpath(file_path)
         if skill_sub is not None and self._skills_backend is not None:
@@ -558,17 +446,11 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             next_offset=res.get("next_offset"),
         )
 
-    async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        return await asyncio.to_thread(self.read, file_path, offset, limit)
-
     def write(self, file_path: str, content: str) -> WriteResult:
         res = self._fs_call("write", {"path": file_path, "content": content})
         if res.get("error"):
             return WriteResult(error=str(res["error"]))
         return WriteResult(path=str(res.get("path") or file_path))
-
-    async def awrite(self, file_path: str, content: str) -> WriteResult:
-        return await asyncio.to_thread(self.write, file_path, content)
 
     def edit(
         self,
@@ -593,15 +475,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         if start_lines:
             record_edit_position(start_lines=start_lines, occurrences=occurrences)
         return EditResult(path=str(res.get("path") or file_path), occurrences=occurrences)
-
-    async def aedit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        return await asyncio.to_thread(self.edit, file_path, old_string, new_string, replace_all)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
         res = self._fs_call(
@@ -641,9 +514,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             return DeleteResult(error=str(res["error"]))
         return DeleteResult(path=str(res.get("path") or file_path))
 
-    async def adelete(self, file_path: str) -> DeleteResult:
-        return await asyncio.to_thread(self.delete, file_path)
-
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         res = self._fs_call("glob", {"pattern": pattern, "path": path}, timeout=20.0)
         if res.get("error"):
@@ -653,9 +523,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             truncated=bool(res.get("truncated")),
             truncation_reason=res.get("truncation_reason"),
         )
-
-    async def aglob(self, pattern: str, path: str | None = None) -> GlobResult:
-        return await asyncio.to_thread(self.glob, pattern, path)
 
     def grep(
         self,
@@ -676,16 +543,6 @@ class SSHExecutionBackend(SandboxBackendProtocol):
             matches=cast(list[GrepMatch], list(res.get("matches") or [])),
             truncated=bool(res.get("truncated")),
         )
-
-    async def agrep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-        *,
-        max_count: int | None = None,
-    ) -> GrepResult:
-        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         responses: list[FileUploadResponse] = []

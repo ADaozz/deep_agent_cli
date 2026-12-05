@@ -15,11 +15,11 @@ from agent.cli.highlighting import CodeRenderer, code_renderer
 from agent.cli.previews import format_mcp_display_name
 from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_rich_style
 from agent.execution.mutations import group_same_file_edit_calls, normalize_edit_path, parse_edit_op
-from agent.mcp.names import is_external_mcp_tool
+from agent.mcp.contracts import is_external_mcp_tool
 from agent.redaction import SecretRef, replace_known_secrets, sanitize_display_text
 from agent.secrets.store import ManagedStorage, SecretMetadata, SecretSubmission
 from agent.tools.catalog import FILE_MUTATION_TOOLS, WEB_TOOLS, WRITE_STDIN_TOOL
-from agent.tools.human_interaction import RESERVED_FIELD_ID_PREFIX, ensure_other_option
+from agent.tools.human_input import RESERVED_FIELD_ID_PREFIX, ensure_other_option
 
 _Secrets = tuple[SecretRef, ...] | tuple[str, ...]
 PanelMode = Literal["human", "approval", "secret", "picker"]

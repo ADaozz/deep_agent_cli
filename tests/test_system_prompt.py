@@ -33,7 +33,7 @@ def test_current_user_date_refreshes_in_configured_timezone(tmp_path, monkeypatc
         def now(tz):
             return now[0].astimezone(tz)
 
-    monkeypatch.setattr('agent.middleware.current_time.datetime', Clock)
+    monkeypatch.setattr('agent.middleware.model_hooks.datetime', Clock)
     backend = FilesystemBackend(root_dir=tmp_path, virtual_mode=True)
     prepared = create_agent(
         model=scripted_model([AIMessage(content='first'), AIMessage(content='second')]),
@@ -127,7 +127,7 @@ def test_core_modules_load_prompts_without_companion():
     import agent.bootstrap.factory as factory
     import agent.companion.config as companion_config
     import agent.prompts as prompts
-    import agent.runtime.approval.policy as policy
+    import agent.runtime.approval_policy as policy
     import agent.tools.subagent_tasks as tasks
 
     assert factory.read_prompt is prompts.read_prompt

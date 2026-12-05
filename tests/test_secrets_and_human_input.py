@@ -20,7 +20,7 @@ from agent.cli.app import CliApplication
 from agent.cli.interactions import InteractionController
 from agent.cli.rendering import render_interaction
 from agent.cli.secrets_ui import format_secrets_table, handle_secrets_command
-from agent.mcp.oauth_storage import oauth_token_storage
+from agent.mcp.adapter import oauth_token_storage
 from agent.runtime.contracts import RunEvent
 from agent.runtime.runner import AgentRunner
 from agent.secrets import (
@@ -32,7 +32,7 @@ from agent.secrets import (
 )
 from agent.sessions.store import SessionStore
 from agent.tools.human_input import HumanInputArgs
-from agent.tools.human_interaction import (
+from agent.tools.human_input import (
     build_runtime_auth_request,
     normalize_interaction_request,
 )
@@ -704,7 +704,7 @@ def test_cli_app_runtime_auth_callback_and_secrets_command(tmp_path: Path) -> No
 
             # /secrets list never shows plaintext
             await handle_secrets_command(app, "list")
-            table = format_secrets_table(runner.list_secrets())
+            table = format_secrets_table(runner.secrets.list())
             assert "MY_KEY" in table
             assert "super-secret-cmd-value" not in table
             assert all("super-secret-cmd-value" not in repr(block) for block in app.state.blocks)

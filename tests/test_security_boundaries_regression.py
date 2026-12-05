@@ -650,7 +650,7 @@ def test_tui_stdin_non_blocking_ordered_cancel_and_process_exit(
             ack_gate.wait(timeout=5.0)
         received.append((execution_id, action, chars))
 
-    monkeypatch.setattr(runner, "send_execution_input", stub_send)
+    monkeypatch.setattr(runner.executions, "send_input", stub_send)
 
     async def scenario() -> None:
         with create_pipe_input() as pipe:
@@ -706,7 +706,7 @@ def test_tui_stdin_non_blocking_ordered_cancel_and_process_exit(
                 received.append((execution_id, action, chars))
                 raise KeyError(f"Unknown or expired execution_id: {execution_id}")
 
-            monkeypatch.setattr(runner, "send_execution_input", finished_send)
+            monkeypatch.setattr(runner.executions, "send_input", finished_send)
             app.attach_process_input("exec-2", "pipe")
             app.buffer.text = "after-exit-1"
             app.run_dispatch._submit_buffer("steer")
@@ -733,7 +733,7 @@ def test_tui_stdin_non_blocking_ordered_cancel_and_process_exit(
 def test_reserved_field_ids_rejected_at_schema_and_runtime_normalization() -> None:
     from pydantic import ValidationError
     from agent.tools.human_input import FieldSpec, HumanInputArgs
-    from agent.tools.human_interaction import normalize_interaction_request, validate_field_id
+    from agent.tools.human_input import normalize_interaction_request, validate_field_id
 
     for bad_id in ("__confirm_overwrite__", "__secret_storage__:tok", "__other__", "  __internal  "):
         with pytest.raises(ValueError, match="reserved"):
@@ -897,7 +897,7 @@ def test_secret_storage_requires_confirmation_and_target_change_or_back_invalida
         thread_id="shared-confirm-t",
     )
     try:
-        runner.set_secret("SHARED_KEY", "original_value_1", scope="host", storage="session")
+        runner.secrets.set("SHARED_KEY", "original_value_1", scope="host", storage="session")
         with create_pipe_input() as pipe:
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             _open_secret_value_prompt(app, name="SHARED_KEY", scope="host", default_storage="session")
@@ -937,7 +937,7 @@ def test_secret_storage_requires_confirmation_and_target_change_or_back_invalida
         runner.close()
 
     # 6) runtime_auth never produces SecretSubmissions or SecretTargets.
-    from agent.tools.human_interaction import build_runtime_auth_request
+    from agent.tools.human_input import build_runtime_auth_request
 
     auth = InteractionController.human(build_runtime_auth_request(interaction_id="auth-sec"))
     assert auth.accept_secret("sudo-pass-once") is True

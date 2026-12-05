@@ -24,9 +24,7 @@ from agent.execution.mutations import EditOp
 from agent.execution.pool import SandboxPool
 from agent.execution.types import ExecutionMode
 from agent.redaction import SecretRef
-from agent.runtime.approval.fingerprint import build_policy
-from agent.runtime.approval.policy import ALLOW
-from agent.runtime.approval.rules import static_rule
+from agent.runtime.approval_policy import ALLOW, build_policy, static_rule
 from agent.runtime.permissions import (
     PermissionMode,
     allow_mode_available,
@@ -630,12 +628,11 @@ def test_ssh_ui_menu_add_remove_and_disconnect_modal(tmp_path: Path) -> None:
     class _FakeRunner:
         ssh = manager
         thread_id = "t1"
+        executions = SimpleNamespace(list_active=lambda: [])
         def is_ssh_active(self) -> bool:
             return manager.is_active
         def ssh_status(self) -> dict[str, Any]:
             return manager.status_summary()
-        def list_active_executions(self) -> list[dict[str, Any]]:
-            return []
 
     class _FakeApp:
         def __init__(self) -> None:
@@ -904,7 +901,27 @@ def test_ssh_switch_defers_while_background_task_running_and_preserves_old_backe
     (remote_b / "id.txt").write_text("from-b", encoding="utf-8")
 
     bg_count = [0]
-    runner.background_task_count = lambda: bg_count[0]  # type: ignore[method-assign]
+    runner.tasks = SimpleNamespace(
+        background_count=0,
+        log_store=None,
+        cancel_all=lambda: None,
+        drop=lambda **_kw: True,
+        _manager=lambda: None,
+    )
+    class _BgTasks:
+        @property
+        def background_count(self) -> int:
+            return bg_count[0]
+        @property
+        def log_store(self) -> Any:
+            return None
+        def cancel_all(self) -> None:
+            pass
+        def drop(self, **_kw: Any) -> bool:
+            return True
+        def _manager(self) -> Any:
+            return None
+    runner.tasks = _BgTasks()  # type: ignore[assignment]
 
     try:
         # Activate host-a cleanly.

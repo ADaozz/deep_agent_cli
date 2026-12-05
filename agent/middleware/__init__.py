@@ -1,5 +1,4 @@
-from agent.middleware.cancel_tools import ToolCancelMiddleware
-from agent.middleware.pause import PauseGateMiddleware
+from agent.middleware.model_hooks import PauseGateMiddleware, ToolCancelMiddleware
 from agent.middleware.steering import SteeringMiddleware
 
 __all__ = [

@@ -1,8 +1,9 @@
 """File paths and request budgets for Lain and its worker."""
 
-from dataclasses import dataclass, field
+from __future__ import annotations
+
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping
 
 
 SOURCE_READ_MAX_LINES = 200
@@ -12,14 +13,12 @@ SOURCE_READ_MAX_LINES = 200
 class CompanionConfig:
     persona_prompt: Path = Path(__file__).with_name("persona.md")
     chat_prompt: Path = Path(__file__).with_name("chat.md")
-    # Deprecated legacy field kept optional for backward-compatible config.yaml loading.
-    gifs: Mapping[str, Path] = field(default_factory=dict)
     rpc_timeout_seconds: float = 3.0
     question_timeout_seconds: float = 60.0
     source_read_lines: int = 50
     follow_theme: bool = True
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if not isinstance(self.follow_theme, bool):
             raise ValueError("companion.follow_theme must be a boolean")
         for name, minimum, maximum in (

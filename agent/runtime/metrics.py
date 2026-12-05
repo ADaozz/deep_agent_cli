@@ -122,7 +122,7 @@ def tool_usage_by_model(history: list[dict[str, Any]]) -> tuple[list[str], list[
     MCP and subagent tools are left out; skill reads are already dropped when
     recorded. Subagent model requests never reach the main metrics history.
     """
-    from agent.mcp.names import is_external_mcp_tool
+    from agent.mcp.contracts import is_external_mcp_tool
 
     models: list[str] = []
     counts: dict[str, dict[str, int]] = {}

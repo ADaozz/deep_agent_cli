@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
@@ -11,7 +12,16 @@ import stat
 from time import monotonic
 from typing import Any
 
-from agent.redaction import PRIVATE_KEY_HEADER, replace_known_secrets, secret_values
+try:
+    from agent.redaction import PRIVATE_KEY_HEADER, replace_known_secrets, secret_values
+except ImportError:  # standalone remote SSH worker bundle
+    PRIVATE_KEY_HEADER = r"-----BEGIN (?:[A-Z0-9]+ )?PRIVATE KEY-----"
+
+    def replace_known_secrets(text: str, secrets: Iterable[Any] = ()) -> str:
+        return text
+
+    def secret_values(secrets: Iterable[Any] = ()) -> tuple[str, ...]:
+        return ()
 
 SOURCE_EXTENSIONS = frozenset({
     ".py", ".js", ".jsx", ".ts", ".tsx", ".rs", ".go", ".c", ".h", ".cpp",
@@ -91,6 +101,25 @@ class SourceRepository:
             raise ValueError("outside searchable source")
         if not directory and not is_source_name(path):
             raise ValueError("unsupported file type")
+
+        if not hasattr(os, "O_PATH") or not os.path.isdir("/proc/self/fdinfo"):
+            full = self.root.joinpath(*parts) if parts else self.root
+            if full.is_symlink() or not full.resolve().is_relative_to(self.root):
+                raise ValueError("outside searchable source")
+            if any(full.resolve().is_relative_to(p) for p in self.protected):
+                raise ValueError("outside searchable source")
+            info = os.lstat(full)
+            if not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_FILE):
+                raise ValueError("unsupported file")
+            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+            if directory:
+                flags |= getattr(os, "O_DIRECTORY", 0)
+            readable = os.open(full, flags)
+            try:
+                yield readable
+            finally:
+                os.close(readable)
+            return
 
         flags = os.O_PATH | os.O_NOFOLLOW
         fd = os.open(self.root, flags | os.O_DIRECTORY)
@@ -246,3 +275,45 @@ class SourceRepository:
                 if base == directory and directory:
                     return "Search directory unavailable."
         return result()
+
+
+_NO_BRANCH_PREFIX = "No commits yet on "
+
+
+@dataclass(frozen=True)
+class GitSummary:
+    """Branch name plus changed tracked-path count; empty when this is not a repository."""
+
+    branch: str = ""
+    changed: int = 0
+    available: bool = False
+    error: str = ""
+
+    def label(self) -> str:
+        if self.error:
+            detail = f"{self.branch} · {self.error}" if self.available else self.error
+            return f"⎇ {detail}"
+        if not self.available:
+            return ""
+        state = f"{self.changed} changed" if self.changed else "clean"
+        return f"⎇ {self.branch} · {state}"
+
+
+def parse_git_status(output: str) -> GitSummary:
+    """Parse ``git status --porcelain --branch`` output."""
+    lines = output.splitlines()
+    branch = ""
+    if lines and lines[0].startswith("## "):
+        head = lines[0][3:].strip()
+        lines = lines[1:]
+        if head.startswith(_NO_BRANCH_PREFIX):
+            branch = head.removeprefix(_NO_BRANCH_PREFIX).strip()
+        elif "no branch" in head or head.startswith("HEAD"):
+            branch = "detached"
+        else:
+            branch = head.split("...", 1)[0].strip()
+    return GitSummary(
+        branch=branch or "unknown",
+        changed=sum(1 for line in lines if line.strip() and not line.startswith("??")),
+        available=True,
+    )

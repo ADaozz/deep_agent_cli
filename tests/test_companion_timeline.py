@@ -215,7 +215,7 @@ def test_heatmap_shows_remote_mcp_names_without_merging_counts(tmp_path):
     from agent.companion.chart import ActivityHeatmap, tool_health_labels
     from agent.companion.timeline import ToolObservation, observation_from_payload, restore_session, transact
     from agent.cli.formatting import _truncate_cells
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
     from agent.runtime.events import update_tool_events
     from agent.sessions.transcript import messages_to_transcript
 
