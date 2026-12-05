@@ -1,16 +1,20 @@
 """Session-local evidence, rolling statistics and bounded SQLite persistence."""
 
+from __future__ import annotations
+
 from bisect import insort_right
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, fields
 import json
-import re
 import sqlite3
 from time import time
 from uuid import uuid4
 
-from agent.companion.diagnostic_io import readonly_database
+from agent.companion.config import MAX_PENDING_RECORDS, readonly_database
 from agent.core.error_taxonomy import classify_error_category
+
+TOOL_ACTIVITY_LIMIT = 60
+_INITIALIZED_TIMELINE_DBS: set[str] = set()
 
 
 @dataclass
@@ -39,23 +43,19 @@ def category(text, exit_code):
     return classify_error_category(text, exit_code)
 
 
-TOOL_ACTIVITY_LIMIT = 60
-
-
 def _completion_key(obs):
     return obs.finished_at, obs.run_id, obs.tool_call_id
 
 
 def observation_from_payload(data):
-    """Build an observation from a stored record. Extra keys are ignored."""
     if not isinstance(data, dict):
         data = {}
-    known = {item.name for item in fields(ToolObservation)}
-    return ToolObservation(**{key: value for key, value in data.items() if key in known})
+    known = {f.name for f in fields(ToolObservation)}
+    return ToolObservation(**{k: v for k, v in data.items() if k in known})
 
 
 class Series:
-    def __init__(self, size):
+    def __init__(self, size: int) -> None:
         self.recent = deque(maxlen=size)
         self.counts = Counter()
         self.window_failed = 0
@@ -66,61 +66,53 @@ class Series:
     def rate(self):
         return 100 * self.window_failed / len(self.recent) if self.recent else 0
 
-    def add(self, obs):
+    def add(self, obs) -> None:
         self.counts[obs.outcome] += 1
         if obs.outcome not in ("success", "failed"):
             return
-        failed = obs.outcome == "failed"
+        failed = int(obs.outcome == "failed")
         if len(self.recent) == self.recent.maxlen:
             self.window_failed -= self.recent[0]
-        self.recent.append(int(failed))
-        self.window_failed += int(failed)
+        self.recent.append(failed)
+        self.window_failed += failed
         self.points.append((obs.finished_at, self.rate))
         self.last_failed = obs if failed else None
 
-    def statistics(self):
+    def statistics(self) -> dict:
         known = self.counts["success"] + self.counts["failed"]
         return dict(
-            counts=dict(self.counts),
-            recent_pct=self.rate,
-            n=len(self.recent),
+            counts=dict(self.counts), recent_pct=self.rate, n=len(self.recent),
             cumulative_pct=100 * self.counts["failed"] / known if known else None,
         )
 
 
 class Timeline:
-    def __init__(self, session, window):
-        self.session = session
-        self.window = window
-        self.finished = set()
-        self.interrupted = {}
-        self.active = {}
+    def __init__(self, session: str, window: int) -> None:
+        self.session, self.window = session, window
+        self.finished: set = set()
+        self.interrupted: dict = {}
+        self.active: dict = {}
         self.retries = deque(maxlen=32)
-        self.series = {}
-        self.models = {}
+        self.series: dict = {}
+        self.models: dict = {}
         self.overall = Series(200)
         self.summaries = deque(maxlen=8)
         self.failures = deque(maxlen=32)
         self.samples = deque(maxlen=60)
-        self.version = 0
+        self.version = self.activity_version = 0
         self.recent_tool_calls: list[ToolObservation] = []
         self.diagnostic_calls = deque(maxlen=128)
-        self.activity_version = 0
-        self.pending = []
+        self.pending: list = []
         self.queue = deque()
+
+    def _enqueue_pending(self, row: tuple) -> None:
+        self.pending.append(row)
+        if len(self.pending) > MAX_PENDING_RECORDS:
+            del self.pending[: len(self.pending) - MAX_PENDING_RECORDS]
 
     def record(self, kind, data, *, key=None, stamp=None, turn=""):
         self.version += 1
-        self.pending.append(
-            (
-                self.session,
-                kind,
-                key or uuid4().hex,
-                time() if stamp is None else stamp,
-                turn,
-                data,
-            )
-        )
+        self._enqueue_pending((self.session, kind, key or uuid4().hex, time() if stamp is None else stamp, turn, data))
 
     def started(self, obs):
         identity = (obs.run_id, obs.tool_call_id)
@@ -133,14 +125,12 @@ class Timeline:
             if (obs.model_id, obs.reasoning_effort) == group and identity not in self.interrupted
         )
         for (model, effort, name), series in self.series.items():
-            if (model, effort) == group:
-                count = series.counts.total() + active.pop(name, 0)
-                if count:
-                    yield name, series.rate if series.recent else None, count
+            if (model, effort) == group and (count := series.counts.total() + active.pop(name, 0)):
+                yield name, series.rate if series.recent else None, count
         for name, count in active.items():
             yield name, None, count
 
-    def completed(self, obs, *, replay=False):
+    def completed(self, obs, *, replay: bool = False) -> None:
         identity = obs.run_id, obs.tool_call_id
         if identity in self.finished:
             return
@@ -148,36 +138,19 @@ class Timeline:
         self.active.pop(identity, None)
         self.diagnostic_calls.append(obs)
         group = (obs.model_id, obs.reasoning_effort)
-        key = (*group, obs.tool_name)
-        if key not in self.series:
-            self.series[key] = Series(self.window)
-        if group not in self.models:
-            self.models[group] = Series(self.window)
-        series, aggregate = self.series[key], self.models[group]
-        if identity in self.interrupted:
-            prev = self.interrupted.pop(identity)
-            prev_group = (prev.model_id, prev.reasoning_effort)
-            prev_series = self.series.get((*prev_group, prev.tool_name))
-            if prev_series is not None and prev_series.counts["unknown"] > 0:
-                prev_series.counts["unknown"] -= 1
-            prev_agg = self.models.get(prev_group)
-            if prev_agg is not None and prev_agg.counts["unknown"] > 0:
-                prev_agg.counts["unknown"] -= 1
-            if self.overall.counts["unknown"] > 0:
-                self.overall.counts["unknown"] -= 1
+        series = self.series.setdefault((*group, obs.tool_name), Series(self.window))
+        aggregate = self.models.setdefault(group, Series(self.window))
+        if (prev := self.interrupted.pop(identity, None)) is not None:
+            pg = (prev.model_id, prev.reasoning_effort)
+            for s in (self.series.get((*pg, prev.tool_name)), self.models.get(pg), self.overall):
+                if s is not None and s.counts["unknown"] > 0:
+                    s.counts["unknown"] -= 1
         if obs.retry_of and obs.retry_basis:
-            self.retries.append(
-                dict(
-                    tool=obs.tool_name,
-                    call=obs.tool_call_id,
-                    previous=obs.retry_of,
-                    category=obs.error_category,
-                    outcome=obs.outcome,
-                    run_id=obs.run_id,
-                    turn_id=obs.turn_id,
-                    basis=obs.retry_basis,
-                )
-            )
+            self.retries.append(dict(
+                tool=obs.tool_name, call=obs.tool_call_id, previous=obs.retry_of,
+                category=obs.error_category, outcome=obs.outcome, run_id=obs.run_id,
+                turn_id=obs.turn_id, basis=obs.retry_basis,
+            ))
         if obs.finished_at is not None and obs.outcome in ("success", "failed"):
             calls = self.recent_tool_calls
             if len(calls) < TOOL_ACTIVITY_LIMIT or _completion_key(obs) > _completion_key(calls[0]):
@@ -190,39 +163,24 @@ class Timeline:
         self.overall.add(obs)
         if obs.outcome == "failed":
             self.failures.append(asdict(obs))
-        if replay:
-            return
-        self.record(
-            "window",
-            dict(
-                model=group[0],
-                effort=group[1],
-                tool=obs.tool_name,
-                **series.statistics(),
-            ),
-            key=obs.run_id + "/" + obs.tool_call_id,
-            stamp=obs.finished_at,
-            turn=obs.turn_id,
-        )
+        if not replay:
+            self.record(
+                "window", dict(model=group[0], effort=group[1], tool=obs.tool_name, **series.statistics()),
+                key=f"{obs.run_id}/{obs.tool_call_id}", stamp=obs.finished_at, turn=obs.turn_id,
+            )
 
-    def restore(self, rows):
+    def restore(self, rows) -> None:
         for kind, stamp, data in rows:
             self.version += 1
             if kind == "tool":
                 obs = observation_from_payload(data)
                 if obs.finished_at is None:
-                    # Interrupted after a committed start. Unknown is excluded from rates.
                     key = (obs.run_id, obs.tool_call_id)
                     if key not in self.finished and key not in self.interrupted:
                         self.interrupted[key] = obs
-                        self.overall.counts["unknown"] += 1
                         group = (obs.model_id, obs.reasoning_effort)
-                        self.series.setdefault(
-                            (*group, obs.tool_name), Series(self.window)
-                        ).counts["unknown"] += 1
-                        self.models.setdefault(group, Series(self.window)).counts[
-                            "unknown"
-                        ] += 1
+                        for s in (self.overall, self.series.setdefault((*group, obs.tool_name), Series(self.window)), self.models.setdefault(group, Series(self.window))):
+                            s.counts["unknown"] += 1
                 else:
                     self.completed(obs, replay=True)
             elif kind == "turn":
@@ -230,12 +188,10 @@ class Timeline:
             elif kind in ("resources", "git", "services", "profile"):
                 self.samples.append((stamp, kind, data))
 
-    def merge_live_events(self, events):
-        """Replay the small arrival batch against restored history before its first commit."""
+    def merge_live_events(self, events) -> None:
         for row in events:
             _, kind, _, stamp, _, data = row
             if kind in ("window", "incident"):
-                # Window rows are statistics already stored on the series.
                 continue
             if kind == "tool" and data["finished_at"] is not None:
                 self.completed(observation_from_payload(data))
@@ -243,19 +199,16 @@ class Timeline:
                 self.summaries.append(data)
             elif kind != "tool":
                 self.restore([(kind, stamp, data)])
-            self.pending.append(row)
+            self._enqueue_pending(row)
             self.version += 1
 
-    def sample(self, kind, data, turn):
+    def sample(self, kind, data, turn) -> None:
         stamp = time()
         self.record(kind, data, stamp=stamp, turn=turn)
         self.samples.append((stamp, kind, data))
 
 
-_INITIALIZED_TIMELINE_DBS: set[str] = set()
-
-
-def transact(path, batch, session=None, prune=False):
+def transact(path, batch, session=None, prune: bool = False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=2)
     try:
@@ -266,13 +219,9 @@ def transact(path, batch, session=None, prune=False):
             db.execute("PRAGMA journal_mode=WAL")
         with db:
             if needs_init:
-                db.execute("""CREATE TABLE IF NOT EXISTS timeline(
-                    session TEXT, kind TEXT, id TEXT, stamp REAL, turn TEXT, payload TEXT,
-                    PRIMARY KEY(session,kind,id))""")
+                db.execute("CREATE TABLE IF NOT EXISTS timeline(session TEXT, kind TEXT, id TEXT, stamp REAL, turn TEXT, payload TEXT, PRIMARY KEY(session,kind,id))")
                 db.execute("CREATE INDEX IF NOT EXISTS timeline_time ON timeline(stamp)")
-                db.execute(
-                    "CREATE INDEX IF NOT EXISTS timeline_session_time ON timeline(session,stamp)"
-                )
+                db.execute("CREATE INDEX IF NOT EXISTS timeline_session_time ON timeline(session,stamp)")
                 db.execute("PRAGMA user_version=1")
                 _INITIALIZED_TIMELINE_DBS.add(key)
             if batch:
@@ -282,21 +231,14 @@ def transact(path, batch, session=None, prune=False):
                     WHERE excluded.stamp >= timeline.stamp AND
                     (timeline.kind != 'tool' OR json_extract(timeline.payload,'$.finished_at') IS NULL OR
                      json_extract(excluded.payload,'$.finished_at') IS NOT NULL)""",
-                    [
-                        (s, k, i, t, u, json.dumps(d, ensure_ascii=False))
-                        for s, k, i, t, u, d in batch
-                    ],
+                    [(s, k, i, t, u, json.dumps(d, ensure_ascii=False)) for s, k, i, t, u, d in batch],
                 )
             if prune:
-                db.execute(
-                    "DELETE FROM timeline WHERE stamp < ?", (time() - 14 * 86400,)
-                )
-                db.execute("""DELETE FROM timeline WHERE rowid IN
-                    (SELECT rowid FROM timeline ORDER BY stamp DESC LIMIT -1 OFFSET 100000)""")
+                db.execute("DELETE FROM timeline WHERE stamp < ?", (time() - 14 * 86400,))
+                db.execute("DELETE FROM timeline WHERE rowid IN (SELECT rowid FROM timeline ORDER BY stamp DESC LIMIT -1 OFFSET 100000)")
         if session is not None:
             rows = db.execute(
-                """SELECT kind,stamp,payload FROM timeline WHERE session=?
-                    AND kind IN ('tool','incident','resources','services','git','turn','profile') ORDER BY stamp,rowid""",
+                "SELECT kind,stamp,payload FROM timeline WHERE session=? AND kind IN ('tool','incident','resources','services','git','turn','profile') ORDER BY stamp,rowid",
                 (session,),
             )
             restored = []
@@ -310,19 +252,18 @@ def transact(path, batch, session=None, prune=False):
         db.close()
 
 
-def restore_session(path, session, window):
+def restore_session(path, session, window) -> Timeline:
     state = Timeline(session, window)
     state.restore(transact(path, [], session))
     return state
 
 
-def timeline_window(path, session, kind, start, end, budget=None, *,
-                    tool_name=None, turn_id=None, event_type=None, limit=16):
-    """Read a bounded diagnostic window for the host-selected session."""
+def timeline_window(
+    path, session, kind, start, end, budget=None, *, tool_name=None, turn_id=None, event_type=None, limit=16,
+):
     with readonly_database(path, budget) as db:
         db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 256 * 1024)
-        query = "SELECT stamp,kind,payload FROM timeline WHERE session=? AND stamp BETWEEN ? AND ?"
-        args = [session, start, end]
+        query, args = "SELECT stamp,kind,payload FROM timeline WHERE session=? AND stamp BETWEEN ? AND ?", [session, start, end]
         if kind == "git":
             query += " AND kind='git'"
         elif event_type is not None:
@@ -340,14 +281,14 @@ def timeline_window(path, session, kind, start, end, budget=None, *,
             args.append(turn_id)
         rows = list(db.execute(query + " ORDER BY stamp DESC LIMIT ?", [*args, limit + 1]))
         records = []
-        for stamp, kind, data in rows[:limit]:
-            data = json.loads(data)
-            if kind == "turn":
-                data = {key: data[key] for key in ("turn", "run", "query", "outcome", "duration_ms") if key in data}
-            elif kind == "tool":
+        for stamp, row_kind, raw in rows[:limit]:
+            data = json.loads(raw)
+            if row_kind == "turn":
+                data = {k: data[k] for k in ("turn", "run", "query", "outcome", "duration_ms") if k in data}
+            elif row_kind == "tool":
                 data.pop("session_id", None)
                 data.pop("message_id", None)
                 if not data.pop("retry_basis", ""):
                     data.pop("retry_of", None)
-            records.append((stamp, kind, data))
+            records.append((stamp, row_kind, data))
         return {"records": records, "truncated": len(rows) > limit}

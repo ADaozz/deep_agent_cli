@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from agent.companion.config import SOURCE_READ_MAX_LINES
-from agent.companion.redaction import redact_diagnostic_text
+from agent.companion.config import SOURCE_READ_MAX_LINES, redact_diagnostic_text
 from agent.core.repo_search import (
     MAX_FILE,
     OUTPUT_CHARS,

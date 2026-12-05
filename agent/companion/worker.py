@@ -1,31 +1,32 @@
 """Private JSON-lines ReAct observer. stdout belongs exclusively to IPC."""
 
+from __future__ import annotations
+
 import asyncio
 import json
-from pathlib import Path
 import os
+from pathlib import Path
 import sys
 from typing import Annotated, Literal
 
 import httpx
-from openai import APIConnectionError, APITimeoutError
-
 from langchain_core.messages import SystemMessage
 from langchain_core.tools import tool
 from langgraph.errors import GraphRecursionError
 from langgraph.prebuilt import create_react_agent
+from openai import APIConnectionError, APITimeoutError
 from pydantic import Field
 
 from agent.companion.config import CompanionConfig
-from agent.prompts import read_prompt
 from agent.companion.session_inspector import diagnostic_error, format_inspect_response
 from agent.models.client import build_chat_model
 from agent.models.messages import StreamDeltaCallback, visible_text
 from agent.models.profile import ModelProfile
 from agent.models.stream_lifecycle import ModelStreamInterrupted
+from agent.prompts import read_prompt
 
 
-def _system_message(prompt, environment):
+def _system_message(prompt: str, environment: str) -> SystemMessage:
     return SystemMessage(content=f"{prompt}\n\n{environment}" if environment else prompt)
 
 
@@ -35,14 +36,14 @@ def create_chat(model, query, *, persona=None, instructions=None):
         term: Annotated[str, Field(description="Non-empty literal text to find, such as a function name or error fragment.")],
         directory: Annotated[str, Field(description="Workspace-relative directory. Empty starts at the workspace root.")] = "",
     ) -> str:
-        """Search readable workspace source for a literal, case-insensitive match. Returns at most 12 paths, line numbers, and excerpts. An empty result covers only the scanned range."""
+        """Search readable workspace source for a literal, case-insensitive match. Returns at most 12 paths, line numbers, and excerpts."""
         return await query("search", term=term, directory=directory)
 
     @tool
     async def read_workspace_file(
         path: Annotated[str, Field(description="Workspace-relative source path, usually taken from search or a file list.")],
         start: Annotated[int, Field(description="Starting line number, from 1. Defaults to the first line.")] = 1,
-        limit: Annotated[int | None, Field(description="Lines to read. Defaults to 50, limited by host configuration and the character budget.")] = None,
+        limit: Annotated[int | None, Field(description="Lines to read. Defaults to 50, limited by host configuration and character budget.")] = None,
     ) -> str:
         """Read a slice of an accessible source file, with path and line numbers. To continue, pass the returned next line as start."""
         return await query("read", path=path, start=start, limit=limit)
@@ -52,157 +53,92 @@ def create_chat(model, query, *, persona=None, instructions=None):
         term: Annotated[str, Field(description="Literal fragment of a file name or relative path. Empty lists scanned files.")] = "",
         directory: Annotated[str, Field(description="Workspace-relative directory. Empty starts at the workspace root.")] = "",
     ) -> str:
-        """List readable workspace source paths matching a literal fragment, case-insensitive, at most 12 relative paths. An empty result covers only the scanned range."""
+        """List readable workspace source paths matching a literal fragment, case-insensitive, at most 12 relative paths."""
         return await query("files", term=term, directory=directory)
 
     @tool
     async def session_evidence(
-        kind: Annotated[
-            Literal["statistics", "failures", "retries", "sequence", "timeline", "git", "turns"],
-            Field(description=(
-                "statistics: session and current-model tool counts; "
-                "failures: recent failures and category changes; retries: possible retries with matching arguments; "
-                "sequence: call order; timeline: historical events; git: historical Git samples; "
-                "turns: recent turn records (query, outcome, duration)."
-            )),
-        ],
-        start: Annotated[
-            float | None, Field(description="Start Unix timestamp in seconds. Used only by timeline and git.")
-        ] = None,
-        end: Annotated[
-            float | None, Field(description="End Unix timestamp in seconds. Used only by timeline and git. Defaults to now.")
-        ] = None,
-        tool_name: Annotated[str | None, Field(description="Filter by tool name. Git samples do not include tool calls.")] = None,
+        kind: Annotated[Literal["statistics", "failures", "retries", "sequence", "timeline", "git", "turns"], Field(description="statistics, failures, retries, sequence, timeline, git, or turns.")],
+        start: Annotated[float | None, Field(description="Start Unix timestamp in seconds (timeline/git only).")] = None,
+        end: Annotated[float | None, Field(description="End Unix timestamp in seconds (timeline/git only). Defaults to now.")] = None,
+        tool_name: Annotated[str | None, Field(description="Filter by tool name.")] = None,
         turn_id: Annotated[str | None, Field(description="Filter by a turn id returned in a previous result.")] = None,
         limit: Annotated[int | None, Field(description="Number of rows, from 1 to 20.")] = None,
-        event_type: Annotated[
-            Literal["tool", "turn", "run", "analysis", "git", "resources"] | None,
-            Field(description="timeline only. Filter by event type. Defaults to tool and turn. resources returns historical resource samples."),
-        ] = None,
+        event_type: Annotated[Literal["tool", "turn", "run", "analysis", "git", "resources"] | None, Field(description="timeline only. Filter by event type.")] = None,
     ) -> str:
-        """Read a bounded view of the current session. timeline and git cover at most the last 14 days, newest first. Other views ignore the time range."""
-        return await query(kind, start=start, end=end, tool_name=tool_name, turn_id=turn_id,
-                           event_type=event_type, limit=limit)
+        """Read a bounded view of the current session. timeline and git cover at most the last 14 days, newest first."""
+        return await query(kind, start=start, end=end, tool_name=tool_name, turn_id=turn_id, event_type=event_type, limit=limit)
 
     @tool
     async def inspect_current_session(
-        view: Annotated[
-            Literal["recent_tools", "tool_detail", "recent_messages"],
-            Field(description=(
-                "recent_tools lists recent tool results; "
-                "tool_detail shows arguments, output, and exit code for one tool_call_id; "
-                "recent_messages shows recent user and main-agent messages."
-            )),
-        ] = "recent_tools",
-        tool_call_id: Annotated[
-            str | None, Field(description="Tool call id required by tool_detail.")
-        ] = None,
-        limit: Annotated[
-            int, Field(description="Number of rows, from 1 to 20. Defaults to 10.")
-        ] = 10,
-        run_id: Annotated[
-            str | None, Field(description="Run id that distinguishes same-named calls in tool_detail.")
-        ] = None,
-        status: Annotated[
-            Literal["running", "waiting", "success", "failed", "cancelled", "unknown"] | None,
-            Field(description="Filter recent_tools by execution status."),
-        ] = None,
-        order: Annotated[
-            Literal["asc", "desc"], Field(description="Order recent calls by start time.")
-        ] = "asc",
+        view: Annotated[Literal["recent_tools", "tool_detail", "recent_messages"], Field(description="recent_tools, tool_detail, or recent_messages.")] = "recent_tools",
+        tool_call_id: Annotated[str | None, Field(description="Tool call id required by tool_detail.")] = None,
+        limit: Annotated[int, Field(description="Number of rows, from 1 to 20. Defaults to 10.")] = 10,
+        run_id: Annotated[str | None, Field(description="Run id that distinguishes same-named calls in tool_detail.")] = None,
+        status: Annotated[Literal["running", "waiting", "success", "failed", "cancelled", "unknown"] | None, Field(description="Filter recent_tools by execution status.")] = None,
+        order: Annotated[Literal["asc", "desc"], Field(description="Order recent calls by start time.")] = "asc",
     ) -> str:
-        """Read the main agent's current session. The host binds the session. Another session or database cannot be selected."""
+        """Read the main agent's current session (host-bound)."""
         return await query(
-            "inspect_current_session",
-            view=view,
-            tool_call_id=tool_call_id,
-            limit=min(max(int(limit or 10), 1), 20),
-            run_id=run_id,
-            status=status,
-            order=order,
+            "inspect_current_session", view=view, tool_call_id=tool_call_id,
+            limit=min(max(int(limit or 10), 1), 20), run_id=run_id, status=status, order=order,
         )
 
     defaults = CompanionConfig()
-    if persona is None:
-        persona = read_prompt(defaults.persona_prompt)
-    if instructions is None:
-        instructions = read_prompt(defaults.chat_prompt)
-    prompt = "\n\n".join((persona, instructions))
-    graph = create_react_agent(
-        model,
-        [
-            search_workspace_text,
-            read_workspace_file,
-            list_workspace_files,
-            session_evidence,
-            inspect_current_session,
-        ],
-    )
+    prompt = "\n\n".join((
+        read_prompt(defaults.persona_prompt) if persona is None else persona,
+        read_prompt(defaults.chat_prompt) if instructions is None else instructions,
+    ))
+    graph = create_react_agent(model, [search_workspace_text, read_workspace_file, list_workspace_files, session_evidence, inspect_current_session])
 
     async def respond(data, *, on_chunk=None):
         context = dict(data)
-        question = context.pop("question")
-        environment = context.pop("execute_environment", "")
-        content = (
-            f"当前会话资料（供参考）\n{json.dumps(context, ensure_ascii=False)}"
-            f"\n\n用户当前问题（question）\n{question}"
-        )
-        # create_react_agent burns ~2 steps per tool round; 20 often hits
-        # "Sorry, need more steps…" on inspect-heavy questions.
-        config = {"recursion_limit": 60}
+        question, environment = context.pop("question"), context.pop("execute_environment", "")
+        content = f"当前会话资料（供参考）\n{json.dumps(context, ensure_ascii=False)}\n\n用户当前问题（question）\n{question}"
+        config: dict = {"recursion_limit": 60}
         if on_chunk is not None:
             published = ""
 
-            def publish(text):
+            def _publish(text: str) -> None:
                 nonlocal published
-                text = text[:1600]
-                if text != published:
-                    published = text
-                    on_chunk(text)
+                if (trimmed := text[:1600]) != published:
+                    published = trimmed
+                    on_chunk(trimmed)
 
-            callback = StreamDeltaCallback(
-                lambda *_: None, on_assistant=publish,
-            )
-            callback.run_inline = True
-            config["callbacks"] = [callback]
-        result = await graph.ainvoke(
-            {"messages": [_system_message(prompt, environment), ("user", content)]}, config,
-        )
+            cb = StreamDeltaCallback(lambda *_: None, on_assistant=_publish)
+            cb.run_inline = True
+            config["callbacks"] = [cb]
+        result = await graph.ainvoke({"messages": [_system_message(prompt, environment), ("user", content)]}, config)
         return {"message": visible_text(result["messages"][-1])[:1600]}
 
     return respond
 
 
-async def serve(reader, send, *, build_chat, config):
-    async def receive():
-        line = await reader.readline()
-        if not line:
+async def serve(reader, send, *, build_chat, config: CompanionConfig) -> None:
+    async def _receive():
+        if not (line := await reader.readline()):
             return None
-        message = json.loads(line)
-        if not isinstance(message, dict):
+        msg = json.loads(line)
+        if not isinstance(msg, dict):
             raise ValueError("Expected a JSON object")
-        return message
+        return msg
 
-    lock = asyncio.Lock()
-    identity = {}
-    query_seq = 0
+    lock, identity, query_seq = asyncio.Lock(), {}, 0
 
-    async def query(kind, **args):
+    async def _query(kind, **args):
         nonlocal query_seq
-        # ReAct can issue tools in parallel; only one request reads from the pipe.
         async with lock:
             query_seq += 1
-            query_id = query_seq
+            qid = query_seq
             try:
                 async with asyncio.timeout(config.rpc_timeout_seconds + 0.5):
-                    send(dict(**identity, query=kind, args=args, query_id=query_id))
+                    send(dict(**identity, query=kind, args=args, query_id=qid))
                     while True:
-                        reply = await receive()
-                        if reply is None:
+                        if (reply := await _receive()) is None:
                             raise ConnectionError("Host disconnected")
-                        if reply.get("query_id") != query_id:
+                        if reply.get("query_id") != qid:
                             continue
-                        if any(reply.get(key) != value for key, value in identity.items()):
+                        if any(reply.get(k) != v for k, v in identity.items()):
                             return format_inspect_response(diagnostic_error("request_expired", "The active request changed."))
                         if not isinstance(reply.get("data"), str):
                             raise ValueError("Invalid query reply")
@@ -212,19 +148,13 @@ async def serve(reader, send, *, build_chat, config):
             except (OSError, ValueError):
                 return format_inspect_response(diagnostic_error("ipc_error", "Host query transport failed."))
 
-    chat = build_chat(query)
+    chat = build_chat(_query)
     send({"status": "ready"})
-    while (request := await receive()) is not None:
+    while (request := await _receive()) is not None:
         if "snapshot" not in request:
-            # A reply can arrive after its tool timed out.
             continue
         identity = {k: request[k] for k in ("session", "seq", "token")}
-        result = identity.copy()
-        snapshot = request["snapshot"]
-
-        def publish(text):
-            send(dict(**identity, partial=text))
-
+        result, snapshot = identity.copy(), request["snapshot"]
         timeout = asyncio.timeout(config.question_timeout_seconds)
         try:
             async with timeout:
@@ -232,33 +162,27 @@ async def serve(reader, send, *, build_chat, config):
                     result["status"] = "skipped"
                     send(result)
                     continue
-                response = await chat(snapshot, on_chunk=publish)
+                response = await chat(snapshot, on_chunk=lambda t: send(dict(**identity, partial=t)))
             result.update(response, status="ok")
         except (APITimeoutError, httpx.TimeoutException, TimeoutError):
             result["status"] = "request_timeout" if timeout.expired() else "model_timeout"
         except ModelStreamInterrupted as exc:
-            result["status"] = (
-                "model_timeout" if isinstance(exc.__cause__, (APITimeoutError, httpx.TimeoutException, TimeoutError))
-                else "model_connection_error"
-            )
+            result["status"] = "model_timeout" if isinstance(exc.__cause__, (APITimeoutError, httpx.TimeoutException, TimeoutError)) else "model_connection_error"
         except (APIConnectionError, httpx.TransportError):
             result["status"] = "model_connection_error"
         except GraphRecursionError:
             result["status"] = "recursion_limit"
-        except Exception:  # noqa: BLE001 - details can contain HTTP credentials
+        except Exception:  # noqa: BLE001
             result["status"] = "model_error"
         send(result)
 
 
-async def main():
-    key = os.environ.get("DEEPSEEK_API_KEY")
-    if not key:
+async def main() -> None:
+    if not (key := os.environ.get("DEEPSEEK_API_KEY")):
         print('{"status":"no key"}', flush=True)
         return
     defaults = CompanionConfig()
-    paths = tuple(map(Path, sys.argv[2:4])) or (
-        defaults.persona_prompt, defaults.chat_prompt,
-    )
+    paths = tuple(map(Path, sys.argv[2:4])) or (defaults.persona_prompt, defaults.chat_prompt)
     prompts = []
     for path in paths:
         try:
@@ -268,46 +192,23 @@ async def main():
             return
     persona, chat_instructions = prompts
     model = build_chat_model(
-        ModelProfile(
-            id="deepseek/deepseek-flash",
-            model="deepseek-flash",
-            api="chat_completions",
-            base_url="https://api.deepseek.com/v1",
-            api_key=key,
-            max_retries=0,
-        ),
-        streaming=True,
-        trust_env=os.environ.get("DEEP_AGENT_TRUST_ENV") == "1",
-        timeout=15,
+        ModelProfile(id="deepseek/deepseek-flash", model="deepseek-flash", api="chat_completions", base_url="https://api.deepseek.com/v1", api_key=key, max_retries=0),
+        streaming=True, trust_env=os.environ.get("DEEP_AGENT_TRUST_ENV") == "1", timeout=15,
     )
     try:
-        config = defaults if len(sys.argv) < 6 else CompanionConfig(
-            rpc_timeout_seconds=float(sys.argv[4]),
-            question_timeout_seconds=float(sys.argv[5]),
-        )
+        config = defaults if len(sys.argv) < 6 else CompanionConfig(rpc_timeout_seconds=float(sys.argv[4]), question_timeout_seconds=float(sys.argv[5]))
         loop = asyncio.get_running_loop()
         reader = asyncio.StreamReader(limit=4 * 1024 * 1024)
-        read_transport, _ = await loop.connect_read_pipe(
-            lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer,
-        )
-        write_transport, _ = await loop.connect_write_pipe(
-            asyncio.BaseProtocol, sys.stdout.buffer,
-        )
-
-        def send_ipc(message: dict) -> None:
-            write_transport.write(
-                (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
-            )
-
+        rt, _ = await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer)
+        wt, _ = await loop.connect_write_pipe(asyncio.BaseProtocol, sys.stdout.buffer)
         try:
             await serve(
-                reader, send_ipc,
-                build_chat=lambda query: create_chat(model, query, persona=persona, instructions=chat_instructions),
-                config=config,
+                reader, lambda m: wt.write((json.dumps(m, ensure_ascii=False) + "\n").encode("utf-8")),
+                build_chat=lambda q: create_chat(model, q, persona=persona, instructions=chat_instructions), config=config,
             )
         finally:
-            read_transport.close()
-            write_transport.close()
+            rt.close()
+            wt.close()
     finally:
         model.http_client.close()
         await model.http_async_client.aclose()

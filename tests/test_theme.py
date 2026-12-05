@@ -425,7 +425,7 @@ def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None
         render_queued_messages_unit,
     )
     from agent.companion.panel import Rows, build_panel
-    from agent.companion.theme import MUTED
+    from agent.companion.config import MUTED
 
     # Rows exception fallback uses dynamic muted palette instead of hardcoded constant.
     def boom(_w, _h):
@@ -503,3 +503,24 @@ def test_companion_fallback_and_direct_viewport_renderers_follow_theme() -> None
     assert [plain(line) for line in q_ansi.splitlines()] == [
         "".join(text for _, text in q_unit.get_line(i)) for i in range(q_unit.line_count)
     ]
+
+
+def test_theme_same_name_builtin_override_and_rich_negated_styles(tmp_path: Path) -> None:
+    from agent.cli.theme import to_rich_style
+
+    themes_dir = tmp_path / "themes"
+    themes_dir.mkdir()
+    (themes_dir / "tokyo-night.yaml").write_text(
+        "name: tokyo-night\nextends: tokyo-night\npalette:\n  accent: '#ff66aa'\n",
+        encoding="utf-8",
+    )
+    registry = ThemeRegistry(tmp_path)
+    assert not registry.warnings
+    overridden = registry.get("tokyo-night")
+    assert overridden is not None
+    assert overridden.palette.accent == "#ff66aa"
+    assert overridden.tokens.status_fg == "bold #ff66aa"
+
+    assert to_rich_style("bold nobold #ff0000") == "#ff0000"
+    assert to_rich_style("italic noitalic underline nounderline") == ""
+

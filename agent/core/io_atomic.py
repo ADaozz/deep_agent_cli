@@ -144,7 +144,7 @@ def read_private_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, f"Not a regular file: {target}")
         if max_bytes is not None and st.st_size > max_bytes:
-            raise ValueError(f"File exceeds {max_bytes} bytes: {target}")
+            raise ValueError(f"File exceeds {max_bytes}-byte limit: {target}")
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -153,7 +153,7 @@ def read_private_bytes(path: Path, *, max_bytes: int | None = None) -> bytes:
                 break
             total += len(chunk)
             if max_bytes is not None and total > max_bytes:
-                raise ValueError(f"File exceeds {max_bytes} bytes: {target}")
+                raise ValueError(f"File exceeds {max_bytes}-byte limit: {target}")
             chunks.append(chunk)
         return b"".join(chunks)
     finally:

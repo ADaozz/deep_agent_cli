@@ -1239,7 +1239,7 @@ def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) 
     import agent.cli.rendering as rendering
     import agent.cli.viewport as viewport
 
-    original_split = rendering.split_lines
+    original_split = viewport.split_lines
     split_calls: list[int] = []
 
     def counting_split(fragments):  # type: ignore[no-untyped-def]
@@ -1253,7 +1253,6 @@ def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) 
         render_calls.append(width)
         return original_render(renderable, width)
 
-    monkeypatch.setattr(rendering, "split_lines", counting_split)
     monkeypatch.setattr(viewport, "split_lines", counting_split)
     monkeypatch.setattr(rendering, "_render_unit", counting_render)
     state = CliState(

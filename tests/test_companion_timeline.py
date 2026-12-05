@@ -553,7 +553,7 @@ def test_tool_rates_survive_resume_without_local_incidents(tmp_path):
 
 
 def test_reply_text_keeps_model_speech_within_the_chat_cap():
-    from agent.companion.diagnosis import reply_text
+    from agent.companion.config import reply_text
 
     assert reply_text("No evidence.") == "No evidence."
     assert reply_text("先看依赖声明。") == "先看依赖声明。"

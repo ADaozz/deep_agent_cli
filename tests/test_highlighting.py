@@ -13,7 +13,7 @@ from agent.cli.highlighting import (
     parse_numbered_change,
     rebuild_diff_sides,
 )
-from agent.cli.vscode_dark_plus import VSCodeDarkPlusStyle
+from agent.cli.theme import VSCodeDarkPlusStyle
 from pygments.styles.monokai import MonokaiStyle
 
 
@@ -102,3 +102,59 @@ def test_unknown_line_still_lexes_its_body() -> None:
     styled = highlighter.style_body("add", 0, "def foo():")
     assert styled.plain == "def foo():"
     assert any(span.style and span.style.color for span in styled.spans)
+
+
+def test_diff_hunk_preserves_triple_dash_and_plus_content_lines() -> None:
+    from agent.cli.highlighting import iter_diff_lines
+
+    diff = """\
+--- a/doc.md
++++ b/doc.md
+@@ -1,3 +1,3 @@
+ title
+--- old frontmatter
++++ new frontmatter
+ body
+"""
+    entries = list(iter_diff_lines(diff))
+    assert entries == [
+        ("context", 1, 1, "title"),
+        ("delete", 2, 2, "-- old frontmatter"),
+        ("add", 3, 2, "++ new frontmatter"),
+        ("context", 3, 3, "body"),
+    ]
+    old, new, path = rebuild_diff_sides(diff)
+    assert path == "doc.md"
+    assert old[2] == "-- old frontmatter"
+    assert new[2] == "++ new frontmatter"
+
+
+def test_truncate_cells_preserves_combining_marks_and_duplicate_paste_labels() -> None:
+    from prompt_toolkit.document import Document
+    from prompt_toolkit.layout.processors import TransformationInput
+
+    from agent.cli.formatting import _truncate_cells
+    from agent.cli.pasted_content import PastedContentDraft
+    from agent.cli.widgets import _PastedContentProcessor
+
+    # Combining acute accent stays attached to 'e' (total kept width 2: 'a' + 'é', plus '…' = 3).
+    combined = "ae\u0301xy"
+    assert _truncate_cells(combined, 3) == "ae\u0301…"
+
+    draft = PastedContentDraft()
+    label = draft.display("x" * 600)
+    line = f"{label} and {label}"
+    proc = _PastedContentProcessor(draft)
+    ti = TransformationInput(
+        buffer_control=None,  # type: ignore[arg-type]
+        document=Document(line),
+        lineno=0,
+        source_to_display=lambda i: i,
+        fragments=[("", line)],
+        width=80,
+        height=1,
+    )
+    out = proc.apply_transformation(ti).fragments
+    highlighted = "".join(text for style, text in out if "pasted-content" in style)
+    assert highlighted == f"{label}{label}"
+

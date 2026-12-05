@@ -20,7 +20,7 @@ import pytest
 
 from agent.cli.app import CliApplication
 from agent.companion import STATES
-from agent.companion.theme import ACCENT
+from agent.companion.config import ACCENT
 from agent.companion.controller import Companion
 from agent.companion.monitor import Service, ServiceMonitor, _GpuSnapshot, format_bytes, format_rate, services, sparkline
 from agent.companion.pixel_icon import (
@@ -46,7 +46,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
     from prompt_toolkit.output.vt100 import Vt100_Output
 
     from agent.cli.gitinfo import GitSummary
-    from agent.companion.theme import MUTED
+    from agent.companion.config import MUTED
 
     class Clock(datetime):
         @classmethod
@@ -575,7 +575,7 @@ def test_chat_rows_render_markdown_like_main_transcript(tmp_path):
 
 def test_status_rows_render_as_muted_logs(tmp_path):
     from agent.companion.panel import ChatRows
-    from agent.companion.theme import MUTED
+    from agent.companion.config import MUTED
 
     c = companion(tmp_path, lambda: "session")
     c.log("服务已启动：demo（PID 1）", "Status")

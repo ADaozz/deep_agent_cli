@@ -347,7 +347,9 @@ class _InlineCompletionControl(UIControl):
         limit = self.effective_limit()
         if height is not None and height > 0:
             total = len(state.completions)
-            if total > height:
+            if height == 1:
+                limit = 1
+            elif total > height:
                 limit = min(limit, max(1, height - 1))
             else:
                 limit = min(limit, height)
@@ -358,6 +360,8 @@ class _InlineCompletionControl(UIControl):
             max_visible=limit,
             width=width,
         )
+        if height is not None and height > 0 and len(lines) > height:
+            lines = lines[:height]
         return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
 
     def mouse_handler(self, mouse_event):  # type: ignore[no-untyped-def]
@@ -506,11 +510,14 @@ class _PastedContentProcessor(Processor):
     def apply_transformation(self, transformation_input: TransformationInput) -> Transformation:
         fragments = transformation_input.fragments
         plain = "".join(fragment[1] for fragment in fragments)
-        ranges = [
-            (index, index + len(label))
-            for label in self._draft.labels
-            if (index := plain.find(label)) >= 0
-        ]
+        ranges: list[tuple[int, int]] = []
+        for label in self._draft.labels:
+            if not label:
+                continue
+            pos = 0
+            while (index := plain.find(label, pos)) >= 0:
+                ranges.append((index, index + len(label)))
+                pos = index + len(label)
         if not ranges:
             return Transformation(fragments)
         styled = []
@@ -584,10 +591,6 @@ class _TurnTranscriptWindow(_TranscriptWindow):
             self._viewport.record_unit_anchor(document, top)
         self.preview = []
         pinned = document.pinned_turn_at(top) if (pos.height > 1 and hasattr(document, "pinned_turn_at")) else None
-        if pinned is None and pos.height > 1 and not hasattr(document, "pinned_turn_at"):
-            index = document.turn_at(top)
-            if index >= 0 and top >= document.turns[index].end:
-                pinned = (document.turns[index].preview, len(document.turns) - 1 - index)
         if pinned is not None:
             summary, turns_before = pinned
             label = f"{turns_before} before" if turns_before else "current"

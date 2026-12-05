@@ -9,7 +9,7 @@ from prompt_toolkit.utils import get_cwidth
 
 from agent.cli.formatting import _fit_footer_parts, _truncate_cells
 from agent.cli.previews import format_mcp_display_name
-from agent.companion.theme import ACCENT, MUTED, TEXT
+from agent.companion.config import ACCENT, MUTED, TEXT
 
 
 ACTIVITY_HEIGHT = 9

@@ -131,45 +131,26 @@ class TranscriptNavigation(TextSelection):
 
     def jump_turn(self, delta: int) -> None:
         document = self._transcript_document()
-        if hasattr(document, "turn_count") and hasattr(document, "turn_info"):
-            total_turns = document.turn_count
-            if not total_turns:
-                return
-            current = document.turn_index_at(self.transcript_top())
-            if self.transcript_anchor is None:
-                if current < 0 or self.transcript_top() < document.turn_info(current)[2]:
-                    current = total_turns - 1
-                if self.jump_message_id != document.turn_info(total_turns - 1)[0]:
-                    self.jump_message_id = None
-            if self.jump_message_id is not None:
-                found = document.turn_index_by_id(self.jump_message_id)
-                if found is not None:
-                    current = found
-            target = current + delta
-            if 0 <= target < total_turns:
-                msg_id, start, _end = document.turn_info(target)
-                self.transcript_line_count = document.line_count
-                self.scroll_transcript_to(start)
-                self.jump_message_id = msg_id
-                if target < total_turns - 1:
-                    self.transcript_anchor = self.transcript_top()
+        total_turns = document.turn_count
+        if not total_turns:
             return
-        turns = document.turns
-        current = document.turn_at(self.transcript_top())
-        if not turns:
-            return
+        current = document.turn_index_at(self.transcript_top())
         if self.transcript_anchor is None:
-            if current < 0 or self.transcript_top() < turns[current].end:
-                current = len(turns) - 1
-            if self.jump_message_id != turns[-1].message_id:
+            if current < 0 or self.transcript_top() < document.turn_info(current)[2]:
+                current = total_turns - 1
+            if self.jump_message_id != document.turn_info(total_turns - 1)[0]:
                 self.jump_message_id = None
         if self.jump_message_id is not None:
-            current = next((i for i, turn in enumerate(turns) if turn.message_id == self.jump_message_id), current)
+            found = document.turn_index_by_id(self.jump_message_id)
+            if found is not None:
+                current = found
         target = current + delta
-        if 0 <= target < len(turns):
-            self.scroll_transcript_to(turns[target].start)
-            self.jump_message_id = turns[target].message_id
-            if target < len(turns) - 1:
+        if 0 <= target < total_turns:
+            msg_id, start, _end = document.turn_info(target)
+            self.transcript_line_count = document.line_count
+            self.scroll_transcript_to(start)
+            self.jump_message_id = msg_id
+            if target < total_turns - 1:
                 self.transcript_anchor = self.transcript_top()
 
     def follow_transcript(self) -> None:
