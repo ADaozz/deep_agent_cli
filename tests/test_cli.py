@@ -931,8 +931,9 @@ def test_status_metrics_are_compact_indented_and_grouped_by_model_effort():
             {"model": "qwen", "tps": 200.0},
         ]:
             app.state.apply(RunEvent(type="model_metrics", result=metrics))
+        from agent.cli.ui_context import format_model_metrics
         assert "TPS" not in "".join(value for _, value in app._status_text())
-        text = app._model_metrics_lines()
+        text = format_model_metrics(app.runner, app.state)
         assert text.startswith("deepseek-flash-low\n  5% low TPS: 75.0")
         assert "\ndeepseek-flash-high\n  5% low TPS: 20.0" in text
         assert "\nqwen\n  5% low TPS: 200.0" in text
@@ -952,8 +953,9 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
     runner = AgentRunner(model=scripted_model([]), backend=StateBackend())
     try:
         with create_pipe_input() as pipe:
+            from agent.cli.ui_context import format_tool_usage
             app = CliApplication(runner, input=pipe, output=DummyOutput())
-            assert app._tool_usage_lines() == "Tool usage: none yet"
+            assert format_tool_usage(app.state) == "Tool usage: none yet"
             app.state.load_model_metrics([
                 {"model": "deepseek-flash", "reasoning_effort": "low", "tool_calls": ["execute", "read"]},
                 {"model": "deepseek-flash", "reasoning_effort": "high", "tool_calls": ["execute", "mcp__docs__search"]},
@@ -961,7 +963,7 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
                  "tool_calls": ["read", "grep", "start_task", "read_task"]},
                 {"model": "glm-5.3", "tps": 10.0},
             ])
-            assert app._tool_usage_lines().splitlines() == [
+            assert format_tool_usage(app.state).splitlines() == [
                 "Tool usage",
                 "  Tool     deepseek-flash  qwen3.8-max",
                 "  execute               2            0",
@@ -969,7 +971,7 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
                 "  grep                  0            1",
             ]
             app.show_status_details()
-            assert app._tool_usage_lines() in app.state.blocks[-1].content
+            assert format_tool_usage(app.state) in app.state.blocks[-1].content
     finally:
         runner.close()
 
@@ -994,18 +996,19 @@ def test_status_metrics_restore_on_restart_switch_and_clear(tmp_path):
                          thread_id=first_id, settings=Settings())
     try:
         with create_pipe_input() as pipe:
+            from agent.cli.ui_context import format_model_metrics
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             assert app.state.model_metrics_history == reports
-            assert "  Average TPS: 15.0" in app._model_metrics_lines()
-            assert "  5% low TPS: 10.0" in app._model_metrics_lines()
+            assert "  Average TPS: 15.0" in format_model_metrics(app.runner, app.state)
+            assert "  5% low TPS: 10.0" in format_model_metrics(app.runner, app.state)
             asyncio.run(_clear(app, ""))
             assert app.state.model_metrics_history == reports
             app.sessions.apply_snapshot(runner.switch_session(second_id))
-            assert app._model_metrics_lines().startswith("qwen\n")
-            assert "  Average TPS: 200.0" in app._model_metrics_lines()
-            assert "deepseek" not in app._model_metrics_lines()
+            assert format_model_metrics(app.runner, app.state).startswith("qwen\n")
+            assert "  Average TPS: 200.0" in format_model_metrics(app.runner, app.state)
+            assert "deepseek" not in format_model_metrics(app.runner, app.state)
             app.sessions.apply_snapshot(runner.switch_session(first_id))
-            assert "  Average TPS: 15.0" in app._model_metrics_lines()
+            assert "  Average TPS: 15.0" in format_model_metrics(app.runner, app.state)
             app.sessions.new_session()
             assert app.state.model_metrics_history == []
     finally:

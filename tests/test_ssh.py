@@ -616,7 +616,7 @@ def test_companion_monitor_remote_transitions_avoid_false_stop_spam(tmp_path: Pa
 
 
 def test_ssh_ui_menu_add_remove_and_disconnect_modal(tmp_path: Path) -> None:
-    from agent.cli.ssh_ui import finish_ssh_interaction, handle_ssh_command
+    from agent.cli.ssh_ui import handle_ssh_command
     from agent.cli.view_state import DialogState
 
     secrets = SecretStore(tmp_path)
@@ -667,14 +667,14 @@ def test_ssh_ui_menu_add_remove_and_disconnect_modal(tmp_path: Path) -> None:
     asyncio.run(handle_ssh_command(app, "add"))
     assert app.dialogs.current is not None and app.dialogs.current.kind == "ssh_add_alias"
     app.dialogs.current.values["alias"] = "devbox"
-    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    app.dialogs.finish(cancelled=False)
     assert app.dialogs.current.kind == "ssh_add_target"
     app.dialogs.current.values["target"] = "neo@10.0.0.12:2222:/srv/repo"
-    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    app.dialogs.finish(cancelled=False)
     assert app.dialogs.current.kind == "ssh_add_options"
     app.dialogs.current.values["identity_file"] = ""
     app.dialogs.current.values["scope"] = "restricted"
-    finish_ssh_interaction(app, app.dialogs.current, cancelled=False)
+    app.dialogs.finish(cancelled=False)
     assert app.dialogs.current is None
 
     saved, _ = manager.store.load()

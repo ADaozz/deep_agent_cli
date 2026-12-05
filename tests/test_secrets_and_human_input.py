@@ -857,12 +857,11 @@ def test_f2_reopen_interrupt_clears_active_secret_dialog_and_buffer(tmp_path: Pa
             secret_dialog._secret_values["value"] = "super-sensitive-token"
             app.secret_buffer.text = "in-progress-typing"
 
-            # F2 reopens pending approval: old secret dialog values, secret_buffer, and _secret_draft must be wiped!
+            # F2 reopens pending approval: old secret dialog values and secret_buffer must be wiped!
             assert app.interaction_flow._reopen_pending_interaction() is True
             assert app.dialogs.current is not None and app.dialogs.current.kind == "approval"
             assert secret_dialog._secret_values == {}
             assert app.secret_buffer.text == ""
-            assert app._secret_draft == {}
 
     try:
         asyncio.run(scenario())

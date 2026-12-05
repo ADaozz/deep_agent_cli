@@ -823,7 +823,7 @@ def test_secret_storage_requires_confirmation_and_target_change_or_back_invalida
     tmp_path: Path,
 ) -> None:
     from agent.cli.interactions import resolve_secret_storage_policy
-    from agent.cli.secrets_ui import _open_secret_value_prompt, finish_secrets_interaction
+    from agent.cli.secrets_ui import _open_secret_value_prompt
     from agent.secrets.store import SecretMetadata, SecretStore
 
     # 1) Single storage policy resolver & no redundant _secret_policies dict.
@@ -908,14 +908,14 @@ def test_secret_storage_requires_confirmation_and_target_change_or_back_invalida
             assert "(SHARED_KEY ·" not in notice_text
             assert "(host)." in notice_text
             assert ctrl.accept_secret("updated_value_2") is True
-            finish_secrets_interaction(app, ctrl, cancelled=False)
+            app.dialogs.finish(cancelled=False)
             # First submit triggers overwrite confirmation; existing value stays untouched.
             assert app.dialogs.current is ctrl
             resolved = store.resolve_secret("SHARED_KEY", scope="host", session_id="shared-confirm-t")
             assert resolved is not None and resolved.value == "original_value_1"
             # Decline overwrite (default Cancel) keeps original value and wipes entered secret.
             assert ctrl.accept() is True
-            finish_secrets_interaction(app, ctrl, cancelled=False)
+            app.dialogs.finish(cancelled=False)
             assert app.dialogs.current is None
             resolved = store.resolve_secret("SHARED_KEY", scope="host", session_id="shared-confirm-t")
             assert resolved is not None and resolved.value == "original_value_1"
@@ -926,10 +926,10 @@ def test_secret_storage_requires_confirmation_and_target_change_or_back_invalida
             ctrl2 = app.dialogs.current
             assert ctrl2 is not None
             assert ctrl2.accept_secret("updated_value_3") is True
-            finish_secrets_interaction(app, ctrl2, cancelled=False)
+            app.dialogs.finish(cancelled=False)
             ctrl2.move(1)  # Overwrite
             assert ctrl2.accept() is True
-            finish_secrets_interaction(app, ctrl2, cancelled=False)
+            app.dialogs.finish(cancelled=False)
             resolved = store.resolve_secret("SHARED_KEY", scope="host", session_id="shared-confirm-t")
             assert resolved is not None and resolved.value == "updated_value_3"
             assert "updated_value_3" not in repr(ctrl2)

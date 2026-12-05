@@ -67,11 +67,11 @@ def resolve_secret_storage_policy(
     if fixed_storage is not None:
         return fixed_storage
     scope = str(field.get("secret_scope") or "sandbox").strip().lower()
+    if scope not in {"host", "sandbox"}:
+        raise ValueError(f"Unsupported secret_scope: {scope!r}")
     name = str(field.get("secret_name") or "").strip()
     if scope == "host":
-        if consumers and consumers.get(name):
-            return "persistent_confirm"
-        return "choose"
+        return "persistent_confirm" if (consumers and consumers.get(name)) else "choose"
     return "session"
 
 
@@ -787,109 +787,78 @@ class InteractionController:
         self.body_scroll = 0
         return True
 
-    def step_back(self) -> tuple[bool, str | None]:
-        """Move back one interaction step, clearing stale secrets and authorizations.
+    def _reset_step_state(self) -> None:
+        self.option_index = 0
+        self.body_scroll = 0
+        self.error = ""
 
-        Returns ``(moved, restore_text)`` where ``restore_text`` is non-None only
-        for plain-text fields that may be restored into the normal editor buffer.
-        """
+    def _clear_secret_field(self, field_id: str) -> None:
+        if field_id:
+            self._secret_values.pop(field_id, None)
+            self._secret_confirmed_storages.pop(field_id, None)
+
+    def step_back(self) -> tuple[bool, str | None]:
+        """Move back one interaction step, clearing stale secrets and authorizations."""
         if self.custom_entry:
             self.exit_custom_entry()
             return True, None
         field = self.current
         if _is_system_step(field, "secret_storage"):
-            target_id = str(field.get("target_field_id") or "")
             self.fields.pop(self.index)
             self.index = max(0, self.index - 1)
-            self.option_index = 0
-            self.body_scroll = 0
-            self.error = ""
-            if target_id:
-                self._secret_values.pop(target_id, None)
-                self._secret_confirmed_storages.pop(target_id, None)
+            self._reset_step_state()
+            self._clear_secret_field(str(field.get("target_field_id") or ""))
             self._invalidate_overwrite_confirmation()
             return True, None
         if _is_system_step(field, "confirm_overwrite"):
             self._invalidate_overwrite_confirmation()
             self.index = max(0, len(self.fields) - 1)
-            self.option_index = 0
-            self.body_scroll = 0
-            self.error = ""
-            if self.accepts_secret:
-                fid = str(self.current.get("id") or "")
-                self._secret_values.pop(fid, None)
-                self._secret_confirmed_storages.pop(fid, None)
-                return True, None
-            field_id = str(self.current.get("id") or "")
-            previous = self.values.get(field_id, "")
-            return True, previous if (self.accepts_text and isinstance(previous, str)) else None
-        if self.index > 0:
+            self._reset_step_state()
+        elif self.index > 0:
             self.index -= 1
-            self.option_index = 0
-            self.body_scroll = 0
-            self.error = ""
-            field_id = str(self.current.get("id") or "")
-            if self.accepts_secret:
-                # Never copy a previously entered secret back into any editable buffer.
-                self._secret_values.pop(field_id, None)
-                self._secret_confirmed_storages.pop(field_id, None)
-                self._invalidate_overwrite_confirmation()
-                return True, None
-            previous = self.values.get(field_id, "")
-            return True, previous if (self.accepts_text and isinstance(previous, str)) else None
-        return False, None
+            self._reset_step_state()
+        else:
+            return False, None
+        field_id = str(self.current.get("id") or "")
+        if self.accepts_secret:
+            self._clear_secret_field(field_id)
+            self._invalidate_overwrite_confirmation()
+            return True, None
+        previous = self.values.get(field_id, "")
+        return True, previous if (self.accepts_text and isinstance(previous, str)) else None
 
     def _build_storage_step(
-        self,
-        *,
-        field_id: str,
-        secret_name: str,
-        secret_scope: str,
-        policy: SecretStoragePolicy,
+        self, *, field_id: str, secret_name: str, secret_scope: str, policy: SecretStoragePolicy,
     ) -> dict[str, Any]:
         consumers = self._secret_consumers.get(secret_name, ())
+        base = {
+            "id": f"{_STORAGE_STEP_PREFIX}{field_id}",
+            _SYSTEM_STEP_TOKEN_KEY: _SYSTEM_STEP_TOKEN,
+            _SYSTEM_STEP_KIND_KEY: "secret_storage",
+            "type": "single_select", "target_field_id": field_id, "storage_policy": policy,
+            "secret_name": secret_name, "secret_scope": secret_scope, "consumers": consumers, "required": True,
+        }
         if policy == "persistent_confirm":
             consumer_text = ", ".join(consumers)
             return {
-                "id": f"{_STORAGE_STEP_PREFIX}{field_id}",
-                _SYSTEM_STEP_TOKEN_KEY: _SYSTEM_STEP_TOKEN,
-                _SYSTEM_STEP_KIND_KEY: "secret_storage",
-                "type": "single_select",
-                "target_field_id": field_id,
-                "storage_policy": policy,
-                "secret_name": secret_name,
-                "secret_scope": secret_scope,
-                "consumers": consumers,
+                **base,
                 "step_title": "Confirm encrypted storage",
                 "step_body": (
                     f"Store {secret_name} encrypted on this device for MCP ({consumer_text})?"
-                    if consumer_text
-                    else f"Store {secret_name} encrypted on this device for future sessions?"
+                    if consumer_text else f"Store {secret_name} encrypted on this device for future sessions?"
                 ),
-                "required": True,
                 "options": [
                     {"value": "cancel", "label": "Cancel", "description": ""},
                     {"value": "persistent", "label": "Store encrypted on this device", "description": ""},
                 ],
             }
         return {
-            "id": f"{_STORAGE_STEP_PREFIX}{field_id}",
-            _SYSTEM_STEP_TOKEN_KEY: _SYSTEM_STEP_TOKEN,
-            _SYSTEM_STEP_KIND_KEY: "secret_storage",
-            "type": "single_select",
-            "target_field_id": field_id,
-            "storage_policy": policy,
-            "secret_name": secret_name,
-            "secret_scope": secret_scope,
-            "consumers": consumers,
+            **base,
             "step_title": "Credential storage",
             "step_body": (
-                f"Choose how to store {secret_name} ({secret_scope}). "
-                "Global MCP requires encrypted storage on this device."
-                if secret_scope == "host"
-                else f"Choose how to store {secret_name} ({secret_scope})."
+                f"Choose how to store {secret_name} ({secret_scope}). Global MCP requires encrypted storage on this device."
+                if secret_scope == "host" else f"Choose how to store {secret_name} ({secret_scope})."
             ),
-            "required": True,
             "options": [
                 {"value": "session", "label": "This session only", "description": ""},
                 {"value": "persistent", "label": "Store encrypted on this device", "description": ""},

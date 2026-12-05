@@ -509,7 +509,7 @@ def apply_pending_runtime_config(runner: AgentRunner, handler: RunEventHandler |
 
         if sandbox_mode is not None:
             try:
-                apply_sandbox_mode(runner, sandbox_mode)
+                runner._apply_sandbox_mode(sandbox_mode)
                 applied_sandbox = sandbox_mode
             except Exception as exc:  # noqa: BLE001
                 failures.append(str(exc))

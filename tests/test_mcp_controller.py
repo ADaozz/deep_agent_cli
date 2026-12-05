@@ -1,5 +1,5 @@
 """MCP operation identity stays on MCPController, including forced restarts."""
-from agent.cli.mcp_controller import MCPController
+from agent.cli.mcp_ui import MCPController
 
 
 def test_only_the_current_operation_clears_busy() -> None:

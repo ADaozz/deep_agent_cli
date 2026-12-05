@@ -1541,7 +1541,7 @@ def test_process_stdin_sync_and_async_share_result_handling(monkeypatch) -> None
         app = CliApplication(runner, input=pipe, output=DummyOutput())
         handled: list[tuple[str, str]] = []
         monkeypatch.setattr(
-            app, "_handle_stdin_error",
+            app.process_stdin, "_handle_stdin_error",
             lambda exec_id, exc: handled.append((exec_id, str(exc))) or False,
         )
 
@@ -1549,10 +1549,10 @@ def test_process_stdin_sync_and_async_share_result_handling(monkeypatch) -> None
             raise OSError("ack failed")
 
         monkeypatch.setattr(runner.executions, "send_input", fail)
-        assert app._deliver_stdin_sync("exec-1", "pipe", "x", "write") is False
+        assert app.process_stdin.deliver_sync("exec-1", "pipe", "x", "write") is False
 
         async def dispatch() -> bool:
-            return await app._dispatch_stdin_item("exec-1", "pipe", "x", "write")
+            return await app.process_stdin._dispatch_item("exec-1", "pipe", "x", "write")
 
         assert asyncio.run(dispatch()) is False
         assert handled == [("exec-1", "ack failed"), ("exec-1", "ack failed")]

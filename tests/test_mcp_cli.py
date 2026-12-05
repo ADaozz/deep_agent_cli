@@ -13,8 +13,7 @@ from prompt_toolkit.document import Document
 from agent.cli.completion import SlashCompleter
 from agent.cli.commands import command_table
 from agent.cli.interactions import InteractionController
-from agent.cli.mcp_controller import MCPController
-from agent.cli.mcp_ui import finish_mcp_interaction, handle_mcp_command
+from agent.cli.mcp_ui import MCPController, handle_mcp_command
 from agent.cli.state import CliState
 from agent.mcp.manager import MCPManager
 from agent.runtime.runner import AgentRunner
@@ -59,7 +58,7 @@ def _advance(app: _App, text: str = "", *, option: int | None = None) -> None:
     if option is not None:
         interaction.option_index = option
     assert interaction.accept(text)
-    finish_mcp_interaction(app, interaction, cancelled=False)
+    app.dialogs.finish(cancelled=False)
 
 
 def test_existing_commands_stay_registered() -> None:
@@ -118,7 +117,7 @@ async def test_cancel_and_missing_remove_do_not_write(tmp_path: Path) -> None:
     app = _App(runner)
     try:
         await handle_mcp_command(app, "add")
-        finish_mcp_interaction(app, app.dialogs.current, cancelled=True)
+        app.dialogs.finish(cancelled=True)
         assert app.dialogs.current is None
         assert path.read_bytes() == before
         await handle_mcp_command(app, "remove missing")

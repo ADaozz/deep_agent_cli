@@ -207,11 +207,17 @@ def test_ctrl_d_edits_nonempty_input_and_exits_when_empty(cli: Harness) -> None:
     cli.app.dialogs.current = InteractionController.approval(_APPROVAL)
     cli.app.buffer.text = ""
     cli.press(("c-d",))
-    assert cli.app._exiting
-    assert cli.left == [True]
+    # D12: Ctrl+D must not silently exit while a modal interaction is open.
+    assert not cli.app._exiting
     assert cli.app.dialogs.current is not None
     assert cli.decisions == []
     assert cli.cancels == []
+
+    # Once idle with an empty buffer and no modal open, Ctrl+D exits cleanly.
+    cli.app.dialogs.current = None
+    cli.press(("c-d",))
+    assert cli.app._exiting
+    assert cli.left == [True]
 
 
 def test_slash_exit_uses_exit_entry(cli: Harness) -> None:
@@ -290,11 +296,14 @@ def test_escape_cancels_approval_without_a_review_page(cli: Harness) -> None:
 
 
 def test_escape_backs_out_of_a_picker_without_applying_it(cli: Harness) -> None:
-    cli.app.dialogs.current = InteractionController(
+    cli.app.dialogs.show_select(
+        "Resume session",
+        [{"value": "s1", "label": "Session 1"}],
         kind="resume",
-        title="Resume session",
+        field_id="session",
+        label="Session",
         question="Select a session",
-        fields=[],
+        on_finish=cli.app.sessions._on_resume_finish,
     )
     cli.press(("escape",))
     assert cli.app.dialogs.current is None

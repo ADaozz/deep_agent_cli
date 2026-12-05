@@ -282,23 +282,12 @@ class MCPManager:
             ]
         if not names:
             return MCPResult(True, False, "MCP catalog loaded.")
-        if len(names) == 1:
+        results: list[MCPResult] = []
+        for server_name in names:
             with self._lock:
                 if self._batch_is_stale(epoch):
                     return MCPResult(False, False, "MCP connection round was superseded.")
-            results = [self.test(names[0], expected_epoch=epoch)]
-            with self._lock:
-                if self._batch_is_stale(epoch):
-                    return MCPResult(False, False, "MCP connection round was superseded.")
-        else:
-            def _connect_one(server_name: str) -> MCPResult:
-                with self._lock:
-                    if self._batch_is_stale(epoch):
-                        return MCPResult(False, False, "MCP connection round was superseded.")
-                return self.test(server_name, expected_epoch=epoch)
-
-            with ThreadPoolExecutor(max_workers=min(8, len(names)), thread_name_prefix="mcp-connect") as pool:
-                results = list(pool.map(_connect_one, names))
+            results.append(self.test(server_name, expected_epoch=epoch))
             with self._lock:
                 if self._batch_is_stale(epoch):
                     return MCPResult(False, False, "MCP connection round was superseded.")

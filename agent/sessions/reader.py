@@ -69,3 +69,49 @@ def read_transcript(
         waiting_human=interrupt is not None and interrupt.kind is InterruptKind.WAITING_HUMAN,
     )
     return transcript, interrupt, truncated
+
+
+def read_readonly_transcript(
+    db_path: Any,
+    serde: Any,
+    graph: Any,
+    thread_id: str,
+    *,
+    budget: Any = None,
+    max_messages: int = 400,
+    include_thinking: bool = False,
+) -> tuple[list[Any], bool]:
+    """Read a session transcript via a private read-only SQLite connection without locking the live saver."""
+    import sqlite3
+    from pathlib import Path
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    if budget is not None:
+        budget.check()
+    path = Path(db_path)
+    if not path.is_file():
+        return [], False
+    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25)
+    try:
+        if budget is not None:
+            conn.set_progress_handler(budget.expired, 1000)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(writes)")}
+        if not columns:
+            return [], False
+        saver = SqliteSaver(conn, serde=serde)
+        saver.is_setup = True
+        saver._has_task_path = "task_path" in columns
+        blocks, _, truncated = read_transcript(
+            graph.copy({"checkpointer": saver}),
+            thread_id,
+            max_messages=max_messages,
+            include_thinking=include_thinking,
+        )
+        return blocks, truncated
+    except sqlite3.Error:
+        if budget is not None:
+            budget.check()
+        raise
+    finally:
+        conn.close()

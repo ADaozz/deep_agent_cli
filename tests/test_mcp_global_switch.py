@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage, ToolMessage
 from deepagents.backends import StateBackend
 
-from agent.cli.mcp_controller import MCPController
+from agent.cli.mcp_ui import MCPController
 from agent.cli.mcp_ui import handle_mcp_command
 from agent.cli.state import CliState
 from agent.mcp.adapter import LoadedServer

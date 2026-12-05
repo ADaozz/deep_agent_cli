@@ -1,10 +1,11 @@
-"""`/secrets` reuses InteractionController and the shared secret field — never displays plaintext."""
+"""`/secrets` management built on ModalHost — never displays plaintext."""
 
 from __future__ import annotations
 
 from typing import Any
 
 from agent.cli.interactions import InteractionController
+from agent.cli.modal_host import ModalResult
 from agent.secrets.store import (
     ManagedStorage,
     SecretExistsError,
@@ -13,7 +14,6 @@ from agent.secrets.store import (
     validate_secret_name,
     validate_secret_scope,
 )
-
 
 _USAGE = "Usage: /secrets, /secrets list, /secrets set [name], /secrets update [name], /secrets delete [name]"
 
@@ -24,16 +24,14 @@ def format_secrets_table(items: list[SecretMetadata]) -> str:
         return "No managed credentials stored for this session or persistently."
     lines = ["Name  Scope  Storage  Authorized consumers"]
     for item in items:
-        consumers = ", ".join(item.consumers) if item.consumers else "none"
-        lines.append(f"{item.name}  {item.scope}  {item.storage}  {consumers}")
+        lines.append(f"{item.name}  {item.scope}  {item.storage}  {', '.join(item.consumers) if item.consumers else 'none'}")
     return "\n".join(lines)
 
 
 async def handle_secrets_command(app: Any, arg: str) -> None:
     text = arg.strip()
     if not text or text == "list":
-        items = app.runner.secrets.list()
-        app.state.add_command_panel("/secrets", format_secrets_table(items))
+        app.state.add_command_panel("/secrets", format_secrets_table(app.runner.secrets.list()))
         return
     command, _, rest = text.partition(" ")
     rest = rest.strip()
@@ -45,7 +43,7 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
             app.set_status("Finish the current interaction before managing credentials")
             return
         if command == "update" and not rest:
-            _begin_pick_for_update(app)
+            _begin_pick(app, action="update")
             return
         if rest:
             try:
@@ -53,11 +51,7 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
             except ValueError as exc:
                 app.state.add_system(str(exc), error=True)
                 return
-            existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
-            if existing is not None:
-                _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
-                return
-            _begin_scope_prompt(app, name=name)
+            _continue_after_name(app, name)
             return
         _begin_name_prompt(app)
         return
@@ -69,7 +63,7 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
             app.set_status("Finish the current interaction before managing credentials")
             return
         if not rest:
-            _begin_pick_for_delete(app)
+            _begin_pick(app, action="delete")
             return
         try:
             name = validate_secret_name(rest)
@@ -85,299 +79,173 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
     app.state.add_system(_USAGE, error=True)
 
 
-def finish_secrets_interaction(
-    app: Any,
-    interaction: InteractionController,
-    *,
-    cancelled: bool,
-) -> None:
-    if cancelled:
-        interaction.clear_secrets()
-        app._clear_secret_buffer()
-        app.dialogs.current = None
-        app._secret_draft = {}
-        app.set_status("Credential action cancelled")
-        return
-
-    kind = interaction.kind
-    draft = dict(getattr(app, "_secret_draft", {}) or {})
-
-    if kind == "secret_name":
-        raw_name = str(interaction.values.get("name") or "").strip()
-        try:
-            name = validate_secret_name(raw_name)
-        except ValueError as exc:
-            interaction.error = str(exc)
-            app.dialogs.current = interaction
-            return
-        existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
-        if existing is not None:
-            _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
-            return
-        _begin_scope_prompt(app, name=name)
-        return
-
-    if kind == "secret_scope":
-        name = str(draft.get("name") or "")
-        try:
-            scope: SecretScope = validate_secret_scope(interaction.values.get("scope"))
-        except ValueError as exc:
-            interaction.error = str(exc)
-            return
-        _begin_storage_prompt(app, name=name, scope=scope)
-        return
-
-    if kind == "secret_storage":
-        name = str(draft.get("name") or "")
-        scope = validate_secret_scope(draft.get("scope") or "host")
-        raw_storage = str(interaction.values.get("storage") or "session")
-        storage: ManagedStorage = "persistent" if raw_storage == "persistent" else "session"
-        _open_secret_value_prompt(app, name=name, scope=scope, default_storage=storage)
-        return
-
-    if kind == "secret_pick_update":
-        name = str(interaction.values.get("name") or "")
-        if not name:
-            app.dialogs.current = None
-            return
-        existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
-        if existing is None:
-            app.dialogs.current = None
-            app.state.add_system(f"No managed credential named {name}.", error=True)
-            return
+def _continue_after_name(app: Any, name: str) -> None:
+    existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
+    if existing is not None:
         _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
-        return
+    else:
+        _begin_scope_prompt(app, name=name)
 
-    if kind == "secret_value":
-        name = str(draft.get("name") or "")
-        scope = validate_secret_scope(draft.get("scope") or "host")
-        status = interaction.prepare_secret_submission(app.runner.secrets.find_conflicts)
-        if status == "declined":
-            interaction.clear_secrets()
-            app._clear_secret_buffer()
-            app.dialogs.current = None
-            app._secret_draft = {}
-            app.set_status("Credential update cancelled")
+
+def _begin_name_prompt(app: Any) -> None:
+    def _validate(ctrl: InteractionController) -> str | None:
+        try:
+            validate_secret_name(str(ctrl.values.get("name") or "").strip())
+            return None
+        except ValueError as exc:
+            return str(exc)
+
+    def _on_finish(_ctrl: InteractionController, res: ModalResult[str]) -> None:
+        if not res.submitted:
+            app.set_status("Credential action cancelled")
             return
+        _continue_after_name(app, validate_secret_name(res.value or ""))
+
+    app.dialogs.show_prompt(
+        "Add or update credential",
+        kind="secret_name", source="secret_manage", field_id="name", label="Reference name",
+        question="Enter the credential reference name (e.g. GITHUB_TOKEN). Do not paste the secret value here.",
+        validator=_validate, on_finish=_on_finish, status="Waiting for input",
+    )
+
+
+def _begin_scope_prompt(app: Any, *, name: str) -> None:
+    def _on_finish(_ctrl: InteractionController, res: ModalResult[Any]) -> None:
+        if not res.submitted:
+            app.set_status("Credential action cancelled")
+            return
+        _begin_storage_prompt(app, name=name, scope=validate_secret_scope(res.value))
+
+    app.dialogs.show_select(
+        f"Scope for {name}",
+        [
+            {"value": "host", "label": "Host", "description": "Trusted host consumers (e.g. authorized MCP)"},
+            {"value": "sandbox", "label": "Sandbox", "description": "Authorized sandbox commands"},
+        ],
+        kind="secret_scope", source="secret_manage", field_id="scope", label="Scope",
+        question="Choose where this credential may be used.",
+        on_finish=_on_finish, status="Waiting for input",
+    )
+
+
+def _begin_storage_prompt(app: Any, *, name: str, scope: SecretScope) -> None:
+    question = (
+        f"Choose how to store {name} ({scope}). Global MCP requires encrypted storage on this device."
+        if scope == "host" else f"Choose how to store {name} ({scope})."
+    )
+
+    def _on_finish(_ctrl: InteractionController, res: ModalResult[Any]) -> None:
+        if not res.submitted:
+            app.set_status("Credential action cancelled")
+            return
+        storage: ManagedStorage = "persistent" if str(res.value or "") == "persistent" else "session"
+        _open_secret_value_prompt(app, name=name, scope=scope, default_storage=storage)
+
+    app.dialogs.show_select(
+        "Credential storage",
+        [
+            {"value": "session", "label": "This session only", "description": ""},
+            {"value": "persistent", "label": "Store encrypted on this device", "description": ""},
+        ],
+        kind="secret_storage", source="secret_manage", field_id="storage", label="Storage",
+        question=question, on_finish=_on_finish, status="Waiting for input",
+    )
+
+
+def _open_secret_value_prompt(
+    app: Any, *, name: str, scope: SecretScope, default_storage: ManagedStorage = "session",
+) -> None:
+    def _on_finish(ctrl: InteractionController, res: ModalResult[Any]) -> Any:
+        if not res.submitted:
+            app.set_status("Credential action cancelled")
+            return None
+        status = ctrl.prepare_secret_submission(app.runner.secrets.find_conflicts)
+        if status == "declined":
+            app.set_status("Credential update cancelled")
+            return None
         if status == "needs_overwrite":
             app.set_status("Credential exists · confirm overwrite", transient=False)
-            return
-        subs = interaction.secret_submissions()
-        submission = subs.get("value")
-        if submission is None or not name:
-            interaction.clear_secrets()
-            app._clear_secret_buffer()
-            app.dialogs.current = None
-            app._secret_draft = {}
-            return
+            return False
+        submission = ctrl.secret_submissions().get("value")
+        if submission is None:
+            return None
         try:
             meta = app.runner.secrets.set(
-                name,
-                submission.value,
-                scope=scope,
-                storage=submission.storage,
-                overwrite=submission.overwrite,
+                name, submission.value, scope=scope, storage=submission.storage, overwrite=submission.overwrite,
             )
         except (SecretExistsError, ValueError, OSError) as exc:
             app.state.add_system(f"Could not save credential {name}: {exc}", error=True)
         else:
             app.state.add_system(f"Saved credential {meta.name} ({meta.scope}, {meta.storage}).")
-        finally:
-            interaction.clear_secrets()
-            app._clear_secret_buffer()
-            app.dialogs.current = None
-            app._secret_draft = {}
-        return
+        return None
 
-    if kind == "secret_pick_delete":
-        name = str(interaction.values.get("name") or "")
-        existing = [item for item in app.runner.secrets.list() if item.name == name]
-        if not existing:
-            app.dialogs.current = None
-            app.state.add_system(f"No managed credential named {name}.", error=True)
-            return
-        _begin_delete_confirm(app, name, existing)
-        return
+    app.dialogs.show_secret(
+        "Credential required",
+        [{
+            "id": "value", "type": "secret", "label": name, "required": True,
+            "secret_name": name, "secret_scope": scope, "options": [],
+        }],
+        kind="secret_value", source="secret_manage", question="Enter the credential value.",
+        fixed_storages={"value": default_storage}, on_finish=_on_finish, status="Waiting for input",
+    )
 
-    if kind == "secret_delete_confirm":
-        decision = str(interaction.values.get("confirm") or "cancel")
-        name = str(draft.get("name") or "")
-        app.dialogs.current = None
-        app._secret_draft = {}
-        if decision != "delete" or not name:
-            app.set_status("Credential delete cancelled")
+
+def _begin_pick(app: Any, *, action: str) -> None:
+    items = app.runner.secrets.list()
+    if not items:
+        msg = "No managed credentials to update. Use /secrets set to add one." if action == "update" else "No managed credentials to delete."
+        app.state.add_system(msg)
+        return
+    seen: dict[str, SecretMetadata] = {}
+    for item in items:
+        seen.setdefault(item.name, item)
+
+    def _on_finish(_ctrl: InteractionController, res: ModalResult[Any]) -> None:
+        if not res.submitted:
+            app.set_status("Credential action cancelled")
             return
-        removed = app.runner.secrets.delete(name)
-        if removed:
-            app.state.add_system(f"Deleted credential {name}.")
+        name = str(res.value or "")
+        if not name:
+            return
+        if action == "update":
+            existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
+            if existing is None:
+                app.state.add_system(f"No managed credential named {name}.", error=True)
+            else:
+                _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
         else:
-            app.state.add_system(f"No managed credential named {name}.", error=True)
-        return
+            matches = [it for it in app.runner.secrets.list() if it.name == name]
+            if not matches:
+                app.state.add_system(f"No managed credential named {name}.", error=True)
+            else:
+                _begin_delete_confirm(app, name, matches)
 
-    interaction.clear_secrets()
-    app._clear_secret_buffer()
-    app.dialogs.current = None
-    app._secret_draft = {}
-
-
-def _begin_name_prompt(app: Any) -> None:
-    app._secret_draft = {}
-    app.dialogs.current = InteractionController(
-        kind="secret_name",
-        source="secret_manage",
-        title="Add or update credential",
-        question="Enter the credential reference name (e.g. GITHUB_TOKEN). Do not paste the secret value here.",
-        fields=[{"id": "name", "type": "text", "label": "Reference name", "required": True, "options": []}],
+    app.dialogs.show_select(
+        "Update credential" if action == "update" else "Delete credential",
+        [{"value": m.name, "label": m.name, "description": f"{m.scope} · {m.storage}"} for m in seen.values()],
+        kind=f"secret_pick_{action}", source="secret_manage", field_id="name", label="Credential",
+        question=f"Select a credential to {action}.", on_finish=_on_finish, status="Waiting for input",
     )
-    app.set_status("Waiting for input", transient=False)
-
-
-def _begin_scope_prompt(app: Any, *, name: str) -> None:
-    app._secret_draft = {"name": name}
-    app.dialogs.current = InteractionController(
-        kind="secret_scope",
-        source="secret_manage",
-        title=f"Scope for {name}",
-        question="Choose where this credential may be used.",
-        fields=[{
-            "id": "scope",
-            "type": "single_select",
-            "label": "Scope",
-            "required": True,
-            "options": [
-                {"value": "host", "label": "Host", "description": "Trusted host consumers (e.g. authorized MCP)"},
-                {"value": "sandbox", "label": "Sandbox", "description": "Authorized sandbox commands"},
-            ],
-        }],
-    )
-    app.set_status("Waiting for input", transient=False)
-
-
-def _begin_storage_prompt(app: Any, *, name: str, scope: SecretScope) -> None:
-    app._secret_draft = {"name": name, "scope": scope}
-    question = (
-        f"Choose how to store {name} ({scope}). Global MCP requires encrypted storage on this device."
-        if scope == "host"
-        else f"Choose how to store {name} ({scope})."
-    )
-    app.dialogs.current = InteractionController(
-        kind="secret_storage",
-        source="secret_manage",
-        title="Credential storage",
-        question=question,
-        fields=[{
-            "id": "storage",
-            "type": "single_select",
-            "label": "Storage",
-            "required": True,
-            "options": [
-                {"value": "session", "label": "This session only", "description": ""},
-                {"value": "persistent", "label": "Store encrypted on this device", "description": ""},
-            ],
-        }],
-    )
-    app.set_status("Waiting for input", transient=False)
-
-
-def _open_secret_value_prompt(
-    app: Any,
-    *,
-    name: str,
-    scope: SecretScope,
-    default_storage: ManagedStorage = "session",
-) -> None:
-    app._secret_draft = {"name": name, "scope": scope}
-    controller = InteractionController(
-        kind="secret_value",
-        source="secret_manage",
-        title="Credential required",
-        question="Enter the credential value.",
-        fields=[{
-            "id": "value",
-            "type": "secret",
-            "label": name,
-            "required": True,
-            "secret_name": name,
-            "secret_scope": scope,
-            "options": [],
-        }],
-        _secret_fixed_storages={"value": default_storage},
-    )
-    app.dialogs.current = controller
-    app.set_status("Waiting for input", transient=False)
-
-
-def _begin_pick_for_update(app: Any) -> None:
-    items = app.runner.secrets.list()
-    if not items:
-        app.state.add_system("No managed credentials to update. Use /secrets set to add one.")
-        return
-    seen: dict[str, SecretMetadata] = {}
-    for item in items:
-        seen.setdefault(item.name, item)
-    app.dialogs.current = InteractionController(
-        kind="secret_pick_update",
-        source="secret_manage",
-        title="Update credential",
-        question="Select a credential to update.",
-        fields=[{
-            "id": "name",
-            "type": "single_select",
-            "label": "Credential",
-            "required": True,
-            "options": [
-                {"value": meta.name, "label": meta.name, "description": f"{meta.scope} · {meta.storage}"}
-                for meta in seen.values()
-            ],
-        }],
-    )
-    app.set_status("Waiting for input", transient=False)
-
-
-def _begin_pick_for_delete(app: Any) -> None:
-    items = app.runner.secrets.list()
-    if not items:
-        app.state.add_system("No managed credentials to delete.")
-        return
-    seen: dict[str, SecretMetadata] = {}
-    for item in items:
-        seen.setdefault(item.name, item)
-    app.dialogs.current = InteractionController(
-        kind="secret_pick_delete",
-        source="secret_manage",
-        title="Delete credential",
-        question="Select a credential to delete.",
-        fields=[{
-            "id": "name",
-            "type": "single_select",
-            "label": "Credential",
-            "required": True,
-            "options": [
-                {"value": meta.name, "label": meta.name, "description": f"{meta.scope} · {meta.storage}"}
-                for meta in seen.values()
-            ],
-        }],
-    )
-    app.set_status("Waiting for input", transient=False)
 
 
 def _begin_delete_confirm(app: Any, name: str, items: list[SecretMetadata]) -> None:
-    app._secret_draft = {"name": name}
     detail = ", ".join(f"{item.scope}/{item.storage}" for item in items)
-    app.dialogs.current = InteractionController(
-        kind="secret_delete_confirm",
-        source="secret_manage",
-        title=f"Delete credential {name}?",
-        question=f"Remove {name} ({detail})? Active processes keep existing values until they exit.",
-        fields=[{
-            "id": "confirm",
-            "type": "single_select",
-            "label": "Delete",
-            "required": True,
-            "options": [
-                {"value": "cancel", "label": "Cancel", "description": "Keep credential"},
-                {"value": "delete", "label": "Delete", "description": f"Remove {name}"},
-            ],
-        }],
+
+    def _on_finish(_ctrl: InteractionController, res: ModalResult[bool]) -> None:
+        if not res.submitted or not res.value:
+            app.set_status("Credential delete cancelled" if res.submitted else "Credential action cancelled")
+            return
+        if app.runner.secrets.delete(name):
+            app.state.add_system(f"Deleted credential {name}.")
+        else:
+            app.state.add_system(f"No managed credential named {name}.", error=True)
+
+    app.dialogs.show_confirm(
+        f"Delete credential {name}?",
+        f"Remove {name} ({detail})? Active processes keep existing values until they exit.",
+        kind="secret_delete_confirm", source="secret_manage", label="Delete",
+        confirm_label="Delete", cancel_label="Cancel",
+        confirm_description=f"Remove {name}", cancel_description="Keep credential",
+        confirm_value="delete", cancel_value="cancel",
+        on_finish=_on_finish, status="Waiting for input",
     )
-    app.set_status("Waiting for input", transient=False)
