@@ -19,19 +19,19 @@ DeltaHandler = Callable[[str, str], None]
 
 
 def message_text(message: Any) -> str:
-    text = getattr(message, "text", None)
-    if isinstance(text, str) and text:
-        return text
-    content = getattr(message, "content", "")
+    content = getattr(message, "content", None)
     if isinstance(content, str):
         return content
-    parts: list[str] = []
-    for block in content if isinstance(content, list) else []:
-        if isinstance(block, dict) and block.get("type") == "text":
-            parts.append(str(block.get("text", "")))
-        elif isinstance(block, str):
-            parts.append(block)
-    return "".join(parts)
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                parts.append(str(block.get("text", "")))
+            elif isinstance(block, str):
+                parts.append(block)
+        return "".join(parts)
+    text = getattr(message, "text", None)
+    return text if isinstance(text, str) else ""
 
 
 def _without_partial_tag(text: str) -> str:
@@ -299,10 +299,26 @@ class _IncrementalThinkSplitter:
         return True, False
 
     def visible_text(self) -> str:
-        return "".join(self._vis)
+        vis = self._vis
+        n = len(vis)
+        if n == 0:
+            return ""
+        if n == 1:
+            return vis[0]
+        joined = "".join(vis)
+        vis[:] = [joined]
+        return joined
 
     def reasoning_text(self) -> str:
-        return "".join(self._rea)
+        rea = self._rea
+        n = len(rea)
+        if n == 0:
+            return ""
+        if n == 1:
+            return rea[0]
+        joined = "".join(rea)
+        rea[:] = [joined]
+        return joined
 
 
 class StreamDeltaCallback(BaseCallbackHandler):

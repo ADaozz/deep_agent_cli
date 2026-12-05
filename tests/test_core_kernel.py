@@ -137,10 +137,13 @@ def test_http_env_error_taxonomy_and_repo_hardlinks(tmp_path: Path):
     assert format_rate(0.0) == "0B/s"
     assert len(sparkline([0, 50, 100], width=4)) == 4
 
-    # Hardlinked regular files inside workspace must be readable and searchable.
+    # Hardlinks are rejected (prevents outside-workspace hardlink escape), regular files work.
     src = tmp_path / "a.py"
     src.write_text("def hello():\n    return 42\n", encoding="utf-8")
     os.link(src, tmp_path / "b.py")
+    (tmp_path / "c.py").write_text("def world():\n    return 7\n", encoding="utf-8")
     repo = SourceRepository(tmp_path)
-    assert "def hello()" in repo.read("b.py")
-    assert "b.py" in repo.search("b", paths_only=True)
+    assert repo.read("b.py") == "File unavailable."
+    assert "def world()" in repo.read("c.py")
+    assert "c.py" in repo.search("c", paths_only=True)
+    assert "b.py" not in repo.search("b", paths_only=True)

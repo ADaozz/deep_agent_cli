@@ -416,19 +416,32 @@ class TranscriptUnitMemo:
     view_revision: int = -1
     collapsed_cards: set[str] = field(default_factory=set)
     card_unit_indices: dict[str, set[int]] = field(default_factory=dict)
+    running_unit_indices: list[int] = field(default_factory=list)
+    last_spinner_tick: int | None = None
+    last_patched_indices: tuple[int, ...] | None = None
 
     def first_changed(self, blocks: list[Any]) -> int:
-        """Index of the first block that is new, mutated or still animating."""
+        """Index of the first structurally new or mutated block (excludes spinner-only ticks)."""
         limit = min(len(blocks), len(self.blocks))
+        prev_blocks = self.blocks
+        prev_revs = self.revisions
         for index in range(limit):
             block = blocks[index]
             if (
-                block is not self.blocks[index]
-                or getattr(block, "revision", 0) != self.revisions[index]
-                or (isinstance(block, ToolBlock) and block.status == "running")
+                block is not prev_blocks[index]
+                or getattr(block, "revision", 0) != prev_revs[index]
             ):
                 return index
         return limit
+
+
+def _unit_has_running(unit: RenderUnit[Any]) -> bool:
+    owner = unit.owner
+    if isinstance(owner, ToolBlock):
+        return owner.status == "running"
+    if isinstance(owner, tuple):
+        return any(isinstance(item, ToolBlock) and item.status == "running" for item in owner)
+    return False
 
 
 def _refresh_toggled_cards(
@@ -440,6 +453,7 @@ def _refresh_toggled_cards(
     limits: UiDisplayLimits,
     *,
     theme: TuiTheme,
+    patched_out: list[int] | None = None,
 ) -> int | None:
     """Rebuild only units whose card disclosure flipped; returns fallback index on boundary drift."""
     toggled = state.collapsed_cards ^ memo.collapsed_cards
@@ -461,6 +475,33 @@ def _refresh_toggled_cards(
         if next_idx != memo.ends[unit_idx]:
             return unit_idx
         memo.units[unit_idx] = new_unit
+        if patched_out is not None:
+            patched_out.append(unit_idx)
+    return None
+
+
+def _refresh_running_units(
+    memo: TranscriptUnitMemo,
+    blocks: list[Any],
+    state: CliState,
+    timezone: ZoneInfo,
+    limits: UiDisplayLimits,
+    *,
+    theme: TuiTheme,
+    patched_out: list[int],
+) -> int | None:
+    """In-place refresh of units with active running spinners without rebuilding trailing units."""
+    for unit_idx in memo.running_unit_indices:
+        start_idx = memo.ends[unit_idx - 1] if unit_idx else 0
+        previous = blocks[start_idx - 1] if start_idx else None
+        after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
+        new_unit, next_idx = _next_unit(
+            blocks, start_idx, blocks[start_idx], after_user, state, timezone, limits, theme=theme,
+        )
+        if next_idx != memo.ends[unit_idx]:
+            return unit_idx
+        memo.units[unit_idx] = new_unit
+        patched_out.append(unit_idx)
     return None
 
 
@@ -501,6 +542,7 @@ def transcript_units(
         state.tools_expanded, state.tasks_expanded, state.diffs_expanded, theme.key,
     )
     kept = 0
+    memo.last_patched_indices = None
     if memo.settings == settings:
         changed = memo.first_changed(blocks)
         cards_changed = (
@@ -508,14 +550,25 @@ def transcript_units(
             or memo.collapsed_cards != state.collapsed_cards
         )
         if changed == len(blocks) == len(memo.blocks) and memo.header is not None:
-            if not cards_changed:
-                return [memo.header, *memo.units]
-            fallback = _refresh_toggled_cards(
-                memo, blocks, len(memo.units), state, timezone, limits, theme=theme,
-            )
+            patched: list[int] = []
+            fallback: int | None = None
+            if cards_changed:
+                fallback = _refresh_toggled_cards(
+                    memo, blocks, len(memo.units), state, timezone, limits, theme=theme, patched_out=patched,
+                )
+            if fallback is None and memo.running_unit_indices:
+                current_tick = _spinner_tick()
+                if current_tick != memo.last_spinner_tick:
+                    fallback = _refresh_running_units(
+                        memo, blocks, state, timezone, limits, theme=theme, patched_out=patched,
+                    )
+                    if fallback is None:
+                        memo.last_spinner_tick = current_tick
             if fallback is None:
-                memo.collapsed_cards = set(state.collapsed_cards)
-                memo.view_revision = state.view_revision
+                if cards_changed:
+                    memo.collapsed_cards = set(state.collapsed_cards)
+                    memo.view_revision = state.view_revision
+                memo.last_patched_indices = tuple(dict.fromkeys(patched))
                 return [memo.header, *memo.units]
             kept = fallback
         else:
@@ -527,6 +580,21 @@ def transcript_units(
                 )
                 if fallback is not None:
                     kept = min(kept, fallback)
+            if memo.running_unit_indices and kept > 0:
+                current_tick = _spinner_tick()
+                if current_tick != memo.last_spinner_tick:
+                    for unit_idx in memo.running_unit_indices:
+                        if unit_idx < kept:
+                            start_idx = memo.ends[unit_idx - 1] if unit_idx else 0
+                            previous = blocks[start_idx - 1] if start_idx else None
+                            after_user = isinstance(previous, MessageBlock) and previous.kind == "user"
+                            new_unit, next_idx = _next_unit(
+                                blocks, start_idx, blocks[start_idx], after_user, state, timezone, limits, theme=theme,
+                            )
+                            if next_idx != memo.ends[unit_idx]:
+                                kept = min(kept, unit_idx)
+                                break
+                            memo.units[unit_idx] = new_unit
     else:
         memo.settings = settings
         memo.header = None
@@ -536,6 +604,7 @@ def transcript_units(
     units, ends = _units_from(blocks, start, state, timezone, limits, theme=theme)
     if kept == 0:
         memo.card_unit_indices.clear()
+        memo.running_unit_indices.clear()
     else:
         for idx in range(kept, len(memo.units)):
             target = memo.units[idx].click_target
@@ -545,17 +614,22 @@ def transcript_units(
                     slots.discard(idx)
                     if not slots:
                         del memo.card_unit_indices[target[1]]
+        memo.running_unit_indices = [idx for idx in memo.running_unit_indices if idx < kept]
     del memo.units[kept:], memo.ends[kept:]
     for offset, unit in enumerate(units):
+        slot = kept + offset
         target = unit.click_target
         if target is not None and target[0] == "card":
-            memo.card_unit_indices.setdefault(target[1], set()).add(kept + offset)
+            memo.card_unit_indices.setdefault(target[1], set()).add(slot)
+        if _unit_has_running(unit):
+            memo.running_unit_indices.append(slot)
     memo.units.extend(units)
     memo.ends.extend(ends)
     memo.blocks = blocks
     memo.revisions = [getattr(block, "revision", 0) for block in blocks]
     memo.collapsed_cards = set(state.collapsed_cards)
     memo.view_revision = state.view_revision
+    memo.last_spinner_tick = _spinner_tick() if memo.running_unit_indices else None
     return [memo.header, *memo.units]
 
 
@@ -760,6 +834,7 @@ def _tool_unit(
             block.revision, expanded, tasks_expanded, files_full, _live_tick(block),
             limits, after_user, theme.key, disclosure, body_hidden,
         ),
+        prepare_fingerprint=(block.revision, expanded, tasks_expanded, files_full, limits, theme.key),
         prepare=lambda: _prepare_tool_model(block, limits=limits, full=full, theme=theme),
         layout=lambda prepared, w: render_tool_preview(
             block, prepared[0], expanded=expanded, width=w, limits=limits,
@@ -782,9 +857,11 @@ def _explore_unit(
     del width
     members = tuple(blocks)
     tick = next((item for item in (_live_tick(block) for block in members) if item is not None), None)
+    revs = tuple(item.revision for item in members)
     return RenderUnit(
         key=("explore", id(members[0])),
-        fingerprint=(tuple(item.revision for item in members), tick, limits, after_user, theme.key, disclosure, body_hidden),
+        fingerprint=(revs, tick, limits, after_user, theme.key, disclosure, body_hidden),
+        prepare_fingerprint=(revs, limits, theme.key),
         prepare=lambda: [build_tool_preview(block, limits=limits) for block in members],
         layout=lambda previews, w: _explore_group(
             members, w, limits=limits, after_user=after_user, previews=previews, theme=theme,
@@ -859,12 +936,12 @@ def _file_mutation_group_unit(
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
+    revs = tuple(block.revision for block in members)
+    member_ids = tuple(id(block) for block in members)
     return RenderUnit(
         key=("file_mutation_group", id(members[0]), expanded, files_full),
-        fingerprint=tuple(block.revision for block in members) + (
-            tuple(id(block) for block in members), expanded, files_full, limits, after_user, theme.key,
-            disclosure, body_hidden,
-        ),
+        fingerprint=(revs, member_ids, expanded, files_full, limits, after_user, theme.key, disclosure, body_hidden),
+        prepare_fingerprint=(revs, member_ids, expanded, files_full, limits, theme.key),
         prepare=lambda: _prepare_file_mutation_group(
             members, expanded, limits=limits, files_full=files_full, theme=theme,
         ),
@@ -951,9 +1028,25 @@ class TranscriptRenderer:
         units = transcript_units(state, self._timezone, width, limits=self._limits, memo=memo, theme=self._theme)
         if not self._show_header:
             units = units[1:]
-        # Units before the first changed block are the same objects as last frame.
-        signature = tuple(units)
+        # Fast path: in-place patch of only toggled cards or ticking spinners (O(K log N)).
         document_entry = self._documents.get(mode)
+        if document_entry is not None and memo.last_patched_indices is not None:
+            prev_sig, document = document_entry
+            if len(prev_sig) == len(units) and document._virtual is not None:
+                if not memo.last_patched_indices:
+                    if not lazy:
+                        document.materialize_all()
+                    return document
+                offset = 1 if self._show_header else 0
+                doc_indices = tuple(idx + offset for idx in memo.last_patched_indices)
+                signature = tuple(units)
+                document._virtual.patch_units(doc_indices, signature)
+                self._documents[mode] = (signature, document)
+                if not lazy:
+                    document.materialize_all()
+                return document
+
+        signature = tuple(units)
         if document_entry is not None and len(document_entry[0]) == len(signature) and all(
             previous is current for previous, current in zip(document_entry[0], signature)
         ):
@@ -1340,18 +1433,34 @@ class _ThinkingDetails:
             for line in lines:
                 yield Text(line, style=self.body_style)
             return
-        rows = []
-        for line in lines:
-            rows.extend(Text(line, style=self.body_style).wrap(
-                console, max(1, options.max_width), overflow="fold",
-            ))
-        hidden = max(0, len(rows) - self.tail_lines)
+        max_w = max(1, options.max_width)
+        # Fast tail-window wrap: short ASCII lines wrap to exactly 1 row without Text allocation.
+        if len(lines) <= self.tail_lines * 2:
+            rows = []
+            for line in lines:
+                rows.extend(Text(line, style=self.body_style).wrap(console, max_w, overflow="fold"))
+            hidden = max(0, len(rows) - self.tail_lines)
+            tail_rows = rows[-self.tail_lines:]
+        else:
+            tail_start = max(0, len(lines) - self.tail_lines)
+            prefix_rows = 0
+            for line in lines[:tail_start]:
+                if len(line) <= max_w and line.isascii() and "\t" not in line:
+                    prefix_rows += 1
+                else:
+                    prefix_rows += max(1, len(Text(line).wrap(console, max_w, overflow="fold")))
+            tail_wrapped: list[Text] = []
+            for line in lines[tail_start:]:
+                tail_wrapped.extend(Text(line, style=self.body_style).wrap(console, max_w, overflow="fold"))
+            total_rows = prefix_rows + len(tail_wrapped)
+            hidden = max(0, total_rows - self.tail_lines)
+            tail_rows = tail_wrapped[-self.tail_lines:]
         if hidden:
             yield Text(
                 f"… {hidden} earlier thinking lines hidden · Ctrl+T to expand",
                 style=self.hint_style, no_wrap=True, overflow="ellipsis",
             )
-        for row in rows[-self.tail_lines:]:
+        for row in tail_rows:
             row.no_wrap = True
             row.overflow = "crop"
             yield row
@@ -2143,22 +2252,71 @@ def _failure_card(
     return Group(*body)
 
 
+def _wrapped_line_count(line: str, console: Console, inner_width: int) -> int:
+    """Exact wrapped row count matching Text.wrap(console, inner_width, overflow='fold') in O(1) for short ASCII."""
+    if not line:
+        return 1
+    if len(line) <= inner_width and line.isascii() and "\t" not in line:
+        return 1
+    return max(1, len(Text(line).wrap(console, inner_width, overflow="fold")))
+
+
 def _output_tail(
     lines: list[str], console: Console, width: int, *, expanded: bool, limit: int,
     indent: int = 4, style: str = "dim", earlier: bool = True,
     filename: str | None = None, language: str | None = None,
     theme: TuiTheme = DEFAULT_THEME, is_error: bool = False,
 ) -> list[Text]:
-    """Apply the output budget after terminal wrapping, preserving the full output."""
+    """Apply the output budget after terminal wrapping, preserving exact hidden counts in O(limit) highlight time."""
     active_code = _code_renderer_for(theme)
     use_syntax = language is not None or (
         filename is not None and active_code.syntax_for_path(filename) is not None
     )
-    if use_syntax and not is_error and style != "red":
+    syntax_active = use_syntax and not is_error and style != "red"
+    available = max(1, width - 2)
+    eff_indent = min(max(0, indent), available - 1)
+    inner_width = max(1, available - eff_indent)
+
+    # Collapsed fast path: only highlight & wrap the trailing window (last `limit` lines);
+    # count hidden prefix rows in O(1) per short ASCII line without Pygments or Text objects.
+    if not expanded and limit > 0 and len(lines) > limit:
+        tail_start = len(lines) - limit
+        prefix_rows = 0
+        for line in lines[:tail_start]:
+            prefix_rows += _wrapped_line_count(line, console, inner_width)
+        tail_source = lines[tail_start:]
+        if syntax_active:
+            # Include up to 24 context lines so multiline strings/comments lex identically.
+            ctx_start = max(0, tail_start - 24)
+            ctx_blob = "\n".join(lines[ctx_start:])
+            highlighted = active_code.render_code(ctx_blob, filename=filename, language=language)
+            styled_all = list(highlighted.split("\n"))
+            need = len(lines) - ctx_start
+            while len(styled_all) < need:
+                styled_all.append(Text())
+            styled_tail = styled_all[tail_start - ctx_start : need]
+            tail_rows: list[Text] = []
+            for styled in styled_tail:
+                row_text = Text(f"{' ' * indent}")
+                row_text.append_text(styled)
+                tail_rows.extend(_wrap_card_line(row_text, console, width, indent=indent, theme=theme))
+        else:
+            tail_rows = [
+                row for line in tail_source
+                for row in _wrap_card_line(Text(f"{' ' * indent}{line}", style=style), console, width, indent=indent, theme=theme)
+            ]
+        total_rows = prefix_rows + len(tail_rows)
+        hidden = total_rows - limit
+        notice = _wrap_card_line(
+            Text(f"{' ' * indent}{hidden_output_notice(hidden, earlier=earlier)}", style=style),
+            console, width, indent=indent, theme=theme,
+        )
+        return [*notice, *tail_rows[-limit:]]
+
+    if syntax_active:
         blob = "\n".join(lines)
         highlighted = active_code.render_code(blob, filename=filename, language=language)
         styled_lines = list(highlighted.split("\n"))
-        # Pad if split under-counts blank trailing lines.
         while len(styled_lines) < len(lines):
             styled_lines.append(Text())
         rows: list[Text] = []

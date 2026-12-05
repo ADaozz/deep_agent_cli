@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
 import fcntl
@@ -49,6 +51,7 @@ class AttachmentStore:
         self._lock_path = self.root / ".workspace.lock"
         self._runtime_lock: Any | None = None
         self._mutex = threading.RLock()
+        self._b64_cache: OrderedDict[str, tuple[tuple[int, int, int], str, str]] = OrderedDict()
 
     @classmethod
     def beside_database(cls, database: Path) -> "AttachmentStore":
@@ -101,6 +104,28 @@ class AttachmentStore:
         if hashlib.sha256(data).hexdigest() != ref.storage_key.split(".", 1)[0]:
             raise ValueError(f"Attachment checksum mismatch: {ref.filename}")
         return attachment
+
+    def read_base64(self, ref: ImageAttachmentRef) -> tuple[str, str]:
+        """Read and base64-encode an attachment with stat-validated LRU caching."""
+        path = self._path_for_key(ref.storage_key)
+        try:
+            st = path.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Attachment is missing: {ref.filename} ({ref.storage_key})") from exc
+        with self._mutex:
+            cached = self._b64_cache.get(ref.storage_key)
+            if cached is not None and cached[0] == sig and cached[2] == ref.mime_type and st.st_size == ref.size:
+                self._b64_cache.move_to_end(ref.storage_key)
+                return cached[1], cached[2]
+        attachment = self.read(ref)
+        encoded = base64.b64encode(attachment.data).decode("ascii")
+        with self._mutex:
+            self._b64_cache[ref.storage_key] = (sig, encoded, attachment.mime_type)
+            self._b64_cache.move_to_end(ref.storage_key)
+            while len(self._b64_cache) > 16:
+                self._b64_cache.popitem(last=False)
+        return encoded, attachment.mime_type
 
     def cleanup(
         self,

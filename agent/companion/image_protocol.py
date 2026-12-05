@@ -76,16 +76,20 @@ class GraphicsReplies:
         self.parser.flush()
 
 
-@lru_cache(maxsize=32)
-def kitty_upload(name, index, image_id):
+@lru_cache(maxsize=64)
+def _kitty_base64_chunks(name: str, index: int) -> tuple[str, ...]:
     png = (FRAMES / f"{name}-{index}.png").read_bytes()
     payload = base64.b64encode(png).decode("ascii")
-    chunks = []
-    for pos in range(0, len(payload), 4096):
-        header = f"a=t,t=d,f=100,i={image_id}," if pos == 0 else ""
-        more = int(pos + 4096 < len(payload))
-        chunks.append(f"{ESC}_G{header}m={more},q=2;{payload[pos:pos + 4096]}{ST}")
-    return "".join(chunks)
+    return tuple(payload[pos:pos + 4096] for pos in range(0, len(payload), 4096))
+
+
+def kitty_upload(name, index, image_id):
+    raw_chunks = _kitty_base64_chunks(name, index)
+    last = len(raw_chunks) - 1
+    return "".join(
+        f"{ESC}_G{f'a=t,t=d,f=100,i={image_id},' if pos == 0 else ''}m={int(pos < last)},q=2;{chunk}{ST}"
+        for pos, chunk in enumerate(raw_chunks)
+    )
 
 
 def kitty_delete(image_id, *, free):
@@ -100,6 +104,7 @@ def _repeat(match):
     return b"!" + str(len(match[0])).encode() + match[1]
 
 
+@lru_cache(maxsize=64)
 def sixel_frame(name, index, width, height):
     from PIL import Image
 

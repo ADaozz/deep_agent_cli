@@ -278,6 +278,7 @@ class RenderUnit(Generic[ModelT]):
     meta: Any = None
     click_target: tuple[str, str] | None = None
     click_first_row_only: bool = False
+    prepare_fingerprint: Any = None
 
 
 @dataclass(frozen=True)
@@ -364,7 +365,7 @@ class VirtualRenderer:
         self._post_render = post_render
         self._prepared: dict[Any, tuple[Any, Any, Any]] = {}
         self._rendered: dict[Any, tuple[Any, Any, RenderedUnit]] = {}
-        self._last_heights: dict[Any, tuple[Any, int]] = {}
+        self._last_heights: dict[Any, tuple[Any, Any, int]] = {}
         self._width = 0
 
     @property
@@ -375,8 +376,8 @@ class VirtualRenderer:
         """Switch active render width; returns True if width changed."""
         if width == self._width:
             return False
-        for key, (_, fingerprint, rendered) in self._rendered.items():
-            self._last_heights[key] = (fingerprint, rendered.line_count)
+        for key, (owner, fingerprint, rendered) in self._rendered.items():
+            self._last_heights[key] = (owner, fingerprint, rendered.line_count)
         self._rendered.clear()
         self._width = width
         return True
@@ -403,20 +404,21 @@ class VirtualRenderer:
 
     def estimated_height(self, unit: RenderUnit[Any]) -> int:
         cached = self._last_heights.get(unit.key)
-        if cached is not None and cached[0] == unit.fingerprint and cached[1] >= 1:
-            return cached[1]
+        if cached is not None and same_owner(cached[0], unit.owner) and cached[1] == unit.fingerprint and cached[2] >= 1:
+            return cached[2]
         return max(1, int(unit.estimated_lines))
 
     def _get_prepared(self, unit: RenderUnit[Any]) -> Any:
+        prep_fp = unit.prepare_fingerprint if unit.prepare_fingerprint is not None else unit.fingerprint
         entry = self._prepared.get(unit.key)
         if (
             entry is not None
             and same_owner(entry[0], unit.owner)
-            and entry[1] == unit.fingerprint
+            and entry[1] == prep_fp
         ):
             return entry[2]
         model = unit.prepare()
-        self._prepared[unit.key] = (unit.owner, unit.fingerprint, model)
+        self._prepared[unit.key] = (unit.owner, prep_fp, model)
         return model
 
     def materialize(self, unit: RenderUnit[Any], width: int) -> RenderedUnit:
@@ -431,7 +433,7 @@ class VirtualRenderer:
             self._post_render(unit, rendered)
         if width == self._width:
             self._rendered[unit.key] = (unit.owner, unit.fingerprint, rendered)
-        self._last_heights[unit.key] = (unit.fingerprint, rendered.line_count)
+        self._last_heights[unit.key] = (unit.owner, unit.fingerprint, rendered.line_count)
         return rendered
 
     def build_document(
@@ -469,7 +471,7 @@ class VirtualDocument:
         renderer: VirtualRenderer,
         width: int,
     ) -> None:
-        self._units = units
+        self._units = list(units)
         self._renderer = renderer
         self.width = width
         n = len(units)
@@ -668,22 +670,64 @@ class VirtualDocument:
         offset = min(max(0, unit_anchor.line_offset), max(0, self._heights[index] - 1))
         return self.unit_start(index) + offset
 
+    def patch_units(self, indices: Sequence[int], units: Sequence[RenderUnit[Any]]) -> None:
+        """Update specific unit slots in O(K log N) without rebuilding the Fenwick tree."""
+        changed = False
+        for idx in indices:
+            new_unit = units[idx]
+            old_unit = self._units[idx]
+            if new_unit is old_unit:
+                continue
+            self._units[idx] = new_unit
+            if old_unit.key != new_unit.key:
+                self._key_to_index = None
+            was_mat = self._materialized[idx] is not None
+            cached = self._renderer.cached_rendered(new_unit)
+            if cached is not None:
+                self._materialized[idx] = cached
+                if not was_mat:
+                    self._unmaterialized -= 1
+                new_height = cached.line_count
+            else:
+                self._materialized[idx] = None
+                if was_mat:
+                    self._unmaterialized += 1
+                new_height = self._renderer.estimated_height(new_unit)
+            old_height = self._heights[idx]
+            delta = new_height - old_height
+            if delta:
+                self._heights[idx] = new_height
+                self._bit.add(idx, delta)
+                self._line_count += delta
+            changed = True
+        if changed:
+            self.version += 1
+
     def get_line(self, index: int) -> StyleAndTextTuples:
         if index < 0 or index >= self._line_count:
             raise IndexError(index)
-        unit_index = self._bit.find_index(index)
-        rendered = self._materialized[unit_index]
-        if rendered is None:
-            self.materialize_unit(unit_index)
+        while True:
+            if index >= self._line_count:
+                return []
+            unit_index = self._bit.find_index(index)
             rendered = self._materialized[unit_index]
-            assert rendered is not None
-        start = self._bit.prefix_sum(unit_index)
-        local = index - start
-        if local < 0:
-            local = 0
-        elif local >= rendered.line_count:
-            local = rendered.line_count - 1
-        return rendered.get_line(local)
+            if rendered is None:
+                self.materialize_unit(unit_index)
+                rendered = self._materialized[unit_index]
+                assert rendered is not None
+                if index >= self._line_count:
+                    return []
+                start = self._bit.prefix_sum(unit_index)
+                if index < start or index >= start + rendered.line_count:
+                    continue
+                return rendered.get_line(index - start)
+            start = self._bit.prefix_sum(unit_index)
+            local = index - start
+            if local < 0:
+                local = 0
+            elif local >= rendered.line_count:
+                local = rendered.line_count - 1
+            return rendered.get_line(local)
 
     def materialized_units(self) -> tuple[RenderedUnit, ...]:
         self.materialize_all()

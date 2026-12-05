@@ -206,6 +206,10 @@ class _InteractionControl(_ScrollableTextControl):
         self._render_cache: tuple[tuple[Any, ...], list[Any], int] | None = None
         super().__init__(*args, **kwargs)
 
+    def preferred_width(self, max_available_width: int) -> int | None:
+        # Layout always assigns full pane width; bypass FormattedTextControl's ANSI text() scan.
+        return None
+
     def create_content(self, width: int, height: int | None = None) -> UIContent:
         controller = self._controller()
         if controller is None:
@@ -327,6 +331,10 @@ class _InlineCompletionControl(UIControl):
         limit = min(total, self.effective_limit())
         rows = limit + (1 if total > limit else 0)
         return min(max_available_height, rows)
+
+    def preferred_width(self, max_available_width: int) -> int | None:
+        # Layout always assigns full pane width; bypass FormattedTextControl's ANSI text() scan.
+        return None
 
     def create_content(self, width: int, height: int | None = None) -> UIContent:
         state = self._buffer.complete_state

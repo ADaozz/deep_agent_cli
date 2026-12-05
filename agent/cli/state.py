@@ -147,6 +147,34 @@ class CliState:
     subagent_nodes: dict[str, SubagentNode] = field(default_factory=dict)
     # Active session thread_id; guards against background execution deltas from other sessions.
     session_id: str = ""
+    _tool_index: dict[str, ToolBlock] = field(default_factory=dict, repr=False, compare=False)
+    _exec_index: dict[str, ToolBlock] = field(default_factory=dict, repr=False, compare=False)
+    _index_sig: tuple[int, int] = field(default=(0, 0), repr=False, compare=False)
+
+    def _sync_tool_index(self) -> None:
+        sig = (id(self.blocks), len(self.blocks))
+        if self._index_sig == sig:
+            return
+        self._tool_index.clear()
+        self._exec_index.clear()
+        for block in self.blocks:
+            if isinstance(block, ToolBlock):
+                if block.tool_call_id:
+                    self._tool_index[block.tool_call_id] = block
+                if block.name == "execute" and isinstance(block.artifact, dict):
+                    eid = str(block.artifact.get("execution_id") or "")
+                    if eid:
+                        self._exec_index[eid] = block
+        self._index_sig = sig
+
+    def _index_tool(self, block: ToolBlock) -> None:
+        if block.tool_call_id:
+            self._tool_index[block.tool_call_id] = block
+        if block.name == "execute" and isinstance(block.artifact, dict):
+            eid = str(block.artifact.get("execution_id") or "")
+            if eid:
+                self._exec_index[eid] = block
+        self._index_sig = (id(self.blocks), len(self.blocks))
 
     @property
     def subagent_count(self) -> int:
@@ -204,6 +232,9 @@ class CliState:
 
     def clear(self, *, preserve_model_metrics: bool = False) -> None:
         self.blocks.clear()
+        self._tool_index.clear()
+        self._exec_index.clear()
+        self._index_sig = (id(self.blocks), 0)
         self.active_block = None
         self.pending_user_ids.clear()
         self.usage.clear()
@@ -244,7 +275,7 @@ class CliState:
                     kind="assistant", content=item.content, thinking=item.thinking,
                 ))
             elif item.kind == "tool":
-                self.blocks.append(ToolBlock(
+                tool = ToolBlock(
                     tool_call_id=item.tool_call_id,
                     name=item.name or "tool",
                     arguments=item.arguments or {},
@@ -256,7 +287,9 @@ class CliState:
                     status=item.status or ("error" if item.is_error else "completed"),
                     is_error=item.is_error,
                     exit_code=item.exit_code,
-                ))
+                )
+                self.blocks.append(tool)
+                self._index_tool(tool)
 
     def apply(self, event: RunEvent) -> None:
         if event.type == "subagents_changed":
@@ -300,22 +333,20 @@ class CliState:
                 return
             tool = self._tool_by_id(event.tool_call_id)
             if tool is None:
-                self.blocks.append(ToolBlock(
+                tool = ToolBlock(
                     tool_call_id=event.tool_call_id,
                     name=event.name,
                     arguments=event.arguments,
-                ))
+                )
+                self.blocks.append(tool)
+                self._index_tool(tool)
             elif tool.status not in {"completed", "error"}:
                 touch(tool)
                 tool.name = event.name or tool.name
                 tool.arguments = event.arguments or tool.arguments
                 tool.status = "running"
-            if tool is not None and is_task_tool(tool.name):
+            if is_task_tool(tool.name):
                 self._paint_task_card(tool)
-            elif is_task_tool(event.name):
-                created = self._tool_by_id(event.tool_call_id)
-                if created is not None:
-                    self._paint_task_card(created)
             self.active_block = None
         elif event.type == "tool_output_delta":
             if event.name == "write_stdin":
@@ -357,6 +388,7 @@ class CliState:
             if tool is None:
                 tool = ToolBlock(event.tool_call_id, event.name, {})
                 self.blocks.append(tool)
+                self._index_tool(tool)
             touch(tool)
             if is_background_launch(tool.name, tool.arguments):
                 # A running launch leaves the card open. The task's own event ends it.
@@ -399,6 +431,7 @@ class CliState:
                         event_is_error=event.is_error,
                     ),
                 )
+                self._index_tool(tool)
                 return
             if completed_artifact is not None:
                 tool.artifact = completed_artifact
@@ -729,6 +762,14 @@ class CliState:
                 if not execution_id or not existing_id or existing_id == execution_id:
                     return found
         if execution_id:
+            self._sync_tool_index()
+            indexed = self._exec_index.get(execution_id)
+            if (
+                indexed is not None
+                and isinstance(indexed.artifact, dict)
+                and str(indexed.artifact.get("execution_id") or "") == execution_id
+            ):
+                return indexed
             for block in reversed(self.blocks):
                 if (
                     isinstance(block, ToolBlock)
@@ -736,6 +777,7 @@ class CliState:
                     and isinstance(block.artifact, dict)
                     and str(block.artifact.get("execution_id") or "") == execution_id
                 ):
+                    self._exec_index[execution_id] = block
                     return block
         if not tool_call_id and not execution_id:
             return self._running_tool()
@@ -744,17 +786,19 @@ class CliState:
     def _tool(self, tool_call_id: str) -> ToolBlock | None:
         if not tool_call_id:
             return self._running_tool()
-        for block in reversed(self.blocks):
-            if isinstance(block, ToolBlock) and block.tool_call_id == tool_call_id:
-                return block
-        return None
+        return self._tool_by_id(tool_call_id)
 
     def _tool_by_id(self, tool_call_id: str) -> ToolBlock | None:
         """Exact identity lookup; never falls back to an unrelated running tool."""
         if not tool_call_id:
             return None
+        self._sync_tool_index()
+        indexed = self._tool_index.get(tool_call_id)
+        if indexed is not None and indexed.tool_call_id == tool_call_id:
+            return indexed
         for block in reversed(self.blocks):
             if isinstance(block, ToolBlock) and block.tool_call_id == tool_call_id:
+                self._tool_index[tool_call_id] = block
                 return block
         return None
 

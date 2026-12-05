@@ -175,12 +175,15 @@ def materialize_attachment_refs(input_: Any, store: ImageReader | None) -> Any:
                 blocks.append(create_text_block(content))
         elif isinstance(content, list):
             blocks.extend(content)
+        read_b64 = getattr(store, "read_base64", None)
         for ref in refs:
-            attachment = store.read(ref)
-            blocks.append(create_image_block(
-                base64=base64.b64encode(attachment.data).decode("ascii"),
-                mime_type=attachment.mime_type,
-            ))
+            if callable(read_b64):
+                b64, mime_type = read_b64(ref)
+            else:
+                attachment = store.read(ref)
+                b64 = base64.b64encode(attachment.data).decode("ascii")
+                mime_type = attachment.mime_type
+            blocks.append(create_image_block(base64=b64, mime_type=mime_type))
         additional = dict(message.additional_kwargs)
         additional.pop(ATTACHMENT_META_KEY, None)
         messages.append(message.model_copy(update={
@@ -293,6 +296,8 @@ class ProtocolChatOpenAI(ChatOpenAI):
     blocked read. Non-streaming ``_generate`` keeps the synchronous client.
     """
     _attachment_store: ImageReader | None = PrivateAttr(default=None)
+    _no_retry_stream_model: Any = PrivateAttr(default=None)
+    _no_retry_stream_root_id: int = PrivateAttr(default=0)
     materializes_attachment_refs: ClassVar[bool] = True
     supports_stream_cancellation: ClassVar[bool] = True
 
@@ -361,11 +366,17 @@ class ProtocolChatOpenAI(ChatOpenAI):
             root = root._target
         request_model = self
         if isinstance(root, openai.AsyncOpenAI):
-            sdk = root.with_options(max_retries=0)
-            request_model = self.model_copy(update={
-                "root_async_client": _ResponsesClient(sdk) if isinstance(self.root_async_client, _ResponsesClient) else sdk,
-                "async_client": sdk.chat.completions,
-            })
+            root_id = id(self.root_async_client)
+            if self._no_retry_stream_model is not None and self._no_retry_stream_root_id == root_id:
+                request_model = self._no_retry_stream_model
+            else:
+                sdk = root.with_options(max_retries=0)
+                request_model = self.model_copy(update={
+                    "root_async_client": _ResponsesClient(sdk) if isinstance(self.root_async_client, _ResponsesClient) else sdk,
+                    "async_client": sdk.chat.completions,
+                })
+                self._no_retry_stream_model = request_model
+                self._no_retry_stream_root_id = root_id
         client = getattr(request_model.root_async_client, "_client", None)
         if isinstance(client, httpx.AsyncClient):
             with _HOOKS_LOCK:

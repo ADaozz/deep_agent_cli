@@ -9,6 +9,7 @@ seamlessly with the active theme background.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 
 ICON_WIDTH = 24
@@ -147,15 +148,14 @@ def _cell_style_and_char(top: str | None, bottom: str | None, bg: str) -> tuple[
     return f"fg:{top} bg:{bottom}", "▀"
 
 
-def render_pixel_icon(name: str, *, bg: str = "") -> list[list[tuple[str, str]]]:
-    """Render a pre-baked PixelIcon as prompt_toolkit style/text rows (coalesced spans)."""
+@lru_cache(maxsize=32)
+def _render_pixel_icon_cached(name: str, norm_bg: str) -> tuple[tuple[tuple[str, str], ...], ...]:
     icon = PIXEL_ICONS.get(name)
     if icon is None:
-        return []
-    norm_bg = _normalize_bg(bg)
+        return ()
     width = icon.width
     rows = icon.rows
-    rendered: list[list[tuple[str, str]]] = []
+    rendered: list[tuple[tuple[str, str], ...]] = []
     for y in range(0, len(rows), 2):
         top_row = rows[y]
         bot_row = rows[y + 1] if y + 1 < len(rows) else "." * width
@@ -168,8 +168,14 @@ def render_pixel_icon(name: str, *, bg: str = "") -> list[list[tuple[str, str]]]
                 spans[-1] = (style, spans[-1][1] + ch)
             else:
                 spans.append((style, ch))
-        rendered.append(spans)
-    return rendered
+        rendered.append(tuple(spans))
+    return tuple(rendered)
+
+
+def render_pixel_icon(name: str, *, bg: str = "") -> list[list[tuple[str, str]]]:
+    """Render a pre-baked PixelIcon as prompt_toolkit style/text rows (cached by name & bg)."""
+    cached = _render_pixel_icon_cached(name, _normalize_bg(bg))
+    return [list(row) for row in cached]
 
 
 def behavior_hud(behavior: str) -> tuple[str, str, str]:

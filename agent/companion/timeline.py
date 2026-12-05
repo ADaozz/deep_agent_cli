@@ -252,45 +252,41 @@ class Timeline:
         self.samples.append((stamp, kind, data))
 
 
+_INITIALIZED_TIMELINE_DBS: set[str] = set()
+
+
 def transact(path, batch, session=None, prune=False):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=2)
     try:
-        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        key = str(path)
+        needs_init = key not in _INITIALIZED_TIMELINE_DBS or not path.exists() or path.stat().st_size == 0
+        if needs_init:
+            db.execute("PRAGMA journal_mode=WAL")
         with db:
-            db.execute("""CREATE TABLE IF NOT EXISTS timeline(
-                session TEXT, kind TEXT, id TEXT, stamp REAL, turn TEXT, payload TEXT,
-                PRIMARY KEY(session,kind,id))""")
-            db.execute("CREATE INDEX IF NOT EXISTS timeline_time ON timeline(stamp)")
-            db.execute(
-                "CREATE INDEX IF NOT EXISTS timeline_session_time ON timeline(session,stamp)"
-            )
-            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                legacy = db.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='calls'"
-                ).fetchone()
-                if legacy:
-                    # The old schema has a commit timestamp, outcome and run, but no effort or duration.
-                    db.execute(
-                        """INSERT OR IGNORE INTO timeline SELECT session,'tool',run||'/'||call,stamp,run,
-                        json_object('session_id',session,'turn_id',run,'run_id',run,'agent_id','main',
-                        'model_id',model,'reasoning_effort','unknown','tool_name',tool,'tool_call_id',call,
-                        'started_at',stamp,'finished_at',stamp,'outcome',outcome)
-                        FROM calls WHERE stamp >= ?""",
-                        (time() - 14 * 86400,),
-                    )
+            if needs_init:
+                db.execute("""CREATE TABLE IF NOT EXISTS timeline(
+                    session TEXT, kind TEXT, id TEXT, stamp REAL, turn TEXT, payload TEXT,
+                    PRIMARY KEY(session,kind,id))""")
+                db.execute("CREATE INDEX IF NOT EXISTS timeline_time ON timeline(stamp)")
+                db.execute(
+                    "CREATE INDEX IF NOT EXISTS timeline_session_time ON timeline(session,stamp)"
+                )
                 db.execute("PRAGMA user_version=1")
-            db.executemany(
-                """INSERT INTO timeline VALUES(?,?,?,?,?,?)
-                ON CONFLICT(session,kind,id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload
-                WHERE excluded.stamp >= timeline.stamp AND
-                (timeline.kind != 'tool' OR json_extract(timeline.payload,'$.finished_at') IS NULL OR
-                 json_extract(excluded.payload,'$.finished_at') IS NOT NULL)""",
-                [
-                    (s, k, i, t, u, json.dumps(d, ensure_ascii=False))
-                    for s, k, i, t, u, d in batch
-                ],
-            )
+                _INITIALIZED_TIMELINE_DBS.add(key)
+            if batch:
+                db.executemany(
+                    """INSERT INTO timeline VALUES(?,?,?,?,?,?)
+                    ON CONFLICT(session,kind,id) DO UPDATE SET stamp=excluded.stamp,payload=excluded.payload
+                    WHERE excluded.stamp >= timeline.stamp AND
+                    (timeline.kind != 'tool' OR json_extract(timeline.payload,'$.finished_at') IS NULL OR
+                     json_extract(excluded.payload,'$.finished_at') IS NOT NULL)""",
+                    [
+                        (s, k, i, t, u, json.dumps(d, ensure_ascii=False))
+                        for s, k, i, t, u, d in batch
+                    ],
+                )
             if prune:
                 db.execute(
                     "DELETE FROM timeline WHERE stamp < ?", (time() - 14 * 86400,)

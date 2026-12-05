@@ -29,7 +29,7 @@ MAX_FILE = 256 * 1024
 SEARCH_SECONDS = 1.5
 OUTPUT_CHARS = 5000
 DEFAULT_READ_MAX_LINES = 80
-_PRIVATE_KEY_RE = re.compile(PRIVATE_KEY_HEADER)
+_PRIVATE_KEY_RE = re.compile(PRIVATE_KEY_HEADER + r"[ \t]*(?:\r?\n|(?:\\r)?\\n)")
 
 
 def is_private_name(part: str) -> bool:
@@ -112,7 +112,7 @@ class SourceRepository:
             if actual != self.root.joinpath(*parts) or any(actual.is_relative_to(p) for p in self.protected):
                 raise ValueError("outside searchable source")
             info = os.fstat(fd)
-            if not directory and (not stat.S_ISREG(info.st_mode) or info.st_size > MAX_FILE):
+            if not directory and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > MAX_FILE):
                 raise ValueError("unsupported file")
             readable = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | os.O_NONBLOCK)
             try:
@@ -168,13 +168,14 @@ class SourceRepository:
         directory: str = "",
         paths_only: bool = False,
         budget: Any = None,
+        search_seconds: float | None = None,
     ) -> str:
         term = term.strip().casefold()
         if (not term and not paths_only) or len(term) > 160:
             return "Supply a short literal or filename."
         directories = [directory]
         hits: list[str] = []
-        deadline = monotonic() + SEARCH_SECONDS
+        deadline = monotonic() + (SEARCH_SECONDS if search_seconds is None else search_seconds)
         incomplete: set[str] = set()
 
         def result() -> str:
@@ -214,7 +215,7 @@ class SourceRepository:
                                     st = entry.stat(follow_symlinks=False)
                                 except OSError:
                                     continue
-                                if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_FILE:
+                                if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_FILE:
                                     continue
                                 hits.append(path)
                                 if len(hits) == 12:

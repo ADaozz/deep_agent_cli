@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import atexit
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 import threading
@@ -279,12 +280,25 @@ class MCPManager:
                 name for name, state in self._states.items()
                 if state.config.enabled and state.status is ServerStatus.DISCONNECTED
             ]
-        results: list[MCPResult] = []
-        for name in names:
+        if not names:
+            return MCPResult(True, False, "MCP catalog loaded.")
+        if len(names) == 1:
             with self._lock:
                 if self._batch_is_stale(epoch):
                     return MCPResult(False, False, "MCP connection round was superseded.")
-            results.append(self.test(name, expected_epoch=epoch))
+            results = [self.test(names[0], expected_epoch=epoch)]
+            with self._lock:
+                if self._batch_is_stale(epoch):
+                    return MCPResult(False, False, "MCP connection round was superseded.")
+        else:
+            def _connect_one(server_name: str) -> MCPResult:
+                with self._lock:
+                    if self._batch_is_stale(epoch):
+                        return MCPResult(False, False, "MCP connection round was superseded.")
+                return self.test(server_name, expected_epoch=epoch)
+
+            with ThreadPoolExecutor(max_workers=min(8, len(names)), thread_name_prefix="mcp-connect") as pool:
+                results = list(pool.map(_connect_one, names))
             with self._lock:
                 if self._batch_is_stale(epoch):
                     return MCPResult(False, False, "MCP connection round was superseded.")
@@ -777,15 +791,29 @@ class MCPManager:
         self._close_clients(closing)
 
     def _close_clients(self, clients: list[Any]) -> None:
+        unique: list[Any] = []
         seen: set[int] = set()
         for client in clients:
             if client is None or id(client) in seen:
                 continue
             seen.add(id(client))
+            unique.append(client)
+        if not unique:
+            return
+        if len(unique) == 1:
             try:
-                self._bridge.call(close_client(client), timeout=5)
+                self._bridge.call(close_client(unique[0]), timeout=5)
             except Exception:  # noqa: BLE001 — shutdown still has to finish
                 pass
+            return
+
+        async def _close_all() -> None:
+            await asyncio.gather(*(close_client(c) for c in unique), return_exceptions=True)
+
+        try:
+            self._bridge.call(_close_all(), timeout=5)
+        except Exception:  # noqa: BLE001 — shutdown still has to finish
+            pass
 
 
 def _warning_summary(state: ServerState) -> str:

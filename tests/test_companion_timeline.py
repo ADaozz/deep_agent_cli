@@ -223,7 +223,7 @@ def test_heatmap_shows_remote_mcp_names_without_merging_counts(tmp_path):
         return SimpleNamespace(tool_name=name, tool_call_id=call_id)
 
     alpha, beta = "mcp__a__search", "mcp__b__search"
-    ambiguous = external_tool_name("my__srv", "search")
+    ambiguous = "mcp__my__srv__search"
     wide = 40
     assert tool_health_labels([obs(ambiguous)], wide)[ambiguous] == _truncate_cells(ambiguous, wide)
     assert tool_health_labels([obs("read"), obs("mcp_list")], wide) == {

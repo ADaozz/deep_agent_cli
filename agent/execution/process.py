@@ -277,6 +277,7 @@ class _OutputCollector:
         self.log_directory_fd: int | None = None
         self.log_name: str | None = None
         self.log_error: str | None = None
+        self._log_buf = bytearray()
         self._last_snapshot_at = 0.0
         self._snapshot_dirty = False
 
@@ -303,8 +304,18 @@ class _OutputCollector:
                 execution_id=self.execution_id,
             )
 
+    def _flush_log_buf_locked(self) -> None:
+        if self.log_fd is not None and self._log_buf:
+            try:
+                _write_all(self.log_fd, self._log_buf)
+                self._log_buf.clear()
+            except OSError as exc:
+                self._log_buf.clear()
+                self._discard_log(exc)
+
     def _discard_log(self, exc: OSError) -> None:
         self.log_error = f"{type(exc).__name__}: {exc}"
+        self._log_buf.clear()
         if self.log_fd is not None:
             try:
                 os.close(self.log_fd)
@@ -325,14 +336,15 @@ class _OutputCollector:
                 try:
                     self.log_fd, self.log_directory_fd, self.log_name = _create_exec_log(self.workspace_root)
                     self._tail.write_to_fd(self.log_fd)
-                    _write_all(self.log_fd, data)
+                    self._log_buf.extend(data)
+                    if len(self._log_buf) >= 65_536:
+                        self._flush_log_buf_locked()
                 except OSError as exc:
                     self._discard_log(exc)
         elif self.log_fd is not None:
-            try:
-                _write_all(self.log_fd, data)
-            except OSError as exc:
-                self._discard_log(exc)
+            self._log_buf.extend(data)
+            if len(self._log_buf) >= 65_536:
+                self._flush_log_buf_locked()
         self.total_bytes += len(data)
         self._tail.append(data)
 
@@ -401,6 +413,7 @@ class _OutputCollector:
                 safe_text = (self._redactor.feed(tail) if tail else "") + self._redactor.flush()
                 if safe_text:
                     self._ingest_safe_text_locked(safe_text)
+                self._flush_log_buf_locked()
                 if self._snapshot_dirty:
                     self._maybe_emit_tail_snapshot_locked(force=True)
                 return
@@ -412,6 +425,7 @@ class _OutputCollector:
                     self._emit_output(tail, stream="merged")
                 else:
                     self._snapshot_dirty = True
+            self._flush_log_buf_locked()
             if self._snapshot_dirty:
                 self._maybe_emit_tail_snapshot_locked(force=True)
 
@@ -465,6 +479,7 @@ class _OutputCollector:
 
     def close(self) -> None:
         with self._lock:
+            self._flush_log_buf_locked()
             if self.log_fd is not None:
                 try:
                     os.fsync(self.log_fd)
