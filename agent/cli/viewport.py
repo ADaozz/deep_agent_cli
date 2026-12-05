@@ -751,17 +751,27 @@ class CoalescedApplication(Application[None]):
         if event is not None:
             event.set()
 
-    def invalidate(self) -> None:
-        if self._refresh_waiting and self.loop is not None and not self.loop.is_closed():
-            try:
-                self.loop.call_soon_threadsafe(self._wake_refresh_on_loop)
-            except RuntimeError:
-                pass
+    def _invalidate_on_loop(self) -> None:
+        self._wake_refresh_on_loop()
         if self._resize_handle is not None:
-            # A coalesced resize redraw is already imminent; absorb this update into it.
             self._deferred_invalidate = True
             return
         super().invalidate()
+
+    def invalidate(self) -> None:
+        loop = self.loop
+        if loop is not None and not loop.is_closed():
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is not loop:
+                try:
+                    loop.call_soon_threadsafe(self._invalidate_on_loop)
+                except RuntimeError:
+                    pass
+                return
+        self._invalidate_on_loop()
 
     def _on_resize(self) -> None:
         loop = self.loop

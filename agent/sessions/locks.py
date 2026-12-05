@@ -43,6 +43,7 @@ class SessionLease:
         self._handle = handle
         self._on_release = on_release
         self._released = False
+        self._lock = threading.Lock()
 
     @property
     def thread_id(self) -> str:
@@ -53,14 +54,17 @@ class SessionLease:
         return self._released
 
     def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
-        try:
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
-        finally:
-            self._handle.close()
-        self._on_release(self)
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            try:
+                try:
+                    fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+                finally:
+                    self._handle.close()
+            finally:
+                self._on_release(self)
 
     def fileno(self) -> int:
         return self._handle.fileno()
@@ -86,14 +90,21 @@ class SessionLockManager:
     def try_acquire(self, thread_id: str) -> SessionLease | None:
         path = self.lock_path(thread_id)
         fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-        handle = os.fdopen(fd, "r+b")
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            handle = os.fdopen(fd, "r+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             handle.close()
             return None
+        except BaseException:
+            handle.close()
+            raise
         try:
-            os.chmod(path, 0o600)
+            os.fchmod(handle.fileno(), 0o600)
         except OSError:
             pass
         lease = SessionLease(thread_id, handle, self._forget)
@@ -140,9 +151,15 @@ class SessionLockManager:
 class InProcessSessionLease:
     """Ownership of one in-memory thread; ``release`` is idempotent."""
 
-    def __init__(self, thread_id: str, owners: dict[str, "ref[InProcessSessionLease]"]) -> None:
+    def __init__(
+        self,
+        thread_id: str,
+        owners: dict[str, "ref[InProcessSessionLease]"],
+        on_release: Callable[["InProcessSessionLease"], None] | None = None,
+    ) -> None:
         self._thread_id = thread_id
         self._owners = owners
+        self._on_release = on_release
         self._released = False
 
     @property
@@ -154,13 +171,15 @@ class InProcessSessionLease:
         return self._released
 
     def release(self) -> None:
-        if self._released:
-            return
-        self._released = True
         with _IN_PROCESS_GUARD:
+            if self._released:
+                return
+            self._released = True
             held = self._owners.get(self._thread_id)
             if held is not None and held() is self:
                 del self._owners[self._thread_id]
+        if self._on_release is not None:
+            self._on_release(self)
 
 
 _IN_PROCESS_GUARD = threading.Lock()
@@ -172,6 +191,8 @@ class InProcessSessionLockManager:
 
     def __init__(self, checkpointer: Any) -> None:
         self._checkpointer = checkpointer
+        self._mutex = threading.Lock()
+        self._leases: dict[str, "ref[InProcessSessionLease]"] = {}
 
     def try_acquire(self, thread_id: str) -> InProcessSessionLease | None:
         if self._checkpointer is None:
@@ -187,9 +208,11 @@ class InProcessSessionLockManager:
                 lease = held()
                 if lease is not None and not lease.released:
                     return None
-            lease = InProcessSessionLease(thread_id, owners)
+            lease = InProcessSessionLease(thread_id, owners, self._forget)
             owners[thread_id] = ref(lease)
-            return lease
+        with self._mutex:
+            self._leases[thread_id] = ref(lease)
+        return lease
 
     def wait_acquire(
         self,
@@ -212,14 +235,16 @@ class InProcessSessionLockManager:
             time.sleep(poll_seconds)
 
     def close(self) -> None:
-        if self._checkpointer is None:
-            return
-        with _IN_PROCESS_GUARD:
-            owners = _IN_PROCESS_OWNERS.get(self._checkpointer)
-            if owners is None:
-                return
-            leases = [item() for item in owners.values()]
-            owners.clear()
+        """Release only leases acquired through this manager; never clobber sibling managers."""
+        with self._mutex:
+            leases = [item() for item in self._leases.values()]
+            self._leases.clear()
         for lease in leases:
             if lease is not None:
                 lease.release()
+
+    def _forget(self, lease: InProcessSessionLease) -> None:
+        with self._mutex:
+            held = self._leases.get(lease.thread_id)
+            if held is not None and held() is lease:
+                del self._leases[lease.thread_id]

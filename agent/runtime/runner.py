@@ -130,14 +130,14 @@ def _exclusive_operation(method: Callable[..., Any]) -> Callable[..., Any]:
             raise RuntimeError("Runner is closed")
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError("Runner already has an active operation")
-        # The reservation in force on entry was made for this operation. One
-        # made while it runs belongs to the caller's next run and must survive.
+        # Re-check _closed after acquiring lock to eliminate close() TOCTOU race.
+        if self._closed:
+            self._operation_lock.release()
+            raise RuntimeError("Runner is closed")
         reservation = self.control.reserved_generation
         try:
             return method(self, *args, **kwargs)
         finally:
-            # An operation that ended before begin_run must not leave its
-            # reservation (and a cancel aimed at it) for a later run.
             if reservation is not None:
                 self.control.release_reservation(reservation)
             self._operation_lock.release()
@@ -532,8 +532,9 @@ class AgentRunner:
         if self._closed:
             raise RuntimeError("Runner is closed")
         self._require_active_session()
+        parsed = parse_permission_mode(mode) if isinstance(mode, str) else mode
         with self.configuration.lock:
-            if mode == PermissionMode.AUTO and not self.auto_available():
+            if parsed == PermissionMode.AUTO and not self.auto_available():
                 mode = PermissionMode.ASK
             mode = self.configuration.request_permission(mode, self.prepared.execution_mode)
             self._save_pending_config()
@@ -545,23 +546,22 @@ class AgentRunner:
         *,
         lock_timeout: float = 0,
     ) -> bool:
-        """Apply a queued model, permission, sandbox, or MCP toolset change.
-
-        The operation lock is taken here, so callers do not touch it. Returns
-        False when a run holds the lock or an interrupt is still pending; the
-        queued change stays in place for the next safe point. A closed runner
-        raises instead of applying.
-        """
+        """Apply a queued model, permission, sandbox, or MCP toolset change."""
         if self._closed:
             raise RuntimeError("Runner is closed")
         if not self._operation_lock.acquire(timeout=lock_timeout):
             return False
         try:
+            if self._closed:
+                raise RuntimeError("Runner is closed")
             if self.current_interrupt() is not None:
                 return False
-            # Reconfiguring the sandbox or switching SSH target drops or swaps its processes.
-            # Background subagents still use them, so the runner is not idle for that.
-            if (self.pending_sandbox_mode() is not None or self.pending_ssh_action() is not None) and self.background_task_count():
+            with self.configuration.lock:
+                has_env_switch = (
+                    self.configuration.pending_sandbox_mode is not None
+                    or self.configuration.pending_ssh_action is not None
+                )
+            if has_env_switch and self.background_task_count():
                 return False
             self._apply_pending_runtime_config(handler)
             return True
@@ -887,43 +887,44 @@ class AgentRunner:
         if not middleware._summarization._determine_cutoff_index(effective):
             return CompactResult("nothing_to_compact", used, window)
 
-        # The tool must execute inside LangGraph so StateBackend can archive old
-        # messages. A synthetic tool call enters the tools node; interrupting
-        # after that node avoids an unnecessary ordinary model response.
-        call_id = f"manual-compact-{uuid4()}"
-        last_ai = next((item for item in reversed(effective) if isinstance(item, AIMessage)), None)
-        metadata = dict(last_ai.response_metadata) if last_ai is not None else {}
-        self.prepared.graph.update_state(config, {"messages": [AIMessage(
-            content="",
-            tool_calls=[{"name": "compact_conversation", "args": {}, "id": call_id}],
-            usage_metadata=usage or None,
-            response_metadata=metadata,
-        )]}, as_node="model")
-        self.prepared.graph.invoke(None, config, interrupt_after=["tools"])
-        after = self.prepared.graph.get_state(config)
-        tool_result = next((
-            item for item in reversed((after.values or {}).get("messages", []) or [])
-            if isinstance(item, ToolMessage) and item.tool_call_id == call_id
-        ), None)
-        message = str(tool_result.content) if tool_result is not None else ""
-        status = "compacted" if message.startswith("Conversation compacted.") else "failed"
-        # Supply a terminal assistant turn, then let after-model hooks finish
-        # without entering the model node again.
-        self.prepared.graph.update_state(
-            config, {"messages": [AIMessage(
-                content="", additional_kwargs={"manual_compact_completed": True} if status == "compacted" else {},
-            )]}, as_node="model",
-        )
-        self.prepared.graph.invoke(None, config, interrupt_before=["model"])
-        if self.prepared.graph.get_state(config).next:
-            raise RuntimeError("Compaction left the agent with a pending graph step")
-        if tool_result is None:
-            raise RuntimeError("Compaction tool did not return a result")
-        if status == "compacted":
-            self._context_usage_invalidated = True
-        if status == "compacted" and self.session_store is not None:
-            self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
-        return CompactResult(status, used, window, message)
+        self._busy = True
+        self.control.begin_run()
+        try:
+            call_id = f"manual-compact-{uuid4()}"
+            last_ai = next((item for item in reversed(effective) if isinstance(item, AIMessage)), None)
+            metadata = dict(last_ai.response_metadata) if last_ai is not None else {}
+            self.prepared.graph.update_state(config, {"messages": [AIMessage(
+                content="",
+                tool_calls=[{"name": "compact_conversation", "args": {}, "id": call_id}],
+                usage_metadata=usage or None,
+                response_metadata=metadata,
+            )]}, as_node="model")
+            self.prepared.graph.invoke(None, config, interrupt_after=["tools"])
+            after = self.prepared.graph.get_state(config)
+            tool_result = next((
+                item for item in reversed((after.values or {}).get("messages", []) or [])
+                if isinstance(item, ToolMessage) and item.tool_call_id == call_id
+            ), None)
+            message = str(tool_result.content) if tool_result is not None else ""
+            status = "compacted" if message.startswith("Conversation compacted.") else "failed"
+            self.prepared.graph.update_state(
+                config, {"messages": [AIMessage(
+                    content="", additional_kwargs={"manual_compact_completed": True} if status == "compacted" else {},
+                )]}, as_node="model",
+            )
+            self.prepared.graph.invoke(None, config, interrupt_before=["model"])
+            if self.prepared.graph.get_state(config).next:
+                raise RuntimeError("Compaction left the agent with a pending graph step")
+            if tool_result is None:
+                raise RuntimeError("Compaction tool did not return a result")
+            if status == "compacted":
+                self._context_usage_invalidated = True
+            if status == "compacted" and self.session_store is not None:
+                self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
+            return CompactResult(status, used, window, message)
+        finally:
+            self._busy = False
+            self.control.end_run()
 
     def switch_model(self, id_or_prefix: str) -> ModelProfile:
         """Deferred model switch, applied at the next safe boundary."""
@@ -1365,24 +1366,27 @@ class AgentRunner:
                 has_checkpoint=has_checkpoint,
                 interrupt_active=snapshot.interrupt_kind is not None,
             )
-            refreshed = self._runtime.get(info.id)
+            # Guard rebuild is fallible; keep it BEFORE touching SQLite or adopting lease.
+            self._ensure_approval_guard(info.id)
             self.session_store.touch(
                 info.id, model_id=self.configuration.current_model_id,
                 permission_mode=self.configuration.permission_mode.value, reasoning_effort=self.configuration.reasoning_effort,
             )
-            # Guard rebuild is fallible; keep it before adopt so failure rolls back.
-            self._ensure_approval_guard(info.id)
+            refreshed = self._runtime.get(info.id)
         except Exception:
-            old_model, old_id, old_mode, old_pending_model, old_pending_mode, old_effort, old_pending_effort = previous
-            self._rebuild_prepared(model=old_model, permission_mode=old_mode)
-            self.configuration.current_model_id = old_id
-            self.configuration.permission_mode = old_mode
-            self.configuration.pending_model_id = old_pending_model
-            self.configuration.pending_permission_mode = old_pending_mode
-            self.configuration.reasoning_effort = old_effort
-            self.configuration.pending_reasoning_effort = old_pending_effort
-            if lease is not None:
-                lease.release()
+            try:
+                old_model, old_id, old_mode, old_pending_model, old_pending_mode, old_effort, old_pending_effort = previous
+                self._rebuild_prepared(model=old_model, permission_mode=old_mode)
+                with self.configuration.lock:
+                    self.configuration.current_model_id = old_id
+                    self.configuration.permission_mode = old_mode
+                    self.configuration.pending_model_id = old_pending_model
+                    self.configuration.pending_permission_mode = old_pending_mode
+                    self.configuration.reasoning_effort = old_effort
+                    self.configuration.pending_reasoning_effort = old_pending_effort
+            finally:
+                if lease is not None:
+                    lease.release()
             raise
         if refreshed is not None:
             snapshot.info = refreshed
@@ -1466,10 +1470,15 @@ class AgentRunner:
         self.control.clear_pause()
         self.control.set_defer_steering(False)
         self._runtime.clear_pending()
-        self.configuration.pending_reasoning_effort = None
-        self.configuration.pending_model_id = None
-        self.configuration.pending_permission_mode = None
-        self.configuration.pending_sandbox_mode = None
+        with self.configuration.lock:
+            self.configuration.pending_reasoning_effort = None
+            self.configuration.pending_model_id = None
+            self.configuration.pending_permission_mode = None
+            self.configuration.pending_sandbox_mode = None
+            pending_ssh = self.configuration.pending_ssh_action
+            self.configuration.pending_ssh_action = None
+        self._discard_pending_ssh_action(pending_ssh)
+        self._context_usage_invalidated = False
         # New sessions have no Auto history; drop any Ask replay guard before the lease commit.
         self._ensure_approval_guard(None)
         info = self._runtime.create_new(
@@ -1477,6 +1486,7 @@ class AgentRunner:
             permission_mode=self.configuration.permission_mode.value,
             reasoning_effort=self.configuration.reasoning_effort,
         )
+        self._environment.invalidate(info.id)
         self._ensure_model_session()
         return info
 
@@ -1555,11 +1565,16 @@ class AgentRunner:
         notices = self.control.pop_notifications()
         if not notices:
             return None
-        self._apply_pending_runtime_config(on_event)
-        if self._resume_context is not None:
-            self._resume_context.armed = True
-        if self.session_store is not None:
-            self.session_store.touch(self.thread_id, last_run_status=StopReason.PENDING)
+        try:
+            self._apply_pending_runtime_config(on_event)
+            if self._resume_context is not None:
+                self._resume_context.armed = True
+            if self.session_store is not None:
+                self.session_store.touch(self.thread_id, last_run_status=StopReason.PENDING)
+        except Exception:
+            for item in notices:
+                self.control.enqueue_notification(item)
+            raise
         return self._stream(
             {"messages": [notification_message(item) for item in notices]},
             on_delta=on_delta, on_event=on_event,
@@ -1702,12 +1717,10 @@ class AgentRunner:
     ) -> RunResult:
         self._require_active_session()
         state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, "approve_tool")
+        # Validate tool_call_ids BEFORE persisting any host credential authorizations.
+        decisions = _tool_decisions(list(state.pending_tools), decision_type="approve", tool_call_ids=[tool_call_id])
         self._authorize_approved_mcp_adds(state.pending_tools, {tool_call_id})
-        return self._resume(
-            _tool_decisions(list(state.pending_tools), decision_type="approve", tool_call_ids=[tool_call_id]),
-            on_delta=on_delta,
-            on_event=on_event,
-        )
+        return self._resume(decisions, on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
     def reject_tool(
@@ -1875,22 +1888,20 @@ class AgentRunner:
         on_delta: DeltaHandler | None = None,
         on_event: RunEventHandler | None = None,
     ) -> RunResult:
+        self._require_active_session()
         action = "approve_tool" if approved else "reject_tool"
         state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, action)
+        decisions = _tool_decisions(
+            list(state.pending_tools),
+            decision_type="approve" if approved else "reject",
+            tool_call_ids=tool_call_ids,
+            message=message,
+            others="same",
+        )
         if approved:
             target_ids = set(tool_call_ids) or {str(call.get("toolCallId") or "") for call in state.pending_tools}
             self._authorize_approved_mcp_adds(state.pending_tools, target_ids)
-        return self._resume(
-            _tool_decisions(
-                list(state.pending_tools),
-                decision_type="approve" if approved else "reject",
-                tool_call_ids=tool_call_ids,
-                message=message,
-                others="same",
-            ),
-            on_delta=on_delta,
-            on_event=on_event,
-        )
+        return self._resume(decisions, on_delta=on_delta, on_event=on_event)
 
     def _authorize_approved_mcp_adds(
         self,

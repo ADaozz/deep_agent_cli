@@ -15,7 +15,8 @@ from typing import Literal
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from agent.execution.layout import valid_env_name
+from agent.core.io_atomic import atomic_write_bytes, open_private_dir
+from agent.core.path_rules import valid_env_name
 from agent.redaction import SecretRef
 
 
@@ -95,26 +96,50 @@ def validate_secret_scope(scope: object) -> SecretScope:
     raise ValueError(f"Invalid secret_scope {scope!r}: must be 'host' or 'sandbox'")
 
 
+_FERNET_CACHE_LOCK = threading.Lock()
+_FERNET_CACHE: dict[Path, tuple[tuple[int, int, int], Fernet]] = {}
+
+
 def load_or_create_fernet(directory: Path) -> Fernet:
-    """Create ``directory`` (0700) and atomically load or initialize ``directory/key`` (0600)."""
-    if directory.exists() and directory.is_symlink():
-        raise OSError(f"Refusing symlinked secret directory: {directory}")
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(directory, 0o700)
-    key_path = directory / "key"
-    fd = os.open(key_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "r+b") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        os.fchmod(stream.fileno(), 0o600)
-        key = stream.read().strip()
-        if not key:
-            key = Fernet.generate_key()
-            stream.seek(0)
-            stream.truncate()
-            stream.write(key)
-            stream.flush()
-            os.fsync(stream.fileno())
-        return Fernet(key)
+    """Create ``directory`` (0700) and safely load or atomically initialize ``directory/key`` (0600)."""
+    target_dir = directory.expanduser()
+    key_path = target_dir / "key"
+    # Fast path: reuse cached Fernet when key file inode/mtime/size is unchanged.
+    try:
+        st = os.lstat(key_path)
+        if not os.path.islink(key_path):
+            stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+            with _FERNET_CACHE_LOCK:
+                cached = _FERNET_CACHE.get(target_dir)
+                if cached is not None and cached[0] == stat_key:
+                    return cached[1]
+    except OSError:
+        pass
+
+    dir_fd = open_private_dir(target_dir, mode=0o700, create=True)
+    try:
+        fd = os.open("key", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
+        with os.fdopen(fd, "r+b") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            os.fchmod(stream.fileno(), 0o600)
+            key = stream.read().strip()
+            if not key:
+                key = Fernet.generate_key()
+                stream.seek(0)
+                stream.truncate()
+                stream.write(key)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                cipher = Fernet(key)
+            except ValueError as exc:
+                raise OSError(f"Corrupted secret key file in {target_dir}") from exc
+            st = os.fstat(stream.fileno())
+            with _FERNET_CACHE_LOCK:
+                _FERNET_CACHE[target_dir] = ((st.st_ino, st.st_mtime_ns, st.st_size), cipher)
+            return cipher
+    finally:
+        os.close(dir_fd)
 
 
 @dataclass(frozen=True)
@@ -203,26 +228,20 @@ class SecretStore:
         self._environ = os.environ if environ is None else environ
         self._lock = threading.RLock()
         self._session_entries: dict[str, dict[str, _SecretRecord]] = {}
-        # In-memory cache of persistent records keyed by name -> ((ino, mtime_ns, size), record).
-        # Avoids repeated disk locks & Fernet decryptions on hot-path streaming redaction.
         self._persistent_cache: dict[str, tuple[tuple[int, int, int], _SecretRecord]] = {}
         self._persistent_loaded = False
-        # Deduplicated retired credentials retained while active turns/executions hold a reference;
-        # reclaimed once all redaction holds release or via prune_retired().
+        self._entries_dir_mtime_ns: int = -1
         self._retired_refs: dict[tuple[str, str], SecretRef] = {}
         self._redaction_holds = 0
 
     def _file_lock(self):
-        if self.directory.exists() and self.directory.is_symlink():
-            raise OSError(f"Refusing symlinked secret directory: {self.directory}")
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.directory, 0o700)
-        if self.entries_dir.exists() and self.entries_dir.is_symlink():
-            raise OSError(f"Refusing symlinked secret entries directory: {self.entries_dir}")
-        self.entries_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.entries_dir, 0o700)
-        lock_path = self.directory / ".lock"
-        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        dir_fd = open_private_dir(self.directory, mode=0o700, create=True)
+        try:
+            entries_fd = open_private_dir(self.entries_dir, mode=0o700, create=True)
+            os.close(entries_fd)
+            fd = os.open(".lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
         stream = os.fdopen(fd, "r+b")
         try:
             fcntl.flock(stream, fcntl.LOCK_EX)
@@ -248,8 +267,9 @@ class SecretStore:
             token = handle.read()
         try:
             raw = json.loads(cipher.decrypt(token).decode("utf-8"))
-        except (InvalidToken, UnicodeError, ValueError) as exc:
-            raise OSError(f"Corrupted encrypted credential {name}") from exc
+        except (InvalidToken, UnicodeError, ValueError):
+            # Never chain JSONDecodeError (.doc carries decrypted plaintext secret!).
+            raise OSError(f"Corrupted encrypted credential {name}") from None
         if not isinstance(raw, dict) or raw.get("name") != name:
             raise OSError(f"Invalid credential record for {name}")
         scope = validate_secret_scope(raw.get("scope"))
@@ -285,24 +305,14 @@ class SecretStore:
         ).encode("utf-8")
         encrypted = cipher.encrypt(payload)
         target = self._entry_path(record.name)
-        fd, temp_path = tempfile.mkstemp(dir=self.entries_dir, prefix=f".{record.name}-", suffix=".tmp")
+        atomic_write_bytes(target, encrypted, mode=0o600, dir_mode=0o700)
+        st = os.lstat(target)
+        self._persistent_cache[record.name] = ((st.st_ino, st.st_mtime_ns, st.st_size), record)
+        self._persistent_loaded = True
         try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(encrypted)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(temp_path, 0o600)
-            os.replace(temp_path, target)
-            os.chmod(target, 0o600)
-            st = os.lstat(target)
-            self._persistent_cache[record.name] = ((st.st_ino, st.st_mtime_ns, st.st_size), record)
-            self._persistent_loaded = True
-        except BaseException:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-            raise
+            self._entries_dir_mtime_ns = os.lstat(self.entries_dir).st_mtime_ns
+        except OSError:
+            pass
 
     def _retire_locked(self, name: str, value: str) -> None:
         if value:
@@ -341,15 +351,19 @@ class SecretStore:
                             if cached is not None and cached[1].value != rec.value:
                                 self._retire_locked(cached[1].name, cached[1].value)
                             self._persistent_cache[name] = (stat_key, rec)
-                    except OSError:
-                        # Keep any previously cached record so transient disk errors do not drop redaction.
+                    except (OSError, ValueError):
+                        # Keep any previously cached record so transient disk/key errors do not drop redaction.
                         continue
                 for stale in list(self._persistent_cache):
                     if stale not in seen:
                         old_rec = self._persistent_cache.pop(stale)[1]
                         self._retire_locked(old_rec.name, old_rec.value)
                 self._persistent_loaded = True
-        except OSError:
+                try:
+                    self._entries_dir_mtime_ns = os.lstat(self.entries_dir).st_mtime_ns
+                except OSError:
+                    pass
+        except (OSError, ValueError):
             # Keep last-known in-memory cache intact on store-level I/O failure.
             pass
         return {name: entry[1] for name, entry in self._persistent_cache.items()}
@@ -550,7 +564,12 @@ class SecretStore:
                                 self._retire_locked(name, old.value)
                             results.append(record.metadata())
                         else:
-                            old = self._read_persistent_locked(name, fernet)
+                            try:
+                                old = self._read_persistent_locked(name, fernet)
+                            except (OSError, ValueError):
+                                if not overwrite:
+                                    raise
+                                old = None
                             merged = consumers
                             if old is not None and old.scope == scope:
                                 merged = tuple(dict.fromkeys([*old.consumers, *consumers]))
@@ -585,23 +604,7 @@ class SecretStore:
                                 path.unlink(missing_ok=True)
                                 self._persistent_cache.pop(name, None)
                             else:
-                                fd, temp_path = tempfile.mkstemp(
-                                    dir=self.entries_dir, prefix=f".{name}-rb-", suffix=".tmp",
-                                )
-                                try:
-                                    with os.fdopen(fd, "wb") as handle:
-                                        os.fchmod(handle.fileno(), 0o600)
-                                        handle.write(prior_bytes)
-                                        handle.flush()
-                                        os.fsync(handle.fileno())
-                                    os.replace(temp_path, path)
-                                    os.chmod(path, 0o600)
-                                except BaseException:
-                                    try:
-                                        os.unlink(temp_path)
-                                    except OSError:
-                                        pass
-                                    raise
+                                atomic_write_bytes(path, prior_bytes, mode=0o600, dir_mode=0o700)
                                 self._persistent_cache.pop(name, None)
                                 self._persistent_loaded = False
                         except OSError:
@@ -622,8 +625,9 @@ class SecretStore:
     ) -> bool:
         """Grant ``consumer`` access to an existing managed credential matching ``expected_scope``."""
         validated = validate_secret_name(name)
-        if not consumer:
+        if not consumer or consumer in ("*", "host:*") and expected_scope == "sandbox":
             return False
+        authorized = False
         with self._lock:
             if session_id:
                 rec = self._session_entries.get(session_id, {}).get(validated)
@@ -634,7 +638,7 @@ class SecretStore:
                         )
                     if consumer not in rec.consumers:
                         rec.consumers = (*rec.consumers, consumer)
-                    return True
+                    authorized = True
             if self.entries_dir.is_dir():
                 with self._file_lock():
                     fernet = load_or_create_fernet(self.directory)
@@ -647,8 +651,8 @@ class SecretStore:
                         if consumer not in rec.consumers:
                             rec.consumers = (*rec.consumers, consumer)
                             self._write_persistent_locked(rec, fernet)
-                        return True
-        return False
+                        authorized = True
+        return authorized
 
     def revoke_consumer(
         self,
@@ -767,24 +771,51 @@ class SecretStore:
         return None
 
     def sandbox_env_for_session(self, session_id: str | None) -> dict[str, str]:
-        """Return all authorized ``sandbox`` credentials using single-secret resolution.
-
-        Persistent entries are re-read from disk per resolution, so injection stays
-        fail-closed. Redaction continues to use the fail-open ``_persistent_cache``
-        via ``redaction_refs`` and never shares this path.
-        """
+        """Return all authorized ``sandbox`` credentials with single-lock stat-verified reads."""
         merged: dict[str, str] = {}
         with self._lock:
-            for name in self._stored_names_locked(session_id):
+            sess_bucket = self._session_entries.get(session_id, {}) if session_id else {}
+            # 1) Session credentials take priority (including host-scoped shadow masking persistent sandbox).
+            for name, rec in sorted(sess_bucket.items()):
                 try:
-                    resolved = self.resolve_secret(
-                        name, scope="sandbox", session_id=session_id, consumer="sandbox",
+                    resolved = self._resolve_record_locked(
+                        rec, target_scope="sandbox", consumer="sandbox", allow_session=True,
                     )
-                except (OSError, SecretAccessError, ValueError):
-                    # Fail closed: unexpected scope/consumer or unreadable entry is skipped.
-                    continue
-                if resolved is not None:
                     merged[resolved.name] = resolved.value
+                except SecretAccessError:
+                    continue
+            # 2) Persistent entries: single lock + stat-checked cache (only decrypts new/changed files).
+            if self.entries_dir.is_dir():
+                try:
+                    with self._file_lock():
+                        fernet: Fernet | None = None
+                        for path in sorted(self.entries_dir.glob("*.enc")):
+                            name = path.stem
+                            if name in sess_bucket or not valid_secret_name(name):
+                                continue
+                            try:
+                                st = os.lstat(path)
+                                if path.is_symlink():
+                                    continue
+                                stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+                                cached = self._persistent_cache.get(name)
+                                if cached is not None and cached[0] == stat_key:
+                                    rec = cached[1]
+                                else:
+                                    if fernet is None:
+                                        fernet = load_or_create_fernet(self.directory)
+                                    rec = self._read_persistent_locked(name, fernet)
+                                    if rec is None:
+                                        continue
+                                    self._persistent_cache[name] = (stat_key, rec)
+                                resolved = self._resolve_record_locked(
+                                    rec, target_scope="sandbox", consumer="sandbox", allow_session=True,
+                                )
+                                merged[resolved.name] = resolved.value
+                            except (OSError, SecretAccessError, ValueError):
+                                continue
+                except (OSError, ValueError):
+                    pass
         return merged
 
     def delete_secret(
@@ -866,8 +897,16 @@ class SecretStore:
         refs: list[SecretRef] = []
         floor = max(1, min_length)
         with self._lock:
-            if not self._persistent_loaded and self.entries_dir.is_dir():
-                self._refresh_persistent_cache_locked()
+            if self.entries_dir.is_dir():
+                need_refresh = not self._persistent_loaded
+                if not need_refresh:
+                    try:
+                        if os.lstat(self.entries_dir).st_mtime_ns != self._entries_dir_mtime_ns:
+                            need_refresh = True
+                    except OSError:
+                        pass
+                if need_refresh:
+                    self._refresh_persistent_cache_locked()
             if session_id:
                 for rec in self._session_entries.get(session_id, {}).values():
                     if len(rec.value) >= floor:

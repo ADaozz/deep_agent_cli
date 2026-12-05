@@ -125,7 +125,7 @@ class RemoteCommand:
         self.request_id = request_id
         self.stdin_mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
         self.generation = generation
-        self.events: queue.Queue[tuple[str, Any]] = queue.Queue(maxsize=_EVENT_QUEUE_SIZE)
+        self.events: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.released = False
         self.kill_requested = False
         self.owner_token = ""
@@ -312,12 +312,8 @@ class RemoteCommand:
             end_command(self.owner_token)
 
     def _deliver(self, event: tuple[str, Any]) -> None:
-        while not self.released:
-            try:
-                self.events.put(event, timeout=0.5)
-                return
-            except queue.Full:
-                continue
+        if not self.released:
+            self.events.put_nowait(event)
 
 
 class PersistentSandbox:
@@ -384,10 +380,14 @@ class PersistentSandbox:
             ))
         except OSError as exc:
             raise SandboxStartError(f"{type(exc).__name__}: {exc}") from exc
-        for target, name in ((self._read_control, "control"), (self._read_stderr, "stderr")):
-            thread = threading.Thread(target=target, name=f"{self.id}-{name}", daemon=True)
-            thread.start()
-            self._threads.append(thread)
+        try:
+            for target, name in ((self._read_control, "control"), (self._read_stderr, "stderr")):
+                thread = threading.Thread(target=target, name=f"{self.id}-{name}", daemon=True)
+                thread.start()
+                self._threads.append(thread)
+        except Exception:
+            self.stop("thread startup failed")
+            raise
         if self._bootstrap_bytes and self.process is not None and self.process.stdin is not None:
             try:
                 with self._send_lock:
@@ -626,12 +626,14 @@ class PersistentSandbox:
         try:
             process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _killpg(process.pid)
+            if process.poll() is None:
+                _killpg(process.pid)
             try:
                 process.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 LOG.warning("sandbox %s did not exit after SIGKILL", self.id)
-        _killpg(process.pid)
+        if process.poll() is None:
+            _killpg(process.pid)
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=timeout)
@@ -750,8 +752,10 @@ class PersistentSandbox:
         except (ValueError, KeyError, TypeError):
             reason = "sandbox worker sent a malformed control message"
         self._mark_lost(reason)
-        if self.process.poll() is None:
-            _killpg(self.process.pid)
+        with self._lock:
+            proc = self.process
+            if proc is not None and proc.poll() is None:
+                _killpg(proc.pid)
 
     def _read_stderr(self) -> None:
         assert self.process is not None

@@ -56,12 +56,13 @@ class EditBatchCoordinator:
 
     def invalidate_plan(self, plan: MergedEditPlan) -> None:
         """Remove an uncommitted plan so calls fall back to individual execution/blocking."""
-        with self._lock:
+        with plan.lock:
             if plan.committed:
                 return
-            for cid in plan.call_ids:
-                if self._plans_by_call_id.get(cid) is plan:
-                    self._plans_by_call_id.pop(cid, None)
+            with self._lock:
+                for cid in plan.call_ids:
+                    if self._plans_by_call_id.get(cid) is plan:
+                        self._plans_by_call_id.pop(cid, None)
 
     def register_from_messages(self, messages: Sequence[BaseMessage]) -> None:
         """Build atomic merged edit plans for the latest assistant turn."""

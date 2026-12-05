@@ -120,11 +120,12 @@ class RunController:
     def begin_run(self) -> RunControl:
         with self._lock:
             previous = self._active
-            scope = self._reserved or _RunScope(next(self._generations))
-            self._reserved = None
-            if previous is not None:
-                # begin_run without end_run continues the same operation
-                # (follow-up turns), so an accepted cancel carries over.
+            if previous is None:
+                scope = self._reserved or _RunScope(next(self._generations))
+                self._reserved = None
+            else:
+                # Follow-up turns continue the current operation; never steal a caller's next-run reservation.
+                scope = _RunScope(next(self._generations))
                 if previous.cancel_event.is_set():
                     scope.cancel_event.set()
                 self._retire_streams(previous)

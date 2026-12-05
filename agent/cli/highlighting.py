@@ -92,8 +92,6 @@ def rebuild_diff_sides(full_diff: str) -> tuple[dict[int, str], dict[int, str], 
                 if old_number == 0:
                     old_number = 1
             continue
-        if line.startswith(("---", "+++")):
-            continue
         if not seen_hunk:
             continue
         if line.startswith("-"):
@@ -139,8 +137,58 @@ def _cached_syntax_theme(theme: type[PygmentsStyle] | str):
     return Syntax.get_theme(theme)
 
 
+_PYGMENTS_ANSI_INDEX: dict[str, int] = {
+    "ansiblack": 0,
+    "ansired": 1,
+    "ansigreen": 2,
+    "ansiyellow": 3,
+    "ansiblue": 4,
+    "ansimagenta": 5,
+    "ansicyan": 6,
+    "ansigray": 7,
+    "ansilightgray": 7,
+    "ansibrightblack": 8,
+    "ansidarkgray": 8,
+    "ansibrightred": 9,
+    "ansibrightgreen": 10,
+    "ansibrightyellow": 11,
+    "ansibrightblue": 12,
+    "ansibrightmagenta": 13,
+    "ansibrightcyan": 14,
+    "ansiwhite": 15,
+    "ansibrightwhite": 15,
+}
+
+
 @lru_cache(maxsize=1024)
 def _cached_fg_style(theme: type[PygmentsStyle] | str, token_type) -> Style:
+    if isinstance(theme, type) and issubclass(theme, PygmentsStyle):
+        from rich.color import Color
+
+        spec: dict[str, Any] | None = None
+        cur = token_type
+        while cur is not None:
+            try:
+                spec = theme.style_for_token(cur)
+                break
+            except KeyError:
+                cur = cur.parent
+        if spec is None:
+            return Style.null()
+        ansi_name = spec.get("ansicolor")
+        hex_color = spec.get("color")
+        if ansi_name and ansi_name in _PYGMENTS_ANSI_INDEX:
+            color = Color.from_ansi(_PYGMENTS_ANSI_INDEX[ansi_name])
+        elif hex_color:
+            color = Color.parse("#" + hex_color)
+        else:
+            color = None
+        bold = bool(spec.get("bold")) or None
+        italic = bool(spec.get("italic")) or None
+        underline = bool(spec.get("underline")) or None
+        if color is None and bold is None and italic is None and underline is None:
+            return Style.null()
+        return Style(color=color, bold=bold, italic=italic, underline=underline)
     raw = _cached_syntax_theme(theme).get_style_for_token(token_type)
     return Style(
         color=raw.color,

@@ -43,6 +43,20 @@ def _limit_tool_media(messages: list[Any], budget: int = _MAX_TOOL_MEDIA_BYTES) 
     return result if changed else None
 
 
+def _is_payload_too_large(exc: BaseException) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if getattr(cur, "status_code", None) == 413:
+            return True
+        resp = getattr(cur, "response", None)
+        if getattr(resp, "status_code", None) == 413:
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
+
 def _smaller_tool_results(messages: list[Any]) -> list[Any] | None:
     result = []
     changed = False
@@ -65,9 +79,12 @@ def _smaller_tool_results(messages: list[Any]) -> list[Any] | None:
             if isinstance(block, dict) and block.get("type") in _MEDIA_TYPES:
                 content.append({"type": "text", "text": _OMITTED})
                 changed = True
-            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str) and len(block["text"]) > _MAX_TEXT_CHARS:
-                content.append({**block, "text": block["text"][:_MAX_TEXT_CHARS] + "\n" + _OMITTED})
-                changed = True
+            elif isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                if len(block["text"]) > _MAX_TEXT_CHARS:
+                    content.append({**block, "text": block["text"][:_MAX_TEXT_CHARS] + "\n" + _OMITTED})
+                    changed = True
+                else:
+                    content.append(block)
             elif len(json.dumps(block, ensure_ascii=False, default=str)) > _MAX_TEXT_CHARS:
                 content.append({"type": "text", "text": _OMITTED})
                 changed = True
@@ -87,7 +104,7 @@ class PayloadRecoveryMiddleware(AgentMiddleware):
         try:
             return handler(request)
         except Exception as exc:
-            if getattr(exc, "status_code", None) != 413:
+            if not _is_payload_too_large(exc):
                 raise
             messages = _smaller_tool_results(request.messages)
             if messages is None:
@@ -101,7 +118,7 @@ class PayloadRecoveryMiddleware(AgentMiddleware):
         try:
             return await handler(request)
         except Exception as exc:
-            if getattr(exc, "status_code", None) != 413:
+            if not _is_payload_too_large(exc):
                 raise
             messages = _smaller_tool_results(request.messages)
             if messages is None:

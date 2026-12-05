@@ -90,7 +90,7 @@ def _execute_description(
         rg_note = (
             " ripgrep (rg) is available on the remote host."
             if remote_has_rg else
-            " Use read, edit, write, ls, glob, and grep for remote file operations."
+            " Use read, edit, write, delete, and ls for remote file operations."
         )
         return (
             (common + policy + rg_note)

@@ -74,14 +74,26 @@ def test_same_file_edit_batch_commits_once_with_real_lines_and_single_tui_card(
     backend = _disk_backend(tmp_path)
 
     open_modes: list[int] = []
+    replaces: list[str] = []
     real_open = os.open
+    real_replace = os.replace
 
     def counting_open(path, flags, *args, **kwargs):
-        if Path(path).resolve() == target.resolve():
+        dir_fd = kwargs.get("dir_fd")
+        if dir_fd is not None:
+            if str(path) == target.name:
+                open_modes.append(flags)
+        elif Path(path).resolve() == target.resolve():
             open_modes.append(flags)
         return real_open(path, flags, *args, **kwargs)
 
+    def counting_replace(src, dst, *args, **kwargs):
+        if str(dst) == target.name or Path(dst).resolve() == target.resolve():
+            replaces.append(str(dst))
+        return real_replace(src, dst, *args, **kwargs)
+
     monkeypatch.setattr(os, "open", counting_open)
+    monkeypatch.setattr(os, "replace", counting_replace)
 
     model = scripted_model([
         AIMessage(content="", tool_calls=[
@@ -112,11 +124,11 @@ def test_same_file_edit_batch_commits_once_with_real_lines_and_single_tui_card(
         assert resumed.status == "completed"
         assert target.read_text(encoding="utf-8") == "a = 1\na2 = 10\nb = 2\nc = 30\nd = 40\n"
 
-        # Exactly ONE read open and ONE write open for all 3 edits!
+        # Exactly ONE read open and ONE atomic replace commit for all 3 edits!
         read_opens = [m for m in open_modes if (m & os.O_ACCMODE) == os.O_RDONLY]
-        write_opens = [m for m in open_modes if (m & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)]
+        write_commits = len(replaces) + len([m for m in open_modes if (m & os.O_ACCMODE) in (os.O_WRONLY, os.O_RDWR)])
         assert len(read_opens) == 1
-        assert len(write_opens) == 1
+        assert write_commits == 1
 
         messages = runner.prepared.graph.get_state(runner._thread_config()).values["messages"]
         results = {m.tool_call_id: m for m in messages if isinstance(m, ToolMessage)}

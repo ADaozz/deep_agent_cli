@@ -179,16 +179,27 @@ def _changed_line_sort_key(line: _ChangedLine) -> tuple[int, int]:
 PreviewBuilder = Callable[[ToolBlock], ToolPreview]
 
 
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _operand(args: dict[str, Any]) -> str:
     """file_path/path label (with offset range), else preferred scalar args."""
+    if not isinstance(args, dict):
+        return ""
     path = args.get("file_path") or args.get("path")
     if path:
         label = str(PurePosixPath(str(path)))
-        offset = args.get("offset")
-        limit = args.get("limit")
+        offset = _safe_int(args.get("offset"))
+        limit = _safe_int(args.get("limit"))
         if offset is not None or limit is not None:
-            start = int(offset or 1)
-            label += f":{start}-{start + int(limit) - 1}" if limit else f":{start}"
+            start = offset if offset is not None else 1
+            label += f":{start}-{start + limit - 1}" if limit else f":{start}"
         return label
     values: list[str] = []
     for key in ("query", "pattern", "to", "subject"):

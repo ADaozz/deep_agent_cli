@@ -9,9 +9,12 @@ it.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import logging
 import threading
 import time
 from typing import Any, Callable, Literal
+
+LOG = logging.getLogger(__name__)
 
 from agent.execution.ownership import execution_thread_id
 from agent.execution.pool import RemoteCommand, SandboxPool
@@ -169,15 +172,11 @@ class CommandSession:
             self.on_release_redaction_hold = None
             defer = bool(self.has_injected_secrets and sandbox is not None and callable(callback))
         if defer:
-            # CommandSession end ≠ credential-bearing orphans gone; reuse sandbox
-            # taint + check_idle to release when the PID namespace is actually clear.
+            # Fail closed: never invoke callback() immediately on defer error while orphans may survive.
             try:
                 sandbox.defer_redaction_release(callback)
             except Exception:  # noqa: BLE001
-                try:
-                    callback()
-                except Exception:  # noqa: BLE001
-                    pass
+                LOG.warning("defer_redaction_release failed; retaining redaction hold fail-closed")
             return
         if callable(callback):
             try:
@@ -305,19 +304,21 @@ class CommandSession:
         # received streamed deltas. Only publish structured terminal state here.
         self._emit_output("", stream="execution_finished", result=result)
 
-    def _cancel_locked(self) -> None:
+    def _cancel_locked(self) -> RemoteCommand | None:
         if self._done:
-            return
+            return None
         self._cancelled = True
+        kill_handle: RemoteCommand | None = None
         if self._kill_sent_at is None:
-            if self.handle is not None:
-                self.handle.kill()
+            kill_handle = self.handle
             self._kill_sent_at = time.monotonic()
         self._cv.notify_all()
+        return kill_handle
 
     def _drive(self, *, wait: float) -> bool:
         """Pump-only: advance one wait slice. Returns True once a terminal event arrives."""
         discard_sandbox = None
+        kill_handle: RemoteCommand | None = None
         with self._cv:
             if self._done:
                 return True
@@ -325,11 +326,10 @@ class CommandSession:
             ctx = self.cancel_context
             if self._kill_sent_at is None:
                 if ctx is not None and ctx.cancelled:
-                    self._cancel_locked()
+                    kill_handle = self._cancel_locked()
                 elif self.deadline is not None and now >= self.deadline:
                     self._timed_out = True
-                    if self.handle is not None:
-                        self.handle.kill()
+                    kill_handle = self.handle
                     self._kill_sent_at = now
                     self._cv.notify_all()
             elif now - self._kill_sent_at >= KILL_CONFIRM_SECONDS:
@@ -342,6 +342,8 @@ class CommandSession:
                 return True
             if self._kill_sent_at is None and self.deadline is not None:
                 wait = max(0.0, min(wait, self.deadline - now))
+        if kill_handle is not None:
+            kill_handle.kill()
         if discard_sandbox is not None:
             try:
                 self.pool.discard(discard_sandbox, "sandbox worker did not confirm a command kill")
@@ -404,8 +406,16 @@ class CommandSession:
         try:
             with self._cv:
                 while not self._done:
+                    kill_handle: RemoteCommand | None = None
                     if self.cancel_context is not None and self.cancel_context.cancelled:
-                        self._cancel_locked()
+                        kill_handle = self._cancel_locked()
+                    if kill_handle is not None:
+                        self._cv.release()
+                        try:
+                            kill_handle.kill()
+                        finally:
+                            self._cv.acquire()
+                        continue
                     # If the launching ToolCancelContext cancelled this sync/pre-yield wait,
                     # wait for process termination rather than yielding a cancelled process.
                     cancelling_via_ctx = self.cancel_context is not None and self._cancelled
@@ -447,7 +457,9 @@ class CommandSession:
 
     def cancel(self) -> None:
         with self._cv:
-            self._cancel_locked()
+            kill_handle = self._cancel_locked()
+        if kill_handle is not None:
+            kill_handle.kill()
 
     # ToolCancelContext invokes cancel_execution() when cancelling a bound execution.
     cancel_execution = cancel
@@ -629,9 +641,10 @@ class ExecutionRegistry:
         with self._lock:
             self._cleanup_locked()
             for session in self._items.values():
-                if session.is_done:
-                    continue
-                handle = session.handle
+                with session._cv:
+                    if session._done:
+                        continue
+                    handle = session.handle
                 if handle is None or handle.sandbox.id != sandbox_id:
                     continue
                 if require_secrets and not session.has_injected_secrets:

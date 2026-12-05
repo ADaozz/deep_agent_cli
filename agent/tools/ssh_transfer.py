@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from langchain_core.tools import BaseTool, StructuredTool
+from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from pydantic import Field
 
 
@@ -22,7 +22,7 @@ def build_ssh_transfer_tools(backend: Any) -> list[BaseTool]:
                 f"to remote '{info['remote_path']}' ({backend.profile.alias})."
             )
         except Exception as exc:  # noqa: BLE001
-            return f"Error: {exc}"
+            raise ToolException(f"Error: {exc}") from None
 
     def ssh_download(
         remote_path: Annotated[str, Field(description="Source file path on the remote SSH host.")],
@@ -35,12 +35,13 @@ def build_ssh_transfer_tools(backend: Any) -> list[BaseTool]:
                 f"({backend.profile.alias}) to local '{info['local_path']}'."
             )
         except Exception as exc:  # noqa: BLE001
-            return f"Error: {exc}"
+            raise ToolException(f"Error: {exc}") from None
 
     return [
         StructuredTool.from_function(
             func=ssh_upload,
             name="ssh_upload",
+            handle_tool_error=True,
             description=(
                 "Upload a single file from the local workspace to the active remote SSH host over SFTP. "
                 "Local paths must stay inside the local workspace and cannot read protected config directories. "
@@ -50,6 +51,7 @@ def build_ssh_transfer_tools(backend: Any) -> list[BaseTool]:
         StructuredTool.from_function(
             func=ssh_download,
             name="ssh_download",
+            handle_tool_error=True,
             description=(
                 "Download a single file from the active remote SSH host into the local workspace over SFTP. "
                 "Remote paths follow the active SSH scope; local destinations must stay inside the local workspace."

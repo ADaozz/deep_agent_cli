@@ -351,10 +351,22 @@ def stream_retry_delay(attempt: int) -> float:
 
 
 def close_model_http_clients(model: Any, timeout: float = CANCEL_CLOSE_SECONDS) -> None:
-    """Close clients owned by a short-lived model on the stream's own loop."""
+    """Close clients owned by a short-lived model without deadlocking on the stream loop thread."""
     client = getattr(model, "http_client", None)
     if client is not None:
-        client.close()
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
     async_client = getattr(model, "http_async_client", None)
-    if async_client is not None:
+    if async_client is None:
+        return
+    if in_stream_loop_thread():
+        loop = _LOOP._loop
+        if loop is not None and not loop.is_closed():
+            loop.create_task(async_client.aclose())
+        return
+    try:
         asyncio.run_coroutine_threadsafe(async_client.aclose(), _LOOP.get()).result(timeout)
+    except Exception:  # noqa: BLE001
+        pass

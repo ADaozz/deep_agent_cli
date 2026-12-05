@@ -293,7 +293,7 @@ class SSHManager:
         if profile is None:
             raise SSHError("No active SSH target to reconnect")
         saved_forwards = (
-            current_backend.connection.list_forwards()
+            (current_backend.connection.list_forwards() or dict(current_backend._saved_forwards_for_restore))
             if current_backend is not None else {}
         )
         backend = self.prepare_connection(
@@ -349,6 +349,7 @@ class SSHManager:
         if backend is None:
             raise SSHError("Not connected to any SSH host")
         updated = backend.set_scope(scope)
+        backend.profile = replace(backend.profile, scope=updated)
         if self._active_profile is not None:
             self._active_profile = replace(self._active_profile, scope=updated)
         return updated

@@ -85,8 +85,8 @@ class GraphExecution:
 
         def on_chunk(chunk: Any) -> RunResult | None:
             nonlocal interrupted, pending, human_input
-            mode, payload = chunk
-            if mode == "values":
+            payload = chunk[1] if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] == "updates" else chunk
+            if isinstance(chunk, tuple) and len(chunk) == 2 and chunk[0] == "values":
                 return None
             on_update(payload)
             if not isinstance(payload, dict):
@@ -106,7 +106,7 @@ class GraphExecution:
         stop = run_segment(
             self.graph, graph_input, config,
             run_control=run_control,
-            stream_mode=["updates", "values"],
+            stream_mode="updates",
             durability="sync",
             on_chunk=on_chunk,
             cancel_requested=lambda: self.control.cancel_requested,

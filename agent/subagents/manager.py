@@ -131,12 +131,15 @@ class SubAgentManager:
             if not child.wait_model_streams_closed(0.0):
                 continue
             owner.unregister_child(child)
+            occupied: int | None = None
             with self._lock:
                 if self._closing.pop(run_id, None) is not None:
                     self._parents.pop(run_id, None)
                     self._owners.pop(run_id, None)
                     reclaimed += 1
-                    self.parent._emit("subagents_changed", {"count": self._occupied()})
+                    occupied = self._occupied()
+            if occupied is not None:
+                self.parent._emit("subagents_changed", {"count": occupied})
         return reclaimed
 
     def admit(self, parent_id: str, owner: RunController | None = None) -> tuple[str, RunController]:
@@ -174,7 +177,8 @@ class SubAgentManager:
             self._active[run_id] = child
             self._parents[run_id] = parent_id
             self._owners[run_id] = owner
-            self.parent._emit("subagents_changed", {"count": self._occupied()})
+            occupied = self._occupied()
+        self.parent._emit("subagents_changed", {"count": occupied})
         return run_id, child
 
     def release(self, run_id: str) -> None:
@@ -191,15 +195,19 @@ class SubAgentManager:
             if self._active.pop(run_id, None) is None:
                 return
             self._closing[run_id] = child
-            self.parent._emit("subagents_changed", {"count": self._occupied()})
+            occupied = self._occupied()
+        self.parent._emit("subagents_changed", {"count": occupied})
         # Slot stays occupied until streams close (or reap later).
         if child.wait_model_streams_closed(STREAM_CLOSE_WAIT):
             owner.unregister_child(child)
+            reclaimed_occupied: int | None = None
             with self._lock:
                 if self._closing.pop(run_id, None) is not None:
                     self._parents.pop(run_id, None)
                     self._owners.pop(run_id, None)
-                    self.parent._emit("subagents_changed", {"count": self._occupied()})
+                    reclaimed_occupied = self._occupied()
+            if reclaimed_occupied is not None:
+                self.parent._emit("subagents_changed", {"count": reclaimed_occupied})
         else:
             self.reap_closed()
 
@@ -257,6 +265,7 @@ class SubAgentManager:
         self, run_id: str, status: str, result: str, elapsed_seconds: float | None,
     ) -> bool:
         """Publish a structured outcome. Returns whether the parent was notified."""
+        notice: dict[str, Any] | None = None
         with self._lock:
             task = self._tasks.get(run_id)
             if task is None or task.done.is_set():
@@ -272,14 +281,17 @@ class SubAgentManager:
             )
             task.done.set()
             if notify:
-                self.parent.notify({
+                notice = {
                     "run_id": task.run_id,
                     "tool_call_id": task.tool_call_id,
                     "parent_run_id": task.parent_run_id,
                     "status": status,
                     "content": result,
-                })
-            return notify
+                }
+        if notice is not None:
+            self.parent.notify(notice)
+            return True
+        return False
 
     def task(self, run_id: str, parent: str) -> TaskRecord | None:
         with self._lock:
@@ -316,10 +328,15 @@ class SubAgentManager:
 
     def cancel(self, run_id: str, parent: str) -> TaskRecord | None:
         """Request one background task to stop. Its worker reports the outcome."""
-        task = self.background_task(run_id, parent)
-        if task is not None and task.status == "running":
-            task.report_cancel = True
-            task.controller.cancel()
+        to_cancel: RunController | None = None
+        with self._lock:
+            found = self._tasks.get(run_id)
+            task = found if (found is not None and found.parent_run_id == parent and found.mode == "background") else None
+            if task is not None and task.status == "running" and not task.done.is_set():
+                task.report_cancel = True
+                to_cancel = task.controller
+        if to_cancel is not None:
+            to_cancel.cancel()
         return task
 
     def cancel_all(self, *, wait: float | None = None, discard: bool = False) -> bool:

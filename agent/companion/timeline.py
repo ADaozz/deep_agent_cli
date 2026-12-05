@@ -10,6 +10,7 @@ from time import time
 from uuid import uuid4
 
 from agent.companion.diagnostic_io import readonly_database
+from agent.core.error_taxonomy import classify_error_category
 
 
 @dataclass
@@ -35,28 +36,7 @@ class ToolObservation:
 
 
 def category(text, exit_code):
-    text = (text[:4096] + ("\n" + text[-2048:] if len(text) > 4096 else "")).lower()
-    for label, terms in (
-        (
-            "dependency",
-            (
-                "modulenotfounderror",
-                "no module named",
-                "command not found",
-                "cannot find module",
-            ),
-        ),
-        ("permission", ("permission denied", "operation not permitted")),
-        ("assertion", ("assertionerror", "assertion failed", "assertion failure")),
-        ("timeout", ("timeout", "timed out")),
-        ("not_found", ("no such file", "not found")),
-        ("network", ("connection refused", "connection reset")),
-    ):
-        if any(term in text for term in terms):
-            return label
-    if re.search(r"^e\s+assert\b", text, re.M):
-        return "assertion"
-    return "exit_code" if exit_code is not None else "tool_error"
+    return classify_error_category(text, exit_code)
 
 
 TOOL_ACTIVITY_LIMIT = 60
@@ -175,10 +155,16 @@ class Timeline:
             self.models[group] = Series(self.window)
         series, aggregate = self.series[key], self.models[group]
         if identity in self.interrupted:
-            del self.interrupted[identity]
-            series.counts["unknown"] -= 1
-            aggregate.counts["unknown"] -= 1
-            self.overall.counts["unknown"] -= 1
+            prev = self.interrupted.pop(identity)
+            prev_group = (prev.model_id, prev.reasoning_effort)
+            prev_series = self.series.get((*prev_group, prev.tool_name))
+            if prev_series is not None and prev_series.counts["unknown"] > 0:
+                prev_series.counts["unknown"] -= 1
+            prev_agg = self.models.get(prev_group)
+            if prev_agg is not None and prev_agg.counts["unknown"] > 0:
+                prev_agg.counts["unknown"] -= 1
+            if self.overall.counts["unknown"] > 0:
+                self.overall.counts["unknown"] -= 1
         if obs.retry_of and obs.retry_basis:
             self.retries.append(
                 dict(
@@ -317,7 +303,13 @@ def transact(path, batch, session=None, prune=False):
                     AND kind IN ('tool','incident','resources','services','git','turn','profile') ORDER BY stamp,rowid""",
                 (session,),
             )
-            return [(k, t, json.loads(d)) for k, t, d in rows]
+            restored = []
+            for k, t, d in rows:
+                try:
+                    restored.append((k, t, json.loads(d)))
+                except (TypeError, ValueError):
+                    continue
+            return restored
     finally:
         db.close()
 

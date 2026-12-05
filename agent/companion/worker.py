@@ -277,6 +277,7 @@ async def main():
             max_retries=0,
         ),
         streaming=True,
+        trust_env=os.environ.get("DEEP_AGENT_TRUST_ENV") == "1",
         timeout=15,
     )
     try:
@@ -284,18 +285,29 @@ async def main():
             rpc_timeout_seconds=float(sys.argv[4]),
             question_timeout_seconds=float(sys.argv[5]),
         )
-        reader = asyncio.StreamReader(limit=65536)
-        transport, _ = await asyncio.get_running_loop().connect_read_pipe(
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader(limit=4 * 1024 * 1024)
+        read_transport, _ = await loop.connect_read_pipe(
             lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer,
         )
+        write_transport, _ = await loop.connect_write_pipe(
+            asyncio.BaseProtocol, sys.stdout.buffer,
+        )
+
+        def send_ipc(message: dict) -> None:
+            write_transport.write(
+                (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+            )
+
         try:
             await serve(
-                reader, lambda message: print(json.dumps(message), flush=True),
+                reader, send_ipc,
                 build_chat=lambda query: create_chat(model, query, persona=persona, instructions=chat_instructions),
                 config=config,
             )
         finally:
-            transport.close()
+            read_transport.close()
+            write_transport.close()
     finally:
         model.http_client.close()
         await model.http_async_client.aclose()

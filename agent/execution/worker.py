@@ -42,8 +42,15 @@ MAX_INPUT_BYTES = 1024 * 1024
 _RESERVED_CHILD_ENV = frozenset({
     "PATH", "HOME", "PWD", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM",
     "LANG", "LC_ALL", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
-    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "NODE_OPTIONS",
-    "BASH_ENV", "ENV", "IFS", "DEEP_AGENT_CONFIG", "DEEP_AGENT_EXECUTION_OWNER",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONINSPECT", "PYTHONUSERBASE",
+    "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "NODE_USE_ENV_PROXY",
+    "BASH_ENV", "ENV", "IFS", "PROMPT_COMMAND", "SHELLOPTS", "BASHOPTS", "PS4", "CDPATH",
+    "GIT_SSH_COMMAND", "GIT_EXEC_PATH", "PERL5OPT", "RUBYOPT",
+    "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "GCONV_PATH",
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
+    "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE",
+    "DEEP_AGENT_CONFIG", "DEEP_AGENT_EXECUTION_OWNER",
 })
 
 
@@ -333,19 +340,26 @@ def _run(
             import pty as _pty
             master_fd, slave_fd = _pty.openpty()
             status_r, status_w = os.pipe()
-            # Controlling-TTY setup runs in a fresh child process (not via preexec_fn).
-            process = subprocess.Popen(
-                [sys.executable, "-I", "-S", "-c", _PTY_CHILD, str(status_w), str(slave_fd), command],
-                env=child_env,
-                shell=False,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                start_new_session=False,
-                close_fds=True,
-                pass_fds=tuple(descriptors) + (slave_fd, status_w),
-            )
+            try:
+                process = subprocess.Popen(
+                    [sys.executable, "-I", "-S", "-c", _PTY_CHILD, str(status_w), str(slave_fd), command],
+                    env=child_env,
+                    shell=False,
+                    cwd=cwd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=False,
+                    close_fds=True,
+                    pass_fds=tuple(descriptors) + (slave_fd, status_w),
+                )
+            except Exception:
+                for fd_close in (status_r, status_w):
+                    try:
+                        os.close(fd_close)
+                    except OSError:
+                        pass
+                raise
             os.close(slave_fd)
             slave_fd = None
             os.close(status_w)
@@ -383,6 +397,10 @@ def _run(
             )
             if process.stdin is not None:
                 _set_nonblocking(process.stdin.fileno())
+            if process.stdout is not None:
+                _set_nonblocking(process.stdout.fileno())
+            if process.stderr is not None:
+                _set_nonblocking(process.stderr.fileno())
         else:
             process = subprocess.Popen(
                 argv if structured else ["/bin/sh", "-lc", command],
@@ -392,6 +410,10 @@ def _run(
                 **{k: v for k, v in popen_kwargs.items() if k != "pass_fds"},
                 pass_fds=tuple(descriptors),
             )
+            if process.stdout is not None:
+                _set_nonblocking(process.stdout.fileno())
+            if process.stderr is not None:
+                _set_nonblocking(process.stderr.fileno())
     except Exception as exc:  # noqa: BLE001
         # OSError embeds paths; only return its path-free diagnostic.
         detail = exc.strerror if structured and isinstance(exc, OSError) else str(exc)
@@ -617,6 +639,8 @@ def _run(
                         except (KeyError, ValueError):
                             pass
                         open_read_fds.discard(key.fileobj)
+        with _running_lock:
+            _running.pop(request_id, None)
         code = process.wait()
     finally:
         set_write_watch(False)
@@ -625,15 +649,19 @@ def _run(
         _fail_queue_items(request_id, state, final_error, remove=True)
         with _running_lock:
             state.close_wake()
-        if stdin_mode == "pty":
-            with _running_lock:
+            if stdin_mode == "pty":
                 master = _pty_masters.pop(request_id, None)
-            if master is not None:
-                try:
-                    os.close(master)
-                except OSError:
-                    pass
-        else:
+                if master is not None:
+                    try:
+                        os.close(master)
+                    except OSError:
+                        pass
+            _running.pop(request_id, None)
+            _running_commands.pop(request_id, None)
+            _active_owners.pop(request_id, None)
+            _stdin_modes.pop(request_id, None)
+            _pty_masters.pop(request_id, None)
+        if stdin_mode != "pty":
             if process.stdout is not None:
                 process.stdout.close()
             if process.stderr is not None:
@@ -643,12 +671,6 @@ def _run(
                     process.stdin.close()
                 except OSError:
                     pass
-        with _running_lock:
-            _running.pop(request_id, None)
-            _running_commands.pop(request_id, None)
-            _active_owners.pop(request_id, None)
-            _stdin_modes.pop(request_id, None)
-            _pty_masters.pop(request_id, None)
     _send({"op": "exit", "id": request_id, "code": 128 - code if code < 0 else code})
 
 
@@ -693,17 +715,22 @@ def _close_stdin(request_id):
 
 
 def _resize(request_id, rows, cols):
+    try:
+        r = max(1, min(65535, int(rows)))
+        c = max(1, min(65535, int(cols)))
+    except (TypeError, ValueError):
+        return
+    import struct
+    import termios
     with _running_lock:
         master = _pty_masters.get(request_id)
         mode = _stdin_modes.get(request_id, "none")
-    if mode != "pty" or master is None:
-        return
-    try:
-        import struct
-        import termios
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", int(rows), int(cols), 0, 0))
-    except Exception:  # noqa: BLE001
-        pass
+        if mode != "pty" or master is None:
+            return
+        try:
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
+        except OSError:
+            pass
 
 
 def _interrupt(request_id, write_id):
@@ -787,17 +814,20 @@ def _shutdown():
 
 def _harden():
     # 同 UID 的沙箱进程不得通过 /proc/<pid>/fd 打开 Worker 的控制管道。
-    try:
-        import ctypes
-        ctypes.CDLL(None, use_errno=True).prctl(4, 0, 0, 0, 0)  # PR_SET_DUMPABLE
-    except Exception:  # noqa: BLE001
-        pass
+    if sys.platform != "linux":
+        return
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    prctl = libc.prctl
+    prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    prctl.restype = ctypes.c_int
+    if prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE = 4
+        if os.getppid() == 1:
+            os._exit(71)
 
 
 def main():
     global _control_out, _baseline_pids
-    # Inside bwrap --unshare-pid, PID 1 is bwrap's init reaper and Worker is PID 2.
-    # Capture only Worker (and bwrap init PID 1 when parent) before any command starts.
     my_pid = os.getpid()
     _baseline_pids = frozenset({my_pid, 1} if os.getppid() == 1 else {my_pid})
     control_in = os.dup(0)
@@ -809,7 +839,8 @@ def main():
     _harden()
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     reader = os.fdopen(control_in, "rb", buffering=0)
-    buffer = b""
+    buf = bytearray()
+    pos = 0
     _send({"op": "ready"})
     while True:
         try:
@@ -818,9 +849,18 @@ def main():
             data = b""
         if not data:
             _shutdown()
-        buffer += data
-        while b"\n" in buffer:
-            line, buffer = buffer.split(b"\n", 1)
+        if pos > 0 and pos >= len(buf) // 2:
+            del buf[:pos]
+            pos = 0
+        prev_len = len(buf)
+        buf.extend(data)
+        while True:
+            nl = buf.find(b"\n", max(pos, prev_len))
+            if nl == -1:
+                break
+            line = bytes(buf[pos:nl])
+            pos = nl + 1
+            prev_len = pos
             try:
                 message = json.loads(line)
                 op = message["op"]
@@ -867,6 +907,9 @@ def main():
                     args=(request_id, message),
                     daemon=True,
                 ).start()
+        if pos == len(buf):
+            buf.clear()
+            pos = 0
 
 
 if __name__ == "__main__":

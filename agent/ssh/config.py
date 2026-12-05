@@ -16,6 +16,7 @@ import re
 import tempfile
 from typing import Any, Literal
 
+from agent.core.io_atomic import atomic_write_bytes
 from agent.secrets.store import RESERVED_SECRET_NAMES, validate_secret_name
 
 
@@ -293,8 +294,6 @@ class SSHConfigStore:
     def save(self, profiles: Mapping[str, SSHHostProfile]) -> None:
         if self.directory.exists() and self.directory.is_symlink():
             raise OSError(f"Refusing symlinked config directory: {self.directory}")
-        self.directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.chmod(self.directory, 0o700)
         if self.path.exists() and self.path.is_symlink():
             raise OSError(f"Refusing symlinked SSH config: {self.path}")
         payload = {
@@ -305,21 +304,7 @@ class SSHConfigStore:
             },
         }
         encoded = (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-        fd, temp_path = tempfile.mkstemp(dir=self.directory, prefix=".ssh-", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.chmod(temp_path, 0o600)
-            os.replace(temp_path, self.path)
-            os.chmod(self.path, 0o600)
-        except BaseException:
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
-            raise
+        atomic_write_bytes(self.path, encoded, mode=0o600)
 
     def upsert(self, profile: SSHHostProfile) -> SSHHostProfile:
         saved_profile = replace(profile, source="saved")

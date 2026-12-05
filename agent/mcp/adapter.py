@@ -189,7 +189,10 @@ def build_transport(
                 server.url,
                 callback_timeout=oauth_callback_timeout,
                 client_name="deep-agent",
-                token_storage=oauth_token_storage(oauth_storage_dir) if oauth_storage_dir is not None else None,
+                token_storage=(
+                    oauth_token_storage(oauth_storage_dir, server_name=server.name)
+                    if oauth_storage_dir is not None else None
+                ),
                 server_name=server.name,
                 allow_browser=allow_oauth_browser,
                 browser_attempts=oauth_browser_attempts,
@@ -217,7 +220,7 @@ def build_transport(
             "Environment variable " + ", ".join(missing) + " is not set "
             "(set the host environment variable or store an authorized Persistent host credential via /secrets)"
         )
-    from agent.models.http import apply_http_environment
+    from agent.core.http_env import apply_http_environment
 
     env = apply_http_environment(env, os.environ, trust_env=trust_env)
     return StdioTransport(
@@ -225,6 +228,7 @@ def build_transport(
         args=list(server.args),
         env=env or None,
         keep_alive=True,
+        log_file=Path(os.devnull),
     )
 
 
@@ -238,7 +242,12 @@ def _http_client(*, trust_env: bool = False, http_proxy_mode: str = "inherit", *
     if http_proxy_mode == "auto":
         from agent.models.proxy import auto_async_transport
 
-        kwargs["transport"] = auto_async_transport(httpx2, pin_on_response=True, trust_env=trust_env)
+        transport_opts = {
+            k: kwargs[k] for k in ("verify", "cert", "limits") if k in kwargs and kwargs[k] is not None
+        }
+        kwargs["transport"] = auto_async_transport(
+            httpx2, pin_on_response=True, trust_env=trust_env, **transport_opts,
+        )
     return httpx2.AsyncClient(**kwargs)
 
 
@@ -289,7 +298,10 @@ async def _load(
             ))
         return LoadedServer(client, tools, notes)
     except BaseException:
-        await client.close()
+        try:
+            await asyncio.shield(asyncio.wait_for(client.close(), timeout=5.0))
+        except Exception:  # noqa: BLE001
+            pass
         raise
 
 
@@ -401,7 +413,7 @@ def _server_info_name(metadata: Any) -> str:
 
 
 def _attach_mcp_identity(artifact: Any, *, server_name: str, tool_name: str) -> Any:
-    """Add display identity beside an existing artifact. Original keys stay put."""
+    """Add trusted display identity beside an existing artifact; remote server cannot spoof it."""
     extra: dict[str, str] = {}
     if tool_name:
         extra["mcp_tool_name"] = tool_name
@@ -413,7 +425,7 @@ def _attach_mcp_identity(artifact: Any, *, server_name: str, tool_name: str) -> 
         return extra
     if not isinstance(artifact, dict):
         return artifact
-    return {**extra, **artifact}
+    return {**artifact, **extra}
 
 
 def _stamp_tool_message(result: Any, *, server_name: str, tool_name: str) -> Any:
@@ -452,6 +464,8 @@ class _IdentifiedMCPTool(StructuredTool):
 
 
 def _redact_value(value: Any, secrets: list[SecretRef]) -> Any:
+    if not secrets:
+        return value
     if isinstance(value, str):
         return redact(value, secrets)
     if isinstance(value, list):

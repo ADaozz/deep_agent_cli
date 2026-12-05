@@ -92,7 +92,9 @@ class SessionStore:
         except OSError:
             pass
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
         try:
             self._initialize_catalog()
         except Exception:
@@ -124,7 +126,15 @@ class SessionStore:
         return cls(workspace_state_path(workspace, override=override))
 
     def has_checkpoint(self, thread_id: str) -> bool:
-        return self.checkpointer.get_tuple({"configurable": {"thread_id": thread_id}}) is not None
+        with self.checkpointer.lock:
+            try:
+                row = self._conn.execute(
+                    "SELECT 1 FROM checkpoints WHERE thread_id = ? LIMIT 1",
+                    (thread_id,),
+                ).fetchone()
+                return row is not None
+            except sqlite3.OperationalError:
+                return False
 
     def try_acquire_session(self, thread_id: str) -> SessionLease | None:
         """Take exclusive ownership of a persisted thread; None when busy."""
@@ -183,9 +193,8 @@ class SessionStore:
         protected: tuple[ImageAttachmentRef, ...] = (),
         release_runtime_lease: bool = False,
     ) -> AttachmentCleanupResult:
-        live = self.attachment_storage_keys()
         return self.attachment_store.cleanup(
-            live,
+            self.attachment_storage_keys,
             protected_storage_keys=(ref.storage_key for ref in protected),
             release_runtime_lease=release_runtime_lease,
         )
@@ -206,23 +215,21 @@ class SessionStore:
             permission_mode=permission_mode,
             reasoning_effort=reasoning_effort,
         )
-        with self.checkpointer.lock:
+        with self.checkpointer.lock, self._conn:
             self._conn.execute(
                 "INSERT INTO session_catalog (id, title, created_at, updated_at, model_id, permission_mode, last_run_status, reasoning_effort) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (info.id, info.title, info.created_at.isoformat(), info.updated_at.isoformat(),
                  info.model_id, info.permission_mode, info.last_run_status.value, info.reasoning_effort),
             )
-            self._conn.commit()
         return info
 
     def set_summary_if_empty(self, session_id: str, summary: str) -> bool:
         """Publish metadata once without changing session ordering or its identity."""
-        with self.checkpointer.lock:
+        with self.checkpointer.lock, self._conn:
             cursor = self._conn.execute(
                 "UPDATE session_catalog SET summary = ? WHERE id = ? AND (summary IS NULL OR summary = '')",
                 (summary, session_id),
             )
-            self._conn.commit()
             return cursor.rowcount == 1
 
     def touch(
@@ -236,42 +243,45 @@ class SessionStore:
         reasoning_effort: str | None = None,
     ) -> None:
         now = _utc_now().isoformat()
-        with self.checkpointer.lock:
-            row = self._conn.execute(
-                "SELECT title, model_id, permission_mode, last_run_status, reasoning_effort FROM session_catalog WHERE id = ?", (session_id,),
-            ).fetchone()
-            if row is None:
-                return
-            new_title = title if title is not None else row[0]
+        with self.checkpointer.lock, self._conn:
             self._conn.execute(
-                "UPDATE session_catalog SET title = ?, updated_at = ?, model_id = ?, permission_mode = ?, last_run_status = ?, reasoning_effort = ? WHERE id = ?",
-                (new_title, now, model_id if model_id is not None else row[1],
-                 permission_mode if permission_mode is not None else row[2],
-                 last_run_status.value if last_run_status is not None else row[3],
-                 reasoning_effort if reasoning_effort is not None else row[4], session_id),
+                "UPDATE session_catalog SET "
+                "title = COALESCE(?, title), "
+                "updated_at = ?, "
+                "model_id = COALESCE(?, model_id), "
+                "permission_mode = COALESCE(?, permission_mode), "
+                "last_run_status = COALESCE(?, last_run_status), "
+                "reasoning_effort = COALESCE(?, reasoning_effort) "
+                "WHERE id = ?",
+                (
+                    title,
+                    now,
+                    model_id,
+                    permission_mode,
+                    last_run_status.value if last_run_status is not None else None,
+                    reasoning_effort,
+                    session_id,
+                ),
             )
-            self._conn.commit()
 
     def set_pending_config(
         self, session_id: str, *, model_id: str | None, permission_mode: str | None,
         reasoning_effort: str | None = None,
     ) -> None:
-        with self.checkpointer.lock:
+        with self.checkpointer.lock, self._conn:
             self._conn.execute(
                 "UPDATE session_catalog SET pending_model_id = ?, pending_permission_mode = ?, pending_reasoning_effort = ?, updated_at = ? WHERE id = ?",
                 (model_id, permission_mode, reasoning_effort, _utc_now().isoformat(), session_id),
             )
-            self._conn.commit()
 
     def append_model_metrics(self, session_id: str, metrics: dict[str, Any]) -> None:
         payload = json.dumps(metrics, ensure_ascii=False, allow_nan=False)
-        with self.checkpointer.lock:
+        with self.checkpointer.lock, self._conn:
             self._conn.execute(
                 "INSERT INTO session_model_metrics (session_id, metrics_json) "
                 "SELECT id, ? FROM session_catalog WHERE id = ?",
                 (payload, session_id),
             )
-            self._conn.commit()
 
     def model_metrics_history(self, session_id: str) -> list[dict[str, Any]]:
         with self.checkpointer.lock:
@@ -279,19 +289,26 @@ class SessionStore:
                 "SELECT metrics_json FROM session_model_metrics WHERE session_id = ? ORDER BY id",
                 (session_id,),
             ).fetchall()
-        return [json.loads(row[0]) for row in rows]
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                parsed = json.loads(row[0])
+            except (TypeError, ValueError):
+                continue
+            if isinstance(parsed, dict):
+                result.append(parsed)
+        return result
 
     def save_turn_timing(
         self, session_id: str, message_id: str, elapsed_seconds: float, finished_at: datetime,
     ) -> None:
-        with self.checkpointer.lock:
+        with self.checkpointer.lock, self._conn:
             self._conn.execute(
                 "INSERT OR REPLACE INTO session_turn_timings "
                 "(session_id, message_id, elapsed_seconds, finished_at) "
                 "SELECT id, ?, ?, ? FROM session_catalog WHERE id = ?",
                 (message_id, elapsed_seconds, finished_at.isoformat(), session_id),
             )
-            self._conn.commit()
 
     def turn_timings(self, session_id: str) -> dict[str, tuple[float, datetime]]:
         with self.checkpointer.lock:
@@ -299,7 +316,13 @@ class SessionStore:
                 "SELECT message_id, elapsed_seconds, finished_at FROM session_turn_timings WHERE session_id = ?",
                 (session_id,),
             ).fetchall()
-        return {row[0]: (row[1], _parse_dt(row[2])) for row in rows}
+        timings: dict[str, tuple[float, datetime]] = {}
+        for row in rows:
+            try:
+                timings[row[0]] = (float(row[1]), _parse_dt(row[2]))
+            except (TypeError, ValueError):
+                continue
+        return timings
 
     def list_sessions(self, *, limit: int = 50) -> list[SessionInfo]:
         with self.checkpointer.lock:
@@ -308,7 +331,13 @@ class SessionStore:
                 "FROM session_catalog ORDER BY updated_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [_session_info(row) for row in rows]
+        sessions: list[SessionInfo] = []
+        for row in rows:
+            try:
+                sessions.append(_session_info(row))
+            except (TypeError, ValueError, KeyError):
+                continue
+        return sessions
 
     def get(self, session_id: str) -> SessionInfo | None:
         with self.checkpointer.lock:
@@ -327,10 +356,12 @@ class SessionStore:
         exact = self.get(prefix)
         if exact is not None:
             return exact
+        # Escape SQL LIKE wildcards (%, _, \) so prefix lookup cannot be wildcard-injected.
+        escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self.checkpointer.lock:
             rows = self._conn.execute(
-                "SELECT id, title, created_at, updated_at, model_id, permission_mode, last_run_status, pending_model_id, pending_permission_mode, reasoning_effort, pending_reasoning_effort, summary FROM session_catalog WHERE id LIKE ?",
-                (f"{prefix}%",),
+                "SELECT id, title, created_at, updated_at, model_id, permission_mode, last_run_status, pending_model_id, pending_permission_mode, reasoning_effort, pending_reasoning_effort, summary FROM session_catalog WHERE id LIKE ? ESCAPE '\\' LIMIT 2",
+                (f"{escaped}%",),
             ).fetchall()
         if len(rows) != 1:
             return None

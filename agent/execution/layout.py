@@ -11,6 +11,13 @@ import stat
 import shutil
 import sysconfig
 
+from agent.core.http_env import apply_http_environment
+from agent.core.path_rules import (
+    ENV_NAME,
+    component_within as _component_within,
+    is_within as _is_within,
+    valid_env_name,
+)
 from agent.execution.policy import sandbox_workspace_root
 from agent.execution.types import SANDBOX_ROOT, SKILLS_ROOT
 from agent.execution.policy import default_skills_dir
@@ -40,13 +47,6 @@ RUNTIME_FILES = (
 NETWORK_FILES = ("/etc/hosts", "/etc/resolv.conf", "/etc/ssl")
 
 
-ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-
-
-def valid_env_name(value: str) -> bool:
-    return isinstance(value, str) and ENV_NAME.fullmatch(value) is not None
-
-
 SEARCH_BINARY_PATH = "/run/deep-agent/rg"
 
 
@@ -54,16 +54,6 @@ CONFIG_DENIED = "Permission denied: agent configuration is not accessible"
 
 
 INSTALL_READ_ONLY = "Permission denied: agent installation is read-only"
-
-
-def _component_within(path: str, root: str) -> bool:
-    """Match ``path`` to ``root`` on a path-component boundary.
-
-    ``/workspace2`` is not inside ``/workspace``.
-    """
-    normalized = path.rstrip("/") or "/"
-    base = root.rstrip("/") or "/"
-    return normalized == base or normalized.startswith(base + "/")
 
 
 def sandbox_config_dir(config: SandboxConfig) -> Path:
@@ -105,14 +95,28 @@ def _same_path(left: Path, right: Path) -> bool:
     return left.expanduser().absolute() == right.expanduser().absolute()
 
 
-def _is_within(root: Path, path: Path) -> bool:
-    return path == root or path.is_relative_to(root)
-
-
 def _path_inside_config(path: Path, config_dir: Path, skills: Path | None) -> bool:
     if not _is_within(config_dir, path):
         return False
     return skills is None or not _is_within(skills, path)
+
+
+def _path_overlaps_config(source: Path, config_dir: Path, skills: Path | None) -> bool:
+    """True when ``source`` lies inside ``config_dir`` (excluding ``skills``) OR contains ``config_dir``."""
+    if _path_inside_config(source, config_dir, skills):
+        return True
+    return source != config_dir and _is_within(source, config_dir)
+
+
+def _resolved_protected_files(config: SandboxConfig) -> tuple[Path, ...]:
+    out: list[Path] = []
+    for raw in config.protected_files:
+        expanded = raw.expanduser()
+        resolved = expanded.resolve() if expanded.exists() else (
+            expanded.parent.resolve() / expanded.name if expanded.parent.exists() else expanded.absolute()
+        )
+        out.append(resolved)
+    return tuple(dict.fromkeys(out))
 
 
 @dataclass(frozen=True)
@@ -186,8 +190,6 @@ def _mount_points(config: SandboxConfig, skills_dir: Path | None) -> tuple[_Moun
 
 
 def sandbox_environment(config: SandboxConfig, environ: dict[str, str] | None = None) -> dict[str, str]:
-    from agent.models.http import apply_http_environment
-
     source = os.environ if environ is None else environ
     result = {
         "PATH": FIXED_PATH,
@@ -380,33 +382,58 @@ def _full_access_protection_args(config: SandboxConfig, skills_dir: Path | None)
     return args
 
 
-def _validate_full_access(config: SandboxConfig, workspace: Path, skills: Path | None) -> None:
-    config_dir = sandbox_config_dir(config)
-    if config_dir == Path("/") or config_dir == workspace or _is_within(config_dir, workspace):
-        raise ValueError("full-access cannot hide a configuration directory that contains the workspace")
-    installs = agent_install_paths()
-    for path in installs:
-        if path == Path("/") or path == workspace or _is_within(path, workspace):
-            raise ValueError("full-access cannot protect an install path that contains the workspace")
+def _validate_extra_mount_protections(
+    config: SandboxConfig,
+    config_dir: Path,
+    skills: Path | None,
+    *,
+    full_access: bool,
+) -> None:
+    protected_files = _resolved_protected_files(config)
+    protected_paths = (config_dir, *protected_files)
+    installs = agent_install_paths() if full_access else ()
     read_only, read_write = effective_user_mounts(config)
     for mount in (*read_only, *read_write):
         source = mount.source.expanduser().resolve()
         destination = PurePosixPath(mount.destination)
         writable = mount in read_write
-        if _path_inside_config(source, config_dir, skills):
+        # Refuse mounting config_dir, anything inside config_dir (other than skills), or any
+        # ancestor directory containing config_dir (e.g. mounting $HOME to /mnt/alias).
+        if _path_overlaps_config(source, config_dir, skills):
             raise ValueError(f"extra mount cannot expose the agent configuration directory: {source}")
-        if any(destination == PurePosixPath(path.as_posix()) for path in (config_dir, *config.protected_files)):
-            raise ValueError(f"extra mount cannot uncover a protected path: {destination}")
-        if not writable:
-            continue
-        for install in installs:
-            install_path = PurePosixPath(install.as_posix())
-            if (
-                source == install or _is_within(install, source) or _is_within(source, install)
-                or destination == install_path or install_path.is_relative_to(destination)
-                or destination.is_relative_to(install_path)
-            ):
-                raise ValueError(f"extra mount cannot make the agent installation writable: {destination}")
+        # Refuse mounting any protected_files entry or a parent directory containing one.
+        for pfile in protected_files:
+            if source == pfile or _is_within(pfile, source) or _is_within(source, pfile):
+                raise ValueError(f"extra mount cannot expose a protected path: {source}")
+        if full_access:
+            for ppath in protected_paths:
+                pdest = PurePosixPath(ppath.as_posix())
+                if (
+                    destination == pdest
+                    or destination.is_relative_to(pdest)
+                    or (pdest.is_relative_to(destination) and destination != PurePosixPath("/"))
+                ):
+                    raise ValueError(f"extra mount cannot uncover a protected path: {destination}")
+            if not writable:
+                continue
+            for install in installs:
+                install_path = PurePosixPath(install.as_posix())
+                if (
+                    source == install or _is_within(install, source) or _is_within(source, install)
+                    or destination == install_path or install_path.is_relative_to(destination)
+                    or destination.is_relative_to(install_path)
+                ):
+                    raise ValueError(f"extra mount cannot make the agent installation writable: {destination}")
+
+
+def _validate_full_access(config: SandboxConfig, workspace: Path, skills: Path | None) -> None:
+    config_dir = sandbox_config_dir(config)
+    if config_dir == Path("/") or config_dir == workspace or _is_within(config_dir, workspace):
+        raise ValueError("full-access cannot hide a configuration directory that contains the workspace")
+    for path in agent_install_paths():
+        if path == Path("/") or path == workspace or _is_within(path, workspace):
+            raise ValueError("full-access cannot protect an install path that contains the workspace")
+    _validate_extra_mount_protections(config, config_dir, skills, full_access=True)
 
 
 def _validated_workspace(workspace: Path) -> Path:
@@ -423,11 +450,14 @@ def _validate_config(config: SandboxConfig) -> Path:
     if config.max_output_bytes <= 0:
         raise ValueError(f"max_output_bytes must be positive, got {config.max_output_bytes}")
     skills = _validated_skills_dir(workspace)
+    config_dir = sandbox_config_dir(config)
     home, tmp = sandbox_state_dirs(config)
-    if any(path == workspace or _is_within(workspace, path) for path in (home, tmp, sandbox_config_dir(config))):
+    if any(path == workspace or _is_within(workspace, path) for path in (home, tmp, config_dir)):
         raise ValueError("sandbox state directories must be outside the workspace")
     if config.mode == "full-access":
         _validate_full_access(config, workspace, skills)
+    else:
+        _validate_extra_mount_protections(config, config_dir, skills, full_access=False)
     read_only, read_write = effective_user_mounts(config)
     for mount in read_only:
         _mount_args("--ro-bind", mount, workspace_root=sandbox_workspace_root(workspace))

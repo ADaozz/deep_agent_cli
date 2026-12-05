@@ -6,6 +6,7 @@ import asyncio
 import base64
 from contextvars import ContextVar
 from dataclasses import dataclass
+import threading
 from typing import Any, AsyncIterator, ClassVar, Iterator
 import httpx
 import openai
@@ -40,6 +41,13 @@ class _StreamStatus:
 
 
 _STREAM_STATUS: ContextVar[_StreamStatus | None] = ContextVar("deep_agent_stream_status", default=None)
+_HOOKS_LOCK = threading.Lock()
+
+
+def _is_done_sse_line(line: bytes) -> bool:
+    field, separator, value = line.partition(b":")
+    return bool(separator and field == b"data" and value.strip() == b"[DONE]")
+
 
 class _CompletionTrackingStream(httpx.AsyncByteStream):
     """Observe Chat Completions' [DONE], which the SDK consumes internally."""
@@ -54,10 +62,11 @@ class _CompletionTrackingStream(httpx.AsyncByteStream):
             lines = (tail + data).split(b"\n")
             tail = lines.pop()
             for line in lines:
-                field, separator, value = line.partition(b":")
-                if separator and field == b"data" and value.strip() == b"[DONE]":
+                if _is_done_sse_line(line):
                     self._status.done = True
             yield data
+        if tail and _is_done_sse_line(tail):
+            self._status.done = True
 
     async def aclose(self) -> None:
         await self._target.aclose()
@@ -67,12 +76,9 @@ async def _mark_stream_open(response: httpx.Response) -> None:
     # Observe completion markers consumed by the SDK SSE decoder.
     status = _STREAM_STATUS.get()
     if status is not None and response.is_success:
-        if "text/event-stream" in response.headers.get("content-type", ""):
+        if "text/event-stream" in response.headers.get("content-type", "").lower():
             if response.is_stream_consumed:
-                status.done = any(
-                    line.partition(b":")[0] == b"data" and line.partition(b":")[2].strip() == b"[DONE]"
-                    for line in response.content.splitlines()
-                )
+                status.done = any(_is_done_sse_line(line) for line in response.content.splitlines())
             else:
                 response.stream = _CompletionTrackingStream(response.stream, status)
 
@@ -362,9 +368,10 @@ class ProtocolChatOpenAI(ChatOpenAI):
             })
         client = getattr(request_model.root_async_client, "_client", None)
         if isinstance(client, httpx.AsyncClient):
-            hooks = client.event_hooks["response"]
-            if _mark_stream_open not in hooks:
-                hooks.append(_mark_stream_open)
+            with _HOOKS_LOCK:
+                hooks = client.event_hooks["response"]
+                if _mark_stream_open not in hooks:
+                    hooks.append(_mark_stream_open)
         completed = False
         status = _StreamStatus()
         status_token = _STREAM_STATUS.set(status)
@@ -507,19 +514,23 @@ class ChatCompletionsChatOpenAI(ProtocolChatOpenAI):
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         if "messages" in payload:
             source = self._convert_input(input_).to_messages()
-            for original, outbound in zip(source, payload["messages"], strict=False):
-                if isinstance(original, AIMessage):
-                    reasoning = original.additional_kwargs.get("reasoning_content")
-                    if isinstance(reasoning, str) and reasoning:
-                        fields = original.response_metadata.get("deep_agent_reasoning_fields")
-                        # 无来源字段标记时使用 reasoning_content；两个字段均出现时优先使用它。
-                        uses_reasoning = (
-                            isinstance(fields, dict)
-                            and fields.get("reasoning") is True
-                            and fields.get("reasoning_content") is not True
-                        )
-                        field = "reasoning" if uses_reasoning else "reasoning_content"
-                        outbound[field] = reasoning
+            ai_sources = [msg for msg in source if isinstance(msg, AIMessage)]
+            ai_outbound = [
+                msg for msg in payload["messages"]
+                if isinstance(msg, dict) and msg.get("role") == "assistant"
+            ]
+            for original, outbound in zip(ai_sources, ai_outbound, strict=False):
+                reasoning = original.additional_kwargs.get("reasoning_content")
+                if isinstance(reasoning, str) and reasoning:
+                    fields = original.response_metadata.get("deep_agent_reasoning_fields")
+                    # 无来源字段标记时使用 reasoning_content；两个字段均出现时优先使用它。
+                    uses_reasoning = (
+                        isinstance(fields, dict)
+                        and fields.get("reasoning") is True
+                        and fields.get("reasoning_content") is not True
+                    )
+                    field = "reasoning" if uses_reasoning else "reasoning_content"
+                    outbound[field] = reasoning
         return payload
 
 

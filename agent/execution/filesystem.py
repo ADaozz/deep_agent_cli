@@ -9,7 +9,8 @@ from datetime import datetime
 import logging
 import os
 from pathlib import Path, PurePosixPath
-from typing import cast
+import stat
+from typing import Any, cast
 
 from deepagents.backends import CompositeBackend, FilesystemBackend
 from deepagents.backends.utils import (
@@ -44,6 +45,7 @@ from agent.execution.mutations import (
     record_edit_position,
 )
 from agent.execution.policy import SandboxConfig, SandboxMode
+from agent.core.path_rules import atomic_write_beneath, open_file_beneath
 from agent.execution.layout import (
     CONFIG_DENIED,
     INSTALL_READ_ONLY,
@@ -51,6 +53,7 @@ from agent.execution.layout import (
     _component_within,
     _is_within,
     _mount_points,
+    _resolved_protected_files,
     _validate_config,
     _validated_skills_dir,
     agent_install_paths,
@@ -76,25 +79,49 @@ _MOUNT_DELETE = "Permission denied: cannot delete a sandbox mount point"
 _match_start_lines = match_start_lines
 
 
-def filesystem_edit_batch(
+def _write_in_place_beneath(root: Path, rel_parts: Sequence[str], data: bytes) -> None:
+    """In-place dir_fd-safe overwrite preserving the target inode (required for single-file bind mounts)."""
+    fd = open_file_beneath(root, rel_parts, flags=os.O_WRONLY | os.O_CREAT | os.O_TRUNC, create_parents=True)
+    try:
+        view = memoryview(data)
+        written = 0
+        while written < len(view):
+            written += os.write(fd, view[written:])
+    finally:
+        os.close(fd)
+
+
+def _open_and_atomic_replace_edit(
     backend: FilesystemBackend,
     file_path: str,
     ops: Sequence[EditOp],
+    *,
+    preserve_inode: bool = False,
 ) -> BatchEditResult:
-    """Single atomic read -> in-memory apply -> single write for any FilesystemBackend."""
+    """Single dir_fd-safe read -> in-memory apply -> safe write for any FilesystemBackend."""
     try:
         resolved_path = backend._resolve_path(file_path)
     except (OSError, RuntimeError) as e:
         return BatchEditResult(error=f"Error editing file '{file_path}': {e}")
 
-    lock_key = f"host:{os.path.realpath(resolved_path)}"
+    root = backend.cwd.resolve()
+    lock_key = f"host:{resolved_path}"
     with path_mutation_lock(lock_key):
         try:
-            if not resolved_path.exists() or not resolved_path.is_file():
+            try:
+                rel_parts = resolved_path.relative_to(root).parts
+            except ValueError:
+                return BatchEditResult(error=f"Error editing file '{file_path}': path escapes root")
+            if not rel_parts:
                 return BatchEditResult(error=f"Error: File '{file_path}' not found")
-
-            fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                fd = open_file_beneath(root, rel_parts, flags=os.O_RDONLY)
+            except FileNotFoundError:
+                return BatchEditResult(error=f"Error: File '{file_path}' not found")
             with os.fdopen(fd, "r", encoding="utf-8") as f:
+                st = os.fstat(f.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    return BatchEditResult(error=f"Error: File '{file_path}' not found")
                 content = f.read()
 
             merged = apply_edit_batch(content, ops)
@@ -103,27 +130,57 @@ def filesystem_edit_batch(
                 return BatchEditResult(error=error, failed_index=failed_index)
 
             new_content, outcomes = merged
-            flags = os.O_WRONLY | os.O_TRUNC
-            if hasattr(os, "O_NOFOLLOW"):
-                flags |= os.O_NOFOLLOW
-            fd = os.open(resolved_path, flags)
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                f.write(new_content)
-
+            encoded = new_content.encode("utf-8")
+            if preserve_inode:
+                _write_in_place_beneath(root, rel_parts, encoded)
+            else:
+                atomic_write_beneath(root, rel_parts, encoded, create_parents=False, allow_overwrite=True)
             return BatchEditResult(path=file_path, outcomes=outcomes)
         except (OSError, UnicodeDecodeError, UnicodeEncodeError) as e:
             return BatchEditResult(error=f"Error editing file '{file_path}': {e}")
 
 
-class LineNumberedFilesystemBackend(FilesystemBackend):
-    """FilesystemBackend that reports where each edit match actually started.
+def filesystem_edit_batch(
+    backend: FilesystemBackend,
+    file_path: str,
+    ops: Sequence[EditOp],
+    *,
+    preserve_inode: bool = False,
+) -> BatchEditResult:
+    """Single atomic read -> in-memory apply -> single write for any FilesystemBackend."""
+    return _open_and_atomic_replace_edit(backend, file_path, ops, preserve_inode=preserve_inode)
 
-    Read, replace, and write keep the upstream `FilesystemBackend.edit`
-    semantics: the decision comes from the same `perform_string_replacement`
-    helper, the file is read and written exactly once, and error text is
-    unchanged. The only addition is the match start lines, derived from the
-    content already in hand — never a second read or a stored snapshot.
-    """
+
+class LineNumberedFilesystemBackend(FilesystemBackend):
+    """FilesystemBackend that reports where each edit match actually started and writes safely."""
+
+    def __init__(self, *args: Any, preserve_inode: bool = False, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._preserve_inode = preserve_inode
+
+    def write(self, file_path: str, content: str) -> WriteResult:
+        try:
+            resolved_path = self._resolve_path(file_path)
+        except (OSError, RuntimeError) as e:
+            return WriteResult(error=f"Error writing file '{file_path}': {e}")
+        root = self.cwd.resolve()
+        try:
+            rel_parts = resolved_path.relative_to(root).parts
+        except ValueError:
+            return WriteResult(error=f"Error writing file '{file_path}': path escapes root")
+        if not rel_parts:
+            return WriteResult(error=f"Error writing file '{file_path}': target is root directory")
+        lock_key = f"host:{resolved_path}"
+        with path_mutation_lock(lock_key):
+            try:
+                encoded = content.encode("utf-8")
+                if self._preserve_inode:
+                    _write_in_place_beneath(root, rel_parts, encoded)
+                else:
+                    atomic_write_beneath(root, rel_parts, encoded, create_parents=True, allow_overwrite=True)
+                return WriteResult(path=file_path)
+            except (OSError, UnicodeEncodeError) as e:
+                return WriteResult(error=f"Error writing file '{file_path}': {e}")
 
     def edit(
         self,
@@ -132,48 +189,19 @@ class LineNumberedFilesystemBackend(FilesystemBackend):
         new_string: str,
         replace_all: bool = False,  # noqa: FBT001, FBT002
     ) -> EditResult:
-        try:
-            resolved_path = self._resolve_path(file_path)
-        except (OSError, RuntimeError) as e:
-            return EditResult(error=f"Error editing file '{file_path}': {e}")
-
-        lock_key = f"host:{os.path.realpath(resolved_path)}"
-        with path_mutation_lock(lock_key):
-            try:
-                if not resolved_path.exists() or not resolved_path.is_file():
-                    return EditResult(error=f"Error: File '{file_path}' not found")
-
-                # Same secure read as FilesystemBackend.edit; the content is reused
-                # for both replacement and the actual match positions.
-                fd = os.open(resolved_path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-                with os.fdopen(fd, "r", encoding="utf-8") as f:
-                    content = f.read()
-
-                old_string = old_string.replace("\r\n", "\n").replace("\r", "\n")
-                new_string = new_string.replace("\r\n", "\n").replace("\r", "\n")
-
-                result = perform_string_replacement(content, old_string, new_string, replace_all)
-                if isinstance(result, str):
-                    return EditResult(error=result)
-
-                new_content, occurrences = result
-                start_lines = tuple(match_start_lines(content, old_string))
-
-                flags = os.O_WRONLY | os.O_TRUNC
-                if hasattr(os, "O_NOFOLLOW"):
-                    flags |= os.O_NOFOLLOW
-                fd = os.open(resolved_path, flags)
-                with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
-                    f.write(new_content)
-
-                record_edit_position(start_lines=start_lines, occurrences=int(occurrences))
-                return EditResult(path=file_path, occurrences=int(occurrences))
-            except (OSError, UnicodeDecodeError, UnicodeEncodeError) as e:
-                return EditResult(error=f"Error editing file '{file_path}': {e}")
+        batch = filesystem_edit_batch(
+            self, file_path, (EditOp(old_string, new_string, replace_all),),
+            preserve_inode=self._preserve_inode,
+        )
+        if batch.error is not None:
+            return EditResult(error=batch.error)
+        outcome = batch.outcomes[0]
+        record_edit_position(start_lines=outcome.start_lines, occurrences=outcome.occurrences)
+        return EditResult(path=file_path, occurrences=outcome.occurrences)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
         """Apply multiple edits to ``file_path`` atomically (one read, one write, all-or-nothing)."""
-        return filesystem_edit_batch(self, file_path, ops)
+        return filesystem_edit_batch(self, file_path, ops, preserve_inode=self._preserve_inode)
 
     async def aedit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
         return await asyncio.to_thread(self.edit_batch, file_path, ops)
@@ -217,15 +245,13 @@ def _host_contains(root: Path, path: Path) -> bool:
 
 
 def _unfollowed_host_path(backend: BackendProtocol, key: str) -> tuple[Path, Path, bool]:
-    """Return the resolved parent, the final path, and whether that path is a symlink.
-
-    The parent is fully resolved, including intermediate symlinks. The final
-    component is not followed. ``..`` and a symlink that leaves the mount are
-    rejected by the backend's virtual-mode checks.
-    """
+    """Return the resolved parent, the final path, and whether that path is a symlink."""
     resolve = backend._resolve_path
     vpath = key if key.startswith("/") else f"/{key}"
-    if ".." in vpath.split("/") or "~" in vpath or "\x00" in vpath:
+    if len(vpath) > 1:
+        vpath = vpath.rstrip("/") or "/"
+    parts = vpath.split("/")
+    if ".." in parts or "\x00" in vpath or vpath.startswith("/~"):
         raise ValueError("Permission denied: invalid virtual path")
     if vpath in {"/", ""}:
         cwd = backend.cwd
@@ -348,12 +374,14 @@ class _ExactFileBackend(BackendProtocol):
         self.max_file_size_bytes = 10 * 1024 * 1024
         self.denies_mutation = read_only
         self.mutation_error = "Permission denied: mount is read-only"
-        self._files = LineNumberedFilesystemBackend(root_dir=self.host_dir, virtual_mode=True, max_file_size_mb=10)
+        self._files = LineNumberedFilesystemBackend(
+            root_dir=self.host_dir, virtual_mode=True, max_file_size_mb=10, preserve_inode=True,
+        )
         self._virtual = f"/{self.filename}"
 
     def _exact(self, path: str) -> bool:
         normalized = path if path.startswith("/") else f"/{path}"
-        return normalized in {"/", self._virtual}
+        return normalized == "/"
 
     def _resolve_path(self, key: str) -> Path:
         if not self._exact(key):
@@ -612,8 +640,8 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
             for root in hidden_roots:
                 routes[f"{root.as_posix()}/"] = denied
                 directories.append(root.as_posix())
-            for path in config.protected_files:
-                if path.is_dir() or not path.exists():
+            for path in _resolved_protected_files(config):
+                if path.is_dir():
                     continue
                 routes[f"{path.as_posix()}/"] = denied
                 files[path.as_posix()] = _MountPoint(PurePosixPath(path.as_posix()), path, True, True)
@@ -660,18 +688,65 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         entries.sort(key=lambda item: str(item.get("path", "")))
         return LsResult(entries=entries)
 
+    def _is_entry_hidden(self, entry_path: str) -> bool:
+        if not self._full_access():
+            return False
+        return self._protection_error(entry_path, write=False) == CONFIG_DENIED
+
     def ls(self, path: str) -> LsResult:
         normalized = path.rstrip("/") or "/"
-        if self._full_access() and normalized == "/":
-            return self._ls_host_root()
+        if self._full_access():
+            if normalized == "/":
+                return self._ls_host_root()
+            protected = self._protection_error(path, write=False)
+            if protected is not None:
+                return LsResult(error=protected, entries=None)
         try:
             result = super().ls(path)
         except ValueError:
             return LsResult(error=_PATH_ESCAPE, entries=None)
-        return self._present_ls(path, result)
+        presented = self._present_ls(path, result)
+        if presented.error or not presented.entries or not self._full_access():
+            return presented
+        filtered = [e for e in presented.entries if not self._is_entry_hidden(str(e.get("path", "")))]
+        return LsResult(entries=filtered)
 
     async def als(self, path: str) -> LsResult:
         return await asyncio.to_thread(self.ls, path)
+
+    def grep(
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+    ) -> GrepResult:
+        if self._full_access() and path:
+            protected = self._protection_error(path, write=False)
+            if protected is not None:
+                return GrepResult(error=protected)
+        try:
+            kwargs: dict[str, Any] = {}
+            if max_count is not None:
+                kwargs["max_count"] = max_count
+            result = super().grep(pattern, path, glob, **kwargs)
+        except ValueError:
+            return GrepResult(error=_PATH_ESCAPE)
+        if result.error or not result.matches or not self._full_access():
+            return result
+        filtered = [m for m in result.matches if not self._is_entry_hidden(str(m.get("path", "")))]
+        return GrepResult(matches=filtered)
+
+    async def agrep(
+        self,
+        pattern: str,
+        path: str | None = None,
+        glob: str | None = None,
+        *,
+        max_count: int | None = None,
+    ) -> GrepResult:
+        return await asyncio.to_thread(self.grep, pattern, path, glob, max_count=max_count)
 
     def _file_relative(self, destination: str, path: str | None) -> str | None:
         if path in (None, "/"):
@@ -701,6 +776,10 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         return matches
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        if self._full_access() and path:
+            protected = self._protection_error(path, write=False)
+            if protected is not None:
+                return GlobResult(error=protected, matches=None)
         try:
             result = super().glob(pattern, path)
         except ValueError:
@@ -708,10 +787,11 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         if result.error:
             return result
         extra = self._uncovered_file_matches(pattern, path)
-        if not extra:
-            return result
-        matches = [*(result.matches or []), *extra]
-        matches.sort(key=lambda item: str(item.get("path", "")))
+        matches = [*(result.matches or []), *extra] if extra else list(result.matches or [])
+        if self._full_access() and matches:
+            matches = [m for m in matches if not self._is_entry_hidden(str(m.get("path", "")))]
+        if extra:
+            matches.sort(key=lambda item: str(item.get("path", "")))
         return GlobResult(
             matches=matches,
             truncated=result.truncated,
@@ -756,11 +836,14 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         return isinstance(config, SandboxConfig) and config.mode == "full-access"
 
     def _ls_host_root(self) -> LsResult:
-        host = FilesystemBackend(root_dir=Path("/"), virtual_mode=True, max_file_size_mb=10)
-        result = host.ls("/")
+        result = self.default.ls("/")
         if result.error:
             return result
-        entries: list[FileInfo] = [cast(FileInfo, dict(entry)) for entry in result.entries or []]
+        entries: list[FileInfo] = [
+            cast(FileInfo, dict(entry))
+            for entry in (result.entries or [])
+            if not self._is_entry_hidden(str(entry.get("path", "")))
+        ]
         seen = {str(entry.get("path", "")).rstrip("/") or "/" for entry in entries}
         for route in self.routes:
             prefix = route.rstrip("/") or "/"
@@ -780,16 +863,17 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         if not self._full_access():
             return None
         virtual = file_path if file_path.startswith("/") else f"/{file_path}"
+        normalized_virtual = os.path.normpath(virtual)
         try:
-            backend, stripped = self._get_backend_and_key(virtual)
+            backend, stripped = self._get_backend_and_key(normalized_virtual)
             resolve = getattr(backend, "_resolve_path", None)
             host = resolve(stripped) if resolve is not None else None
         except (ValueError, OSError):
-            return None
+            return CONFIG_DENIED if self._virtual_is_hidden(normalized_virtual) else None
         if host is None:
-            return CONFIG_DENIED if self._virtual_is_hidden(virtual) else None
+            return CONFIG_DENIED if self._virtual_is_hidden(normalized_virtual) else None
         skills = self.skills_dir
-        if skills is not None and _component_within(virtual, SKILLS_ROOT) and _is_within(skills, host):
+        if skills is not None and _component_within(normalized_virtual, SKILLS_ROOT) and _is_within(skills, host):
             return None
         if self._touches_hidden(host, write=write):
             return CONFIG_DENIED
@@ -808,10 +892,10 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
                 return True
         config = getattr(self.executor, "config", None)
         if isinstance(config, SandboxConfig):
-            for path in config.protected_files:
-                if host == path or (write and _is_within(host, path) and host != path):
+            for path in _resolved_protected_files(config):
+                if host == path or _is_within(path, host):
                     return True
-                if path.is_dir() and _is_within(path, host):
+                if write and _is_within(host, path) and host != path:
                     return True
         return False
 
@@ -954,20 +1038,13 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         return await asyncio.to_thread(self.edit_batch, file_path, ops)
 
     def delete(self, file_path: str) -> DeleteResult:
-        """Delete a file without removing a mount point or following a symlink.
-
-        Mount roots, single-file mounts, and any path whose removal would
-        unlink a mount source through an alias or a parent directory are
-        rejected. The parent directory is resolved first. If that directory
-        lies in a read-only submount of the virtual route, nothing is removed.
-        A final symlink is unlinked itself and its target is left untouched.
-        """
-        protected = self._protection_error(file_path, write=True)
-        if protected is not None:
-            return DeleteResult(error=protected)
+        """Delete a file without removing a mount point or following a symlink."""
         backend, stripped = self._get_backend_and_key(file_path)
         resolve = getattr(backend, "_resolve_path", None)
         if resolve is None:
+            protected = self._protection_error(file_path, write=True)
+            if protected is not None:
+                return DeleteResult(error=protected)
             if getattr(backend, "denies_mutation", False):
                 return DeleteResult(error=getattr(backend, "mutation_error", "Permission denied: mount is read-only"))
             try:
@@ -980,6 +1057,15 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
             parent, host_path, is_link = _unfollowed_host_path(backend, stripped)
         except (ValueError, OSError):
             return DeleteResult(error=_PATH_ESCAPE)
+        if self._full_access():
+            if self._touches_hidden(parent, write=True):
+                return DeleteResult(error=CONFIG_DENIED)
+            if self._touches_install(parent):
+                return DeleteResult(error=INSTALL_READ_ONLY)
+            if not is_link:
+                protected = self._protection_error(file_path, write=True)
+                if protected is not None:
+                    return DeleteResult(error=protected)
         route = self._route_point(file_path)
         owner = self._more_specific_mount(route, parent) if route is not None else None
         if owner is not None and owner.read_only:

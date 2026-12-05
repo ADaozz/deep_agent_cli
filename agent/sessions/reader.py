@@ -26,6 +26,23 @@ def read_snapshot(
     )
 
 
+def _slice_tail_preserving_turns(messages: list[Any], max_messages: int) -> list[Any]:
+    """Slice at most the trailing window while keeping complete Turn / ToolCall pairs."""
+    if max_messages <= 0 or len(messages) <= max_messages:
+        return messages
+    start = len(messages) - max_messages
+    # Prefer advancing to a HumanMessage boundary inside the window so we never
+    # sever an AIMessage/ToolMessage or execute/write_stdin pair.
+    for idx in range(start, len(messages)):
+        if getattr(messages[idx], "type", None) == "human":
+            return messages[idx:]
+    # Single huge turn longer than max_messages: walk back past orphaned ToolMessages
+    # to include the invoking AIMessage so tool cards remain matched.
+    while start > 0 and getattr(messages[start], "type", None) == "tool":
+        start -= 1
+    return messages[start:]
+
+
 def read_transcript(
     graph, thread_id, *, repository=None, max_messages=None, include_thinking=True,
 ):
@@ -39,7 +56,7 @@ def read_transcript(
     interrupt = classify_interrupt(interrupts, graph, config, state=state) if interrupts else None
     truncated = max_messages is not None and len(messages) > max_messages
     if truncated:
-        messages = messages[-max_messages:]
+        messages = _slice_tail_preserving_turns(messages, max_messages)
     transcript = messages_to_transcript(
         messages, include_thinking=include_thinking,
         turn_timings=repository.turn_timings(thread_id) if repository is not None else None,

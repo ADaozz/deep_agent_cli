@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import logging
 import os
@@ -13,6 +14,7 @@ import tempfile
 import threading
 import time
 from typing import Any
+import zlib
 
 from agent.ssh.askpass import AskPassSession
 from agent.ssh.config import SSHHostProfile
@@ -41,15 +43,16 @@ MAX_TRANSFER_BYTES = 50 * 1024 * 1024
 _WORKER_PATH = Path(__file__).resolve().parents[1] / "execution" / "worker.py"
 _REMOTE_EXT_PATH = Path(__file__).with_name("remote_ext.py")
 
-# Executed remotely by python3 -u -c '...'; reads exact N bytes from raw fd 0 so
-# the subsequent JSON control stream on fd 0 starts at byte N cleanly.
+# Executed remotely by python3 -I -S -u -c '...'; reads exact N bytes from raw fd 0 so
+# the subsequent JSON control stream on fd 0 starts at byte N cleanly. Supports zlib payloads.
 _BOOTSTRAP_LOADER = (
-    'import os,sys;n=int(sys.argv[1]);b=bytearray()\n'
+    'import os,sys,zlib;n=int(sys.argv[1]);b=bytearray()\n'
     'while len(b)<n:\n'
     ' c=os.read(0,n-len(b))\n'
     ' if not c:sys.exit(2)\n'
     ' b+=c\n'
-    'exec(compile(bytes(b),"<ssh-worker>","exec"),{"__name__":"deep_agent_ssh_worker"})'
+    'src=zlib.decompress(bytes(b)) if b[:1]==b"x" else bytes(b)\n'
+    'exec(compile(src,"<ssh-worker>","exec"),{"__name__":"deep_agent_ssh_worker"})'
 )
 
 
@@ -66,16 +69,16 @@ class SSHDisconnectedError(SSHError):
 
 
 def build_remote_worker_bootstrap() -> bytes:
-    """Assemble the pure-stdlib remote worker script (worker.py + remote_ext.py + main())."""
+    """Assemble and zlib-compress the pure-stdlib remote worker script (worker.py + remote_ext.py + main())."""
     base = _WORKER_PATH.read_text(encoding="utf-8")
     ext = _REMOTE_EXT_PATH.read_text(encoding="utf-8")
     combined = f"{base}\n\n# --- SSH remote extension ---\n{ext}\n\nmain()\n"
-    return combined.encode("utf-8")
+    return zlib.compress(combined.encode("utf-8"), level=6)
 
 
 def remote_worker_shell_command(bootstrap_len: int) -> str:
     """Remote command passed to OpenSSH to receive bootstrap bytes and start the Worker."""
-    return f"python3 -u -c '{_BOOTSTRAP_LOADER}' {int(bootstrap_len)}"
+    return f"python3 -I -S -u -c '{_BOOTSTRAP_LOADER}' {int(bootstrap_len)}"
 
 
 def _sftp_quote(path: str) -> str:
@@ -121,6 +124,8 @@ class SSHConnection:
         self._sock_dir: Path | None = None
         self._socket_path: Path | None = None
         self._master: subprocess.Popen[bytes] | None = None
+        self._stderr_chunks: deque[bytes] = deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
         self._forwards: dict[int, tuple[str, int]] = {}  # local_port -> (bind_addr, remote_port)
         self._closed = False
         self._last_error = ""
@@ -145,7 +150,7 @@ class SSHConnection:
             "-o", "ServerAliveCountMax=3",
         ]
         if self.known_hosts is not None:
-            opts += ["-o", f"UserKnownHostsFile={self.known_hosts}"]
+            opts += ["-o", f'UserKnownHostsFile="{self.known_hosts}"']
         if self.profile.port is not None:
             opts += ["-p", str(self.profile.port)]
         if self.profile.user is not None:
@@ -200,16 +205,41 @@ class SSHConnection:
                 self._cleanup_dir()
                 raise SSHError(f"Failed to start OpenSSH ({self.ssh_bin}): {exc}") from exc
             self._master = proc
+            self._stderr_chunks.clear()
+            if proc.stderr is not None:
+                stderr_pipe = proc.stderr
+                chunks = self._stderr_chunks
+
+                def _drain_stderr() -> None:
+                    try:
+                        while True:
+                            data = stderr_pipe.read(4096)
+                            if not data:
+                                break
+                            chunks.append(data)
+                    except OSError:
+                        pass
+                    finally:
+                        try:
+                            stderr_pipe.close()
+                        except OSError:
+                            pass
+
+                drain = threading.Thread(
+                    target=_drain_stderr,
+                    name=f"ssh-stderr-{self.profile.alias[:12]}",
+                    daemon=True,
+                )
+                self._stderr_thread = drain
+                drain.start()
 
         deadline = time.monotonic() + max(3.0, effective_timeout)
         while time.monotonic() < deadline:
             if proc.poll() is not None:
-                stderr_text = ""
-                if proc.stderr is not None:
-                    try:
-                        stderr_text = proc.stderr.read().decode("utf-8", "replace").strip()
-                    except OSError:
-                        pass
+                drain = self._stderr_thread
+                if drain is not None:
+                    drain.join(timeout=1.0)
+                stderr_text = b"".join(self._stderr_chunks).decode("utf-8", "replace").strip()
                 self._last_error = stderr_text or f"ssh exited with code {proc.returncode}"
                 self.close()
                 if _looks_like_auth_failure(self._last_error):
@@ -339,7 +369,7 @@ class SSHConnection:
             "-o", "StrictHostKeyChecking=yes",
         ]
         if self.known_hosts is not None:
-            cmd += ["-o", f"UserKnownHostsFile={self.known_hosts}"]
+            cmd += ["-o", f'UserKnownHostsFile="{self.known_hosts}"']
         if self.profile.port is not None:
             cmd += ["-P", str(self.profile.port)]
         if self.profile.identity_file:

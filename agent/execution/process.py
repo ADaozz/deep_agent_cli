@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Callable, Iterable
 from codecs import IncrementalDecoder, getincrementaldecoder
 from dataclasses import dataclass
@@ -180,12 +181,73 @@ def _decode_tail_snapshot(data: bytes) -> str:
     return getincrementaldecoder("utf-8")(errors="replace").decode(data)
 
 
-class _OutputCollector:
-    """收集一条命令合并后的 stdout/stderr：流式推送、截断并写日志。
+_TAIL_SNAPSHOT_MIN_INTERVAL = 0.05
 
-    超过 ``max_output_bytes`` 后仍把新增输出写入有界 ``_pending``，供轮询读取。
-    append / take_pending / snapshot 共用同一把锁。
-    """
+
+class _ByteRingBuffer:
+    """O(1)-amortized byte-bounded ring buffer avoiding O(N) bytearray front-memmoves."""
+
+    __slots__ = ("_chunks", "_size", "_limit")
+
+    def __init__(self, limit: int) -> None:
+        self._chunks: deque[bytes] = deque()
+        self._size = 0
+        self._limit = max(0, limit)
+
+    def __bool__(self) -> bool:
+        return self._size > 0
+
+    def clear(self) -> None:
+        self._chunks.clear()
+        self._size = 0
+
+    def append(self, data: bytes) -> None:
+        if not data:
+            return
+        limit = self._limit
+        if limit <= 0:
+            self.clear()
+            return
+        n = len(data)
+        if n >= limit:
+            self._chunks.clear()
+            self._chunks.append(data[-limit:])
+            self._size = limit
+            return
+        self._chunks.append(data)
+        self._size += n
+        excess = self._size - limit
+        while excess > 0 and self._chunks:
+            head = self._chunks[0]
+            hlen = len(head)
+            if hlen <= excess:
+                self._chunks.popleft()
+                self._size -= hlen
+                excess -= hlen
+            else:
+                self._chunks[0] = head[excess:]
+                self._size -= excess
+                excess = 0
+
+    def to_bytes(self, *, drop_utf8_head: bool = True) -> bytes:
+        if not self._chunks:
+            return b""
+        raw = self._chunks[0] if len(self._chunks) == 1 else b"".join(self._chunks)
+        if not drop_utf8_head or not raw:
+            return raw
+        idx = 0
+        end = min(3, len(raw))
+        while idx < end and (raw[idx] & 0xC0) == 0x80:
+            idx += 1
+        return raw[idx:] if idx else raw
+
+    def write_to_fd(self, fd: int) -> None:
+        for chunk in self._chunks:
+            _write_all(fd, chunk)
+
+
+class _OutputCollector:
+    """收集一条命令合并后的 stdout/stderr：O(N) 环形缓冲、超限落盘与节流快照。"""
 
     def __init__(
         self,
@@ -206,15 +268,17 @@ class _OutputCollector:
         self.thread_id = thread_id
         self._redactor = StreamingSecretRedactor(redaction_provider) if redaction_provider is not None else None
         self.decoder: IncrementalDecoder = getincrementaldecoder("utf-8")(errors="replace")
-        self.tail_bytes = bytearray()
+        self._tail = _ByteRingBuffer(max_output_bytes)
         self.total_bytes = 0
         self.truncated = False
-        self._pending_bytes = bytearray()
+        self._pending = _ByteRingBuffer(max_output_bytes)
         self._lock = threading.RLock()
         self.log_fd: int | None = None
         self.log_directory_fd: int | None = None
         self.log_name: str | None = None
         self.log_error: str | None = None
+        self._last_snapshot_at = 0.0
+        self._snapshot_dirty = False
 
     def _emit_output(self, content: str, *, stream: str) -> None:
         if not content:
@@ -253,56 +317,54 @@ class _OutputCollector:
             except OSError:
                 pass
 
-    def _append_pending_text(self, text: str) -> None:
-        if not text:
-            return
+    def _record_log_and_tail_locked(self, data: bytes) -> None:
         max_output_bytes = self.max_output_bytes
-        if max_output_bytes <= 0:
-            self._pending_bytes.clear()
+        if not self.truncated and self.total_bytes + len(data) > max_output_bytes:
+            self.truncated = True
+            if self.log_fd is None and self.log_error is None:
+                try:
+                    self.log_fd, self.log_directory_fd, self.log_name = _create_exec_log(self.workspace_root)
+                    self._tail.write_to_fd(self.log_fd)
+                    _write_all(self.log_fd, data)
+                except OSError as exc:
+                    self._discard_log(exc)
+        elif self.log_fd is not None:
+            try:
+                _write_all(self.log_fd, data)
+            except OSError as exc:
+                self._discard_log(exc)
+        self.total_bytes += len(data)
+        self._tail.append(data)
+
+    def _maybe_emit_tail_snapshot_locked(self, *, force: bool = False) -> None:
+        if not self.truncated:
             return
-        self._pending_bytes.extend(text.encode("utf-8"))
-        if len(self._pending_bytes) > max_output_bytes:
-            del self._pending_bytes[:-max_output_bytes]
-            _drop_partial_character_head(self._pending_bytes)
+        now = time.monotonic()
+        if not force and (now - self._last_snapshot_at) < _TAIL_SNAPSHOT_MIN_INTERVAL:
+            self._snapshot_dirty = True
+            return
+        self._last_snapshot_at = now
+        self._snapshot_dirty = False
+        current_tail = _decode_tail_snapshot(self._tail.to_bytes())
+        self._emit_output(current_tail, stream="tail_snapshot")
 
     def _ingest_safe_text_locked(self, safe_text: str) -> None:
         """Write already-redacted text to log, rolling tail, unread window, and UI stream."""
         if not safe_text:
             return
         safe_bytes = safe_text.encode("utf-8")
-        max_output_bytes = self.max_output_bytes
-        remaining = max(0, max_output_bytes - self.total_bytes)
-        if not self.truncated and self.total_bytes + len(safe_bytes) > max_output_bytes:
-            self.truncated = True
-            if self.log_fd is None and self.log_error is None:
-                try:
-                    self.log_fd, self.log_directory_fd, self.log_name = _create_exec_log(self.workspace_root)
-                    _write_all(self.log_fd, self.tail_bytes)
-                    _write_all(self.log_fd, safe_bytes)
-                except OSError as exc:
-                    self._discard_log(exc)
-        elif self.log_fd is not None:
-            try:
-                _write_all(self.log_fd, safe_bytes)
-            except OSError as exc:
-                self._discard_log(exc)
-        self._append_pending_text(safe_text)
-        self.total_bytes += len(safe_bytes)
-        if max_output_bytes <= 0:
-            self.tail_bytes.clear()
-        else:
-            self.tail_bytes.extend(safe_bytes)
-            if len(self.tail_bytes) > max_output_bytes:
-                del self.tail_bytes[:-max_output_bytes]
-                _drop_partial_character_head(self.tail_bytes)
+        remaining = max(0, self.max_output_bytes - self.total_bytes)
+        was_truncated = self.truncated
+        self._record_log_and_tail_locked(safe_bytes)
+        self._pending.append(safe_bytes)
         if remaining > 0:
-            accepted_bytes = safe_bytes[:remaining]
-            accepted_text = _decode_tail_snapshot(accepted_bytes)
+            accepted_text = (
+                safe_text if remaining >= len(safe_bytes) else _decode_tail_snapshot(safe_bytes[:remaining])
+            )
             if accepted_text:
                 self._emit_output(accepted_text, stream="merged")
         if self.truncated:
-            current_tail = _decode_tail_snapshot(bytes(self.tail_bytes))
-            self._emit_output(current_tail, stream="tail_snapshot")
+            self._maybe_emit_tail_snapshot_locked(force=not was_truncated)
 
     def append(self, raw: bytes) -> None:
         if not raw:
@@ -315,74 +377,57 @@ class _OutputCollector:
                     if safe_text:
                         self._ingest_safe_text_locked(safe_text)
                 return
-            max_output_bytes = self.max_output_bytes
-            remaining = max(0, max_output_bytes - self.total_bytes)
+            remaining = max(0, self.max_output_bytes - self.total_bytes)
+            was_truncated = self.truncated
             accepted = raw[:remaining] if remaining > 0 else b""
             overflow = raw[remaining:] if remaining < len(raw) else b""
-            if not self.truncated and self.total_bytes + len(raw) > max_output_bytes:
-                self.truncated = True
-                if self.log_fd is None and self.log_error is None:
-                    try:
-                        self.log_fd, self.log_directory_fd, self.log_name = _create_exec_log(self.workspace_root)
-                        _write_all(self.log_fd, self.tail_bytes)
-                        _write_all(self.log_fd, raw)
-                    except OSError as exc:
-                        self._discard_log(exc)
-            elif self.log_fd is not None:
-                try:
-                    _write_all(self.log_fd, raw)
-                except OSError as exc:
-                    self._discard_log(exc)
-            # Always decode new bytes into the unread UTF-8 byte window, even after truncation.
-            # Emit only the pre-truncation prefix on "merged" before switching to snapshots.
+            self._record_log_and_tail_locked(raw)
             accepted_text = self.decoder.decode(accepted) if accepted else ""
             if accepted_text:
-                self._append_pending_text(accepted_text)
+                self._pending.append(accepted_text.encode("utf-8"))
             overflow_text = self.decoder.decode(overflow) if overflow else ""
             if overflow_text:
-                self._append_pending_text(overflow_text)
-            self.total_bytes += len(raw)
-            if max_output_bytes <= 0:
-                self.tail_bytes.clear()
-            else:
-                self.tail_bytes.extend(raw)
-                if len(self.tail_bytes) > max_output_bytes:
-                    del self.tail_bytes[:-max_output_bytes]
-                    _drop_partial_character_head(self.tail_bytes)
+                self._pending.append(overflow_text.encode("utf-8"))
             if accepted_text:
                 self._emit_output(accepted_text, stream="merged")
             if self.truncated:
-                current_tail = _decode_tail_snapshot(bytes(self.tail_bytes))
-                self._emit_output(current_tail, stream="tail_snapshot")
+                self._maybe_emit_tail_snapshot_locked(force=not was_truncated)
 
     def flush(self) -> None:
-        """刷新解码器与流式脱敏尾部缓冲，处理末尾不完整的多字节序列。"""
+        """刷新解码器、流式脱敏尾部缓冲与截断快照，处理末尾不完整的多字节序列。"""
         with self._lock:
             tail = self.decoder.decode(b"", final=True)
             if self._redactor is not None:
                 safe_text = (self._redactor.feed(tail) if tail else "") + self._redactor.flush()
                 if safe_text:
                     self._ingest_safe_text_locked(safe_text)
+                if self._snapshot_dirty:
+                    self._maybe_emit_tail_snapshot_locked(force=True)
                 return
-            if not tail:
-                return
-            self._append_pending_text(tail)
-            if not self.truncated:
-                self._emit_output(tail, stream="merged")
+            if tail:
+                tail_bytes = tail.encode("utf-8")
+                self._record_log_and_tail_locked(tail_bytes)
+                self._pending.append(tail_bytes)
+                if not self.truncated:
+                    self._emit_output(tail, stream="merged")
+                else:
+                    self._snapshot_dirty = True
+            if self._snapshot_dirty:
+                self._maybe_emit_tail_snapshot_locked(force=True)
 
     def take_pending(self) -> str:
         """Return and clear decoded text produced since the previous take (UTF-8 byte bounded)."""
         with self._lock:
-            if not self._pending_bytes:
+            if not self._pending:
                 return ""
-            text = bytes(self._pending_bytes).decode("utf-8", errors="replace")
-            self._pending_bytes.clear()
+            text = _decode_tail_snapshot(self._pending.to_bytes())
+            self._pending.clear()
             return text
 
     def tail_text(self) -> str:
-        """Return the bounded rolling tail decoded as UTF-8."""
+        """Return the bounded rolling tail decoded safely as UTF-8."""
         with self._lock:
-            return bytes(self.tail_bytes).decode("utf-8", errors="replace") if self.tail_bytes else ""
+            return _decode_tail_snapshot(self._tail.to_bytes()) if self._tail else ""
 
     def log_metadata(self) -> dict[str, Any]:
         """Return unified truncation and log-path metadata without judging exit status."""

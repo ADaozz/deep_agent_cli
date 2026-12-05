@@ -179,7 +179,10 @@ class ApprovalJournal:
 
 def _call_key(thread, role, message, call):
     fields = [thread, role, message.id, call["id"], call["name"], call["args"]]
-    return f"{thread}:{sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False).encode()).hexdigest()}"
+    return f"{thread}:{sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()}"
+
+
+_SYNC_REVIEW_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-approval")
 
 
 class _BatchReview(HumanInTheLoopMiddleware):
@@ -302,10 +305,20 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
         } for call in message.tool_calls}
         update = _BatchReview(configs).after_model(state, runtime)
         if update:
-            # HITL removes rejected calls from the AI message before tool dispatch.
+            # HITL keeps only human-approved calls on the updated AIMessage; removed calls were rejected.
+            updated_ai = next(
+                (msg for msg in (update.get("messages") or ()) if isinstance(msg, AIMessage)),
+                None,
+            )
+            surviving_ids = {
+                str(c.get("id") or "")
+                for c in (updated_ai.tool_calls if updated_ai is not None else ())
+            }
             for call in message.tool_calls:
-                if decisions[call["id"]].decision == "ask":
-                    self.journal.transition(keys[call["id"]], "pending", "approved")
+                cid = str(call["id"])
+                if decisions[cid].decision == "ask":
+                    target_exec = "approved" if cid in surviving_ids else "rejected"
+                    self.journal.transition(keys[cid], "pending", target_exec)
         return update
 
     def after_model(self, state, runtime):
@@ -313,10 +326,7 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
             asyncio.get_running_loop()
         except RuntimeError:
             return asyncio.run(self.aafter_model(state, runtime))
-        # A library caller may invoke the synchronous graph inside an asyncio
-        # application. Keep LangGraph's context without nesting event loops.
-        with ThreadPoolExecutor(max_workers=1) as pool:
-            return pool.submit(copy_context().run, asyncio.run, self.aafter_model(state, runtime)).result()
+        return _SYNC_REVIEW_POOL.submit(copy_context().run, asyncio.run, self.aafter_model(state, runtime)).result()
 
     def _check_call_decision(self, thread, message, call):
         """Evaluate journal decision & revocable static rules without mutating journal state."""
@@ -380,7 +390,11 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
     def _before_tool(self, request):
         call = request.tool_call
         thread = request.runtime.config["configurable"]["thread_id"]
-        message = next(m for m in reversed(request.state["messages"]) if isinstance(m, AIMessage))
+        message = next((m for m in reversed(request.state["messages"]) if isinstance(m, AIMessage)), None)
+        if message is None:
+            return None, ToolMessage(
+                content="缺少审批上下文，操作已阻止。", name=call["name"], tool_call_id=call["id"], status="error",
+            )
         call_id = str(call.get("id") or "")
         coordinator = self._edit_coordinator
         if coordinator is not None and call_id:

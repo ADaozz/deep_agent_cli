@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import logging
@@ -244,6 +245,9 @@ class SSHExecutionBackend(SandboxBackendProtocol):
                     new_conn.close()
                 except Exception:  # noqa: BLE001
                     pass
+                if saved_forwards:
+                    self._saved_forwards_for_restore = dict(saved_forwards)
+                    self._restore_forwards_on_activate = True
                 self.mark_disconnected(str(exc))
                 if isinstance(exc, Exception):
                     return False
@@ -464,7 +468,7 @@ class SSHExecutionBackend(SandboxBackendProtocol):
 
     # ---- BackendProtocol File Tools ----
 
-    _READONLY_FS_ACTIONS = frozenset({"ls", "read", "glob", "grep", "stat"})
+    _READONLY_FS_ACTIONS = frozenset({"ls", "read", "read_bytes", "glob", "grep", "stat"})
 
     def _fs_call(self, action: str, payload: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
         try:
@@ -496,6 +500,12 @@ class SSHExecutionBackend(SandboxBackendProtocol):
         raw = file_path.strip()
         if "\x00" in raw or ".." in raw.split("/"):
             return False
+        if raw == "~" or raw.startswith("~/"):
+            remote_home = str(self.remote_info.get("home") or "").strip()
+            if not remote_home.startswith("/"):
+                return False
+            expanded = remote_home if raw == "~" else posixpath.join(remote_home, raw[2:])
+            return self._is_within_dir(expanded, self.workspace_root)
         if not raw.startswith("/"):
             return True
         return self._is_within_dir(raw, self.workspace_root)
@@ -692,11 +702,16 @@ class SSHExecutionBackend(SandboxBackendProtocol):
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
         responses: list[FileDownloadResponse] = []
         for path in paths:
-            res = self.read(path, offset=0, limit=1_000_000)
-            if res.error or res.file_data is None:
-                responses.append(FileDownloadResponse(path=path, content=None, error=res.error or "file_not_found"))
+            res = self._fs_call("read_bytes", {"path": path}, timeout=20.0)
+            if res.get("error") or not isinstance(res.get("content_b64"), str):
+                responses.append(FileDownloadResponse(path=path, content=None, error=res.get("error") or "file_not_found"))
                 continue
-            responses.append(FileDownloadResponse(path=path, content=res.file_data["content"].encode("utf-8")))
+            try:
+                raw_bytes = base64.b64decode(res["content_b64"].encode("ascii"))
+            except (ValueError, UnicodeEncodeError):
+                responses.append(FileDownloadResponse(path=path, content=None, error="invalid binary payload"))
+                continue
+            responses.append(FileDownloadResponse(path=path, content=raw_bytes))
         return responses
 
     # ---- Controlled Local <-> Remote SFTP Transfer ----

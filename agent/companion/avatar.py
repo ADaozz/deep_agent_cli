@@ -70,6 +70,7 @@ class Avatar:
         self.deadline = 0.0
         self.timer = None
         self.static = False
+        self._slow_frames = 0
         self.sixel_size = None
         self.sixels = {}
         self.pending = None
@@ -134,13 +135,16 @@ class Avatar:
             self.replies = GraphicsReplies(parser, reply)
             app.input.vt100_parser = self.replies
         if self.replies:
-            # Some POSIX terminals supply pixel geometry only through ioctl.
+            # Some POSIX terminals supply pixel geometry only through ioctl; others
+            # (returning 0x0 here) report it asynchronously via CSI 16t — never wipe
+            # a valid CSI 16t cell measurement on resize.
             try:
                 rows, cols, w, h = struct.unpack("4H", fcntl.ioctl(
                     app.output.fileno(), termios.TIOCGWINSZ, bytes(8)))
-                self.cell = (w // cols, h // rows) if cols and rows and w >= cols and h >= rows else None
+                if cols and rows and w >= cols and h >= rows:
+                    self.cell = (w // cols, h // rows)
             except OSError:
-                self.cell = None
+                pass
             app.output.write_raw(QUERY if first else ESC + "[16t")
             app.output.flush()
 
@@ -167,6 +171,7 @@ class Avatar:
         self.sixel_size = None
         self.sixels.clear()
         self.static = False
+        self._slow_frames = 0
 
     def before_render(self, app):
         self.request = None
@@ -270,7 +275,11 @@ class Avatar:
             app.output.flush()
             self.shown = key
             if monotonic() - start >= delay:
-                self.static = True
+                self._slow_frames += 1
+                if self._slow_frames >= 3:
+                    self.static = True
+            else:
+                self._slow_frames = 0
         if self.deadline:
             self.timer = app.loop.call_later(max(0.0, self.deadline - monotonic()), app.invalidate)
 

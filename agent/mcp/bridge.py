@@ -49,6 +49,9 @@ class SyncAsyncBridge:
         timeout: float | None,
         cancel_event: threading.Event | None = None,
     ) -> Any:
+        if threading.current_thread() is self._thread:
+            coro.close()
+            raise RuntimeError("SyncAsyncBridge.call() cannot be invoked from the MCP event loop thread")
         future = self._submit(coro)
         return self._wait(future, timeout=timeout, cancel_event=cancel_event)
 
@@ -68,26 +71,41 @@ class SyncAsyncBridge:
         timeout: float | None,
         cancel_event: threading.Event | None = None,
     ) -> Any:
-        """Await the existing bridge loop without blocking the caller's loop."""
+        """Await the existing bridge loop with event-driven wakeup (zero 50ms polling penalty)."""
         future = self._submit(coro)
+        wrapped = asyncio.wrap_future(future)
         deadline = None if timeout is None else time.monotonic() + timeout
         try:
+            if cancel_event is None:
+                try:
+                    return await asyncio.wait_for(asyncio.shield(wrapped), timeout=timeout)
+                except TimeoutError:
+                    raise MCPCallTimeout(
+                        "MCP call timed out" if timeout is None else f"MCP call timed out after {timeout:.0f}s"
+                    ) from None
+                except (asyncio.CancelledError, FutureCancelled):
+                    if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+                        raise
+                    raise MCPCallCancelled("Cancelled by user.") from None
             while True:
-                if cancel_event is not None and cancel_event.is_set():
+                if cancel_event.is_set():
                     raise MCPCallCancelled("Cancelled by user.")
-                if future.done():
-                    try:
-                        return future.result()
-                    except FutureCancelled as exc:
-                        raise MCPCallCancelled("Cancelled by user.") from exc
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     raise MCPCallTimeout(f"MCP call timed out after {timeout:.0f}s")
-                await asyncio.sleep(.05 if remaining is None else min(.05, remaining))
+                step = 0.05 if remaining is None else min(0.05, remaining)
+                try:
+                    return await asyncio.wait_for(asyncio.shield(wrapped), timeout=step)
+                except TimeoutError:
+                    continue
+                except (asyncio.CancelledError, FutureCancelled):
+                    if asyncio.current_task() is not None and asyncio.current_task().cancelling():
+                        raise
+                    raise MCPCallCancelled("Cancelled by user.") from None
         except (asyncio.CancelledError, MCPCallCancelled, MCPCallTimeout):
             future.cancel()
             # Concurrent Future cancellation is acknowledged before the asyncio
-            # task has unwound. Join only this request, on its owning loop.
+            # task has unwound. Join only this request, shielded from outer cancel.
             async def join_request() -> None:
                 tasks = [
                     task for task in asyncio.all_tasks()
@@ -97,10 +115,10 @@ class SyncAsyncBridge:
                     await asyncio.gather(*tasks, return_exceptions=True)
 
             try:
-                await asyncio.wait_for(
-                    asyncio.wrap_future(self._submit(join_request())), timeout=2,
+                await asyncio.shield(
+                    asyncio.wait_for(asyncio.wrap_future(self._submit(join_request())), timeout=2)
                 )
-            except (TimeoutError, RuntimeError):
+            except (TimeoutError, RuntimeError, asyncio.CancelledError):
                 pass  # A closing manager drains the bridge; cleanup is bounded.
             raise
 

@@ -77,7 +77,7 @@ from agent.cli.formatting import (
     _fit_footer_line,
     _truncate_cells,
 )
-from agent.cli.clipboard import ClipboardAdapter, ClipboardError, copy_to_clipboard
+from agent.cli.clipboard import ClipboardAdapter, ClipboardError, copy_to_clipboard, write_osc52
 from agent.version import package_version
 from agent.cli.commands import command_table
 from agent.cli.completion import SlashCompleter, model_display_name
@@ -479,7 +479,8 @@ class CliApplication:
             on_select_outside=self.transcript._select_below_transcript,
         )
         self.editor_control = _EditorScrollControl(
-            buffer=self.buffer, focusable=True, on_scroll=self.transcript.scroll_transcript,
+            buffer=self.buffer, focusable=True, focus_on_click=True,
+            on_scroll=self.transcript.scroll_transcript,
             on_select_outside=self.transcript._select_below_transcript,
             input_processors=[
                 _PastedContentProcessor(self.drafts.pasted),
@@ -487,7 +488,8 @@ class CliApplication:
             ],
         )
         self.secret_editor = _EditorScrollControl(
-            buffer=self.secret_buffer, focusable=True, on_scroll=self.transcript.scroll_transcript,
+            buffer=self.secret_buffer, focusable=True, focus_on_click=True,
+            on_scroll=self.transcript.scroll_transcript,
             on_select_outside=self.transcript._select_below_transcript,
             input_processors=[PasswordProcessor(char="•")],
         )
@@ -496,7 +498,7 @@ class CliApplication:
             max_visible=display_limits.completion_menu_lines,
             on_accept=lambda: self.run_dispatch._accept_command_completion(self.buffer),
             invalidate=lambda: self.application.invalidate(),
-            terminal_rows=lambda: self.application.output.get_size().rows,
+            terminal_rows=lambda: self._terminal_size()[1],
             on_select_outside=self.transcript._select_below_transcript,
         )
         self.completion_window = Window(
@@ -1228,10 +1230,18 @@ class CliApplication:
         await self.sessions.resume(arg)
 
     def _clear_secret_buffer(self) -> None:
-        """Erase the isolated secret editor buffer, including undo/redo stacks."""
+        """Erase the isolated secret editor buffer, undo/redo stacks, and prompt_toolkit kill-ring."""
         self.secret_buffer.reset(append_to_history=False)
         self.secret_buffer._undo_stack.clear()
         self.secret_buffer._redo_stack.clear()
+        app = getattr(self, "application", None)
+        clipboard = getattr(app, "clipboard", None)
+        if clipboard is not None:
+            ring = getattr(clipboard, "_ring", None)
+            if ring is not None and hasattr(ring, "clear"):
+                ring.clear()
+            if hasattr(clipboard, "set_text"):
+                clipboard.set_text("")
 
     @property
     def attached_execution_id(self) -> str | None:
@@ -1685,12 +1695,23 @@ class CliApplication:
     def _editor_width(self) -> int:
         return max(1, self._width() - get_cwidth(EDITOR_PROMPT))
 
+    def _terminal_size(self) -> tuple[int, int]:
+        """Return (columns, rows) safely even when the PTY is detached or closed."""
+        app = getattr(self, "application", None)
+        if app is None:
+            return 100, 30
+        try:
+            size = app.output.get_size()
+            return max(1, int(size.columns)), max(1, int(size.rows))
+        except (OSError, ValueError, AttributeError):
+            return 100, 30
+
     def _companion_geometry(self) -> tuple[int, int]:
         if not hasattr(self, "application"):
             return 0, 0
-        size = self.application.output.get_size()
+        cols, rows = self._terminal_size()
         return geometry(
-            size.columns, size.rows, editor_bottom_rows=FOOTER_LINES + EDITOR_PADDING_LINES
+            cols, rows, editor_bottom_rows=FOOTER_LINES + EDITOR_PADDING_LINES
         )
 
     def _companion_viewport(self) -> tuple[int, int]:
@@ -1698,24 +1719,24 @@ class CliApplication:
         return max(0, width - 4), height
 
     def _width(self) -> int:
-        try:
-            columns = self.application.output.get_size().columns
-        except Exception:  # noqa: BLE001
-            columns = 100
+        columns, _rows = self._terminal_size()
         right, _ = self._companion_geometry()
         return max(1, columns - right - bool(right))
-
 
     def _queue_clipboard_copy(self, content: str) -> None:
         self.lifecycle.spawn(self._copy_selection(content), stop=TaskStop.CANCEL, name="clipboard-copy")
 
     async def _copy_selection(self, content: str) -> None:
         try:
-            await self._run_blocking(copy_to_clipboard, content, output=self.application.output)
+            await self._run_blocking(copy_to_clipboard, content, output=None)
         except ClipboardError as exc:
-            self.set_status(f"Could not copy selection: {exc}")
-        else:
-            self.set_status("Selection copied to clipboard")
+            # Fall back to OSC 52 on the UI event loop thread (never write raw escape codes from worker thread).
+            try:
+                write_osc52(content, self.application.output)
+            except ClipboardError:
+                self.set_status(f"Could not copy selection: {exc}")
+                return
+        self.set_status("Selection copied to clipboard")
 
     def _auto_refresh_interval(self) -> float | None:
         from agent.cli.state import ToolBlock
@@ -1798,7 +1819,7 @@ class CliApplication:
 
     def _queue_height(self) -> Dimension:
         self._queue_text()
-        rows = self.application.output.get_size().rows
+        _cols, rows = self._terminal_size()
         height = min(self._queue_preview_cache[2], max(1, rows // 3))
         # Preferred, not exact: the queue sits above the status line and must
         # yield rows on a short terminal so Working stays next to the editor.

@@ -22,6 +22,35 @@ class SteeringState(AgentState):
     steering_replan: NotRequired[bool]
 
 
+_TOOL_USE_BLOCK_TYPES = frozenset({"tool_use", "function_call", "server_tool_use"})
+
+
+def _strip_tool_proposals(message: AIMessage) -> AIMessage:
+    """Remove unexecuted tool proposals from tool_calls, content blocks, and metadata."""
+    content = message.content
+    if isinstance(content, list):
+        content = [
+            block for block in content
+            if not (isinstance(block, dict) and block.get("type") in _TOOL_USE_BLOCK_TYPES)
+        ]
+    meta = dict(message.response_metadata)
+    if isinstance(meta.get("output"), list):
+        meta["output"] = [
+            item for item in meta["output"]
+            if not (isinstance(item, dict) and item.get("type") in _TOOL_USE_BLOCK_TYPES)
+        ]
+    return message.model_copy(update={
+        "content": content,
+        "tool_calls": [],
+        "invalid_tool_calls": [],
+        "additional_kwargs": {
+            key: value for key, value in message.additional_kwargs.items()
+            if key != "tool_calls"
+        },
+        "response_metadata": meta,
+    })
+
+
 class SteeringMiddleware(AgentMiddleware):
     """Apply steering before the next model call or before proposed tools start."""
 
@@ -45,16 +74,10 @@ class SteeringMiddleware(AgentMiddleware):
         if text is None:
             return response
         # A proposed tool call has not reached approval or execution yet. Remove it
-        # from the model result so both paths replan with the new user message.
+        # from the model result (including Responses/Anthropic content blocks) so both
+        # paths replan cleanly with the new user message without orphaned tool_call_ids.
         messages = [
-            message.model_copy(update={
-                "tool_calls": [],
-                "invalid_tool_calls": [],
-                "additional_kwargs": {
-                    key: value for key, value in message.additional_kwargs.items()
-                    if key != "tool_calls"
-                },
-            })
+            _strip_tool_proposals(message)
             if isinstance(message, AIMessage) and message.tool_calls else message
             for message in response.result
         ]

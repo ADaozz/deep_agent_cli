@@ -18,7 +18,7 @@ _SERVER_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,32}$")
 
 
 def valid_server_name(value: str) -> bool:
-    return isinstance(value, str) and _SERVER_NAME.fullmatch(value) is not None
+    return isinstance(value, str) and "__" not in value and _SERVER_NAME.fullmatch(value) is not None
 
 
 def external_tool_name(server: str, remote: str) -> str:

@@ -9,12 +9,13 @@ import platform as _platform
 import re as _re
 import shutil as _shutil
 import tempfile as _tempfile
+import weakref as _weakref
 
 _REMOTE_SCOPE = "restricted"
 _REMOTE_OWNER_PREFIX = b""
 _REMOTE_MAX_FILE_BYTES = 10 * 1024 * 1024
 _REMOTE_PATH_LOCKS_GUARD = threading.Lock()
-_REMOTE_PATH_LOCKS = {}
+_REMOTE_PATH_LOCKS = _weakref.WeakValueDictionary()
 _TELEMETRY_LOCK = threading.Lock()
 _TELEMETRY_PREV_CPU = None
 _TELEMETRY_PREV_PROC = {}
@@ -269,6 +270,42 @@ def _fs_ls(message):
     return {"entries": entries}
 
 
+def _read_regular_file_bytes(resolved, raw):
+    """Open with O_NONBLOCK and verify S_ISREG so FIFOs/devices cannot hang the remote worker."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(resolved, flags)
+    try:
+        st = os.fstat(fd)
+        if stat.S_ISDIR(st.st_mode):
+            return None, None, f"Error: '{raw}' is a directory"
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, f"Error: '{raw}' is not a regular file"
+        if st.st_size > _REMOTE_MAX_FILE_BYTES:
+            return None, None, f"Error: File '{raw}' exceeds maximum size ({_REMOTE_MAX_FILE_BYTES} bytes)"
+        handle = os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+    with handle:
+        data = handle.read(_REMOTE_MAX_FILE_BYTES + 1)
+    if len(data) > _REMOTE_MAX_FILE_BYTES:
+        return None, None, f"Error: File '{raw}' exceeds maximum size"
+    return data, st, None
+
+
+def _fs_read_bytes(message):
+    raw = str(message.get("path") or "")
+    resolved = _resolve_remote_path(raw)
+    data, st, err = _read_regular_file_bytes(resolved, raw)
+    if err is not None:
+        return {"error": err}
+    return {
+        "content_b64": base64.b64encode(data).decode("ascii"),
+        "size": len(data),
+        "modified_at": _dt.datetime.fromtimestamp(st.st_mtime).isoformat(),
+    }
+
+
 def _fs_read(message):
     raw = str(message.get("path") or "")
     offset = int(message.get("offset") or 0)
@@ -276,16 +313,10 @@ def _fs_read(message):
     if limit <= 0:
         return {"file_data": {"content": "", "encoding": "utf-8"}, "no_lines_requested": True}
     resolved = _resolve_remote_path(raw)
-    if os.path.isdir(resolved):
-        return {"error": f"Error: '{raw}' is a directory"}
-    st = os.stat(resolved)
-    if st.st_size > _REMOTE_MAX_FILE_BYTES:
-        return {"error": f"Error: File '{raw}' exceeds maximum size ({_REMOTE_MAX_FILE_BYTES} bytes)"}
+    data, st, err = _read_regular_file_bytes(resolved, raw)
+    if err is not None:
+        return {"error": err}
     ext = _pathlib.Path(resolved).suffix.lower()
-    with open(resolved, "rb") as handle:
-        data = handle.read(_REMOTE_MAX_FILE_BYTES + 1)
-    if len(data) > _REMOTE_MAX_FILE_BYTES:
-        return {"error": f"Error: File '{raw}' exceeds maximum size"}
     modified_at = _dt.datetime.fromtimestamp(st.st_mtime).isoformat()
     if ext in _MEDIA_EXTS or b"\x00" in data[:8192]:
         if ext in _MEDIA_EXTS:
@@ -620,6 +651,8 @@ def _op_fs(request_id, message):
             res = _fs_ls(message)
         elif action == "read":
             res = _fs_read(message)
+        elif action == "read_bytes":
+            res = _fs_read_bytes(message)
         elif action == "write":
             res = _fs_write(message)
         elif action == "edit":
@@ -1388,6 +1421,24 @@ def _op_git_status(request_id, _message):
         _rpc_reply(request_id, ok=True, result={"returncode": 1, "stdout": "", "stderr": str(exc)})
 
 
+def _pid_is_alive_non_zombie(pid):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as handle:
+            raw = handle.read()
+        end = raw.rfind(")")
+        if end >= 0:
+            fields = raw[end + 2 :].split()
+            if fields and fields[0] in ("Z", "X"):
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _op_stop_services(request_id, _message):
     """Stop all remote processes carrying this CLI's DEEP_AGENT_EXECUTION_OWNER prefix."""
     if not os.path.isdir("/proc") or not _REMOTE_OWNER_PREFIX:
@@ -1410,6 +1461,8 @@ def _op_stop_services(request_id, _message):
         try:
             if os.stat(pdir).st_uid != my_uid:
                 continue
+            if not _pid_is_alive_non_zombie(pid):
+                continue
             with open(os.path.join(pdir, "environ"), "rb") as handle:
                 env_bytes = handle.read()
             if any(item.startswith(_REMOTE_OWNER_PREFIX) for item in env_bytes.split(b"\x00")):
@@ -1424,14 +1477,7 @@ def _op_stop_services(request_id, _message):
     deadline = time.monotonic() + 1.0
     alive = list(pids)
     while alive and time.monotonic() < deadline:
-        still = []
-        for pid in alive:
-            try:
-                os.kill(pid, 0)
-                still.append(pid)
-            except OSError:
-                pass
-        alive = still
+        alive = [pid for pid in alive if _pid_is_alive_non_zombie(pid)]
         if alive:
             time.sleep(0.05)
     for pid in alive:
@@ -1439,13 +1485,7 @@ def _op_stop_services(request_id, _message):
             os.kill(pid, signal.SIGKILL)
         except OSError:
             pass
-    remaining = []
-    for pid in alive:
-        try:
-            os.kill(pid, 0)
-            remaining.append(pid)
-        except OSError:
-            pass
+    remaining = [pid for pid in alive if _pid_is_alive_non_zombie(pid)]
     stopped = [pid for pid in pids if pid not in remaining]
     _rpc_reply(request_id, ok=True, result={"stopped": stopped, "remaining": remaining})
 

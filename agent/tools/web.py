@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Any
 from urllib.parse import urlsplit
 
@@ -9,9 +10,12 @@ import httpx
 from langchain_core.tools import BaseTool, StructuredTool, ToolException
 from pydantic import Field
 
+from agent.runtime.cancellation import get_cancel_context
+
 
 DEEPSEEK_TOOLS_URL = "https://api.deepseek.com/v1/tools"
 WEB_TIMEOUT_SECONDS = 20
+MAX_WEB_RESPONSE_BYTES = 2 * 1024 * 1024
 
 _HTTP_ERRORS = {
     400: "invalid request",
@@ -26,27 +30,56 @@ _HTTP_ERRORS = {
 }
 
 
+class _ClientCancelAdapter:
+    __slots__ = ("_client",)
+
+    def __init__(self, client: httpx.Client) -> None:
+        self._client = client
+
+    def cancel_execution(self) -> None:
+        try:
+            self._client.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
 def _post(
     operation: str, payload: dict[str, object], *, api_key: str, trust_env: bool,
 ) -> dict[str, Any]:
     label = f"DeepSeek {operation}"
+    cancel_ctx = get_cancel_context()
+    if cancel_ctx is not None and cancel_ctx.cancelled:
+        raise ToolException(f"{label} cancelled by user.")
     try:
         with httpx.Client(timeout=WEB_TIMEOUT_SECONDS, follow_redirects=False, trust_env=trust_env) as client:
-            response = client.post(
-                f"{DEEPSEEK_TOOLS_URL}/{operation}",
-                headers={"Authorization": f"Bearer {api_key}"},
-                json=payload,
-            )
-        response.raise_for_status()
-        data = response.json()
+            adapter = _ClientCancelAdapter(client)
+            if cancel_ctx is not None:
+                cancel_ctx.register_process(adapter)
+            try:
+                response = client.post(
+                    f"{DEEPSEEK_TOOLS_URL}/{operation}",
+                    headers={"Authorization": f"Bearer {api_key}"},
+                    json=payload,
+                )
+                response.raise_for_status()
+                if len(response.content) > MAX_WEB_RESPONSE_BYTES:
+                    raise ToolException(f"{label} failed: response exceeded {MAX_WEB_RESPONSE_BYTES} bytes.")
+                data = response.json()
+            finally:
+                if cancel_ctx is not None:
+                    cancel_ctx.clear_process(adapter)
+    except ToolException:
+        raise
     except httpx.TimeoutException:
         raise ToolException(f"{label} timed out after {WEB_TIMEOUT_SECONDS}s.") from None
     except httpx.HTTPStatusError as exc:
         status = exc.response.status_code
         reason = _HTTP_ERRORS.get(status, "unexpected response")
         raise ToolException(f"{label} failed: {reason} (HTTP {status}).") from None
-    except httpx.RequestError:
-        raise ToolException(f"{label} failed: network error.") from None
+    except httpx.RequestError as exc:
+        if cancel_ctx is not None and cancel_ctx.cancelled:
+            raise ToolException(f"{label} cancelled by user.") from None
+        raise ToolException(f"{label} failed: network error ({type(exc).__name__}).") from None
     except ValueError:
         raise ToolException(f"{label} failed: invalid response format.") from None
     if not isinstance(data, dict):

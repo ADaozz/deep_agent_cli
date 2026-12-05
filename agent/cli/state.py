@@ -635,8 +635,14 @@ class CliState:
                 return node
         return None
 
-    def _views_under(self, parent_run_id: str) -> tuple[SubtaskView, ...]:
-        children = [item for item in self.subagent_nodes.values() if item.parent_run_id == parent_run_id]
+    def _views_under(self, parent_run_id: str, _seen: frozenset[str] = frozenset()) -> tuple[SubtaskView, ...]:
+        if parent_run_id in _seen:
+            return ()
+        visited = _seen | {parent_run_id}
+        children = [
+            item for item in self.subagent_nodes.values()
+            if item.parent_run_id == parent_run_id and item.run_id not in visited
+        ]
         return tuple(
             SubtaskView(
                 run_id=item.run_id,
@@ -645,7 +651,7 @@ class CliState:
                 elapsed_seconds=item.elapsed_seconds,
                 reason=item.reason,
                 result=item.result,
-                children=self._views_under(item.run_id),
+                children=self._views_under(item.run_id, visited),
             )
             for item in children
         )

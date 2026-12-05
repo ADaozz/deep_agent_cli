@@ -66,10 +66,10 @@ def _task_message(content: str, status: str, *, run_id: str = "", result: str = 
 
 
 def _error_category(text: str, exit_code: Any) -> str:
-    from agent.companion.timeline import category
+    from agent.core.error_taxonomy import classify_error_category
 
     code = exit_code if type(exit_code) is int else None
-    return category(text if isinstance(text, str) else "", code)
+    return classify_error_category(text if isinstance(text, str) else "", code)
 
 
 class LogCallback(BaseCallbackHandler):
@@ -265,52 +265,56 @@ class SubAgentRuntime(Runnable):
         Raises when no permit is available; nothing is started in that case.
         """
         run_id, controller = self.manager.admit(parent, self.owner_controller)
-        # The child is a leaf: it gets no delegation tools and no delegation prompt.
-        controller.background_leaf = True
-        controller.approval_user_request = delegating_user_request.get()
-        task = TaskRecord(
-            run_id=run_id, parent_run_id=parent, tool_call_id=tool_call_id,
-            description=description, depth=self.child_depth, mode="background",
-            controller=controller,
-        )
-
-        scope = observation_scope.get()
-        root_sid = root_session_id() or parent
-        def work() -> None:
-            try:
-                # Same clean context as the synchronous path: no parent
-                # callbacks, stream writer or checkpoint namespace.
-                Context().run(
-                    self._run, {"messages": [HumanMessage(content=description)]}, parent, run_id, controller, scope,
-                    tool_call_id, root_sid,
-                )
-            except BaseException as exc:  # noqa: BLE001
-                state = "cancelled" if controller.cancel_requested else "failed"
-                content = _error_reason(exc, self.store._redact)
-                if not task.done.is_set():
-                    self.manager.record_terminal(run_id, state, content, None)
-            status = task.status
-            content = task.result
-            try:
-                self.manager.release(run_id)
-            finally:
-                if not task.discarded:
-                    # The host notification, when one is due, was sent with the
-                    # terminal record. This event only updates the card.
-                    self.manager.parent._emit("subagent_finished", {
-                        "run_id": run_id, "tool_call_id": tool_call_id, "parent_run_id": parent,
-                        "status": status, "content": content,
-                    })
-
-        task.thread = threading.Thread(target=work, name=f"subagent-{run_id[:8]}", daemon=True)
-        self.manager.track(task)
+        task: TaskRecord | None = None
         try:
+            # The child is a leaf: it gets no delegation tools and no delegation prompt.
+            controller.background_leaf = True
+            controller.approval_user_request = delegating_user_request.get()
+            task = TaskRecord(
+                run_id=run_id, parent_run_id=parent, tool_call_id=tool_call_id,
+                description=description, depth=self.child_depth, mode="background",
+                controller=controller,
+            )
+
+            scope = observation_scope.get()
+            root_sid = root_session_id() or parent
+
+            def work() -> None:
+                try:
+                    # Same clean context as the synchronous path: no parent
+                    # callbacks, stream writer or checkpoint namespace.
+                    Context().run(
+                        self._run, {"messages": [HumanMessage(content=description)]}, parent, run_id, controller, scope,
+                        tool_call_id, root_sid,
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    state = "cancelled" if controller.cancel_requested else "failed"
+                    content = _error_reason(exc, self.store._redact)
+                    if not task.done.is_set():
+                        self.manager.record_terminal(run_id, state, content, None)
+                status = task.status
+                content = task.result
+                try:
+                    self.manager.release(run_id)
+                finally:
+                    if not task.discarded:
+                        # The host notification, when one is due, was sent with the
+                        # terminal record. This event only updates the card.
+                        self.manager.parent._emit("subagent_finished", {
+                            "run_id": run_id, "tool_call_id": tool_call_id, "parent_run_id": parent,
+                            "status": status, "content": content,
+                        })
+
+            task.thread = threading.Thread(target=work, name=f"subagent-{run_id[:8]}", daemon=True)
+            self.manager.track(task)
             task.thread.start()
         except BaseException:
-            task.discarded = True
+            if task is not None:
+                task.discarded = True
             self.manager.release(run_id)
-            self.manager.record_terminal(run_id, "failed", "Failed to start background thread", None)
-            self.manager.drop_task(run_id)
+            if task is not None:
+                self.manager.record_terminal(run_id, "failed", "Failed to start background thread", None)
+                self.manager.drop_task(run_id)
             raise
         return task
 
@@ -329,7 +333,14 @@ class SubAgentRuntime(Runnable):
         redacted = self.store._redact(description)
         published = False
 
+        record = self.manager.open_record(
+            run_id=run_id, parent_run_id=parent, description=description, tool_call_id=tool_call_id,
+            controller=controller, mode="sync", depth=self.child_depth,
+        )
+
         def publish(status: str, *, reason: str = "", result: str = "") -> None:
+            if record.discarded:
+                return
             # Progress stays metadata. The final answer is attached once, so the
             # owning card can show it under this task. Tool logs stay in the log.
             payload: dict[str, Any] = {
@@ -352,6 +363,8 @@ class SubAgentRuntime(Runnable):
                 self.store.append(parent, run_id, event, model=self.model_name, **payload)
             except Exception:
                 LOG.exception("Subagent log write failed")
+            if record.discarded:
+                return
             if scope and event in {"tool_start", "tool_finish", "tool_error"}:
                 fields = {k:payload[k] for k in (
                     "tool_name", "tool_run_id", "status", "elapsed_seconds", "exit_code", "error_category",
@@ -366,10 +379,6 @@ class SubAgentRuntime(Runnable):
             # never leaves a partial API key that the store cannot match.
             return _brief(self.store._redact(value), limit)
 
-        record = self.manager.open_record(
-            run_id=run_id, parent_run_id=parent, description=description, tool_call_id=tool_call_id,
-            controller=controller, mode="sync", depth=self.child_depth,
-        )
         set_stream_owner(controller)
         set_output_emitter(None)
         root_session_token = set_root_session_id(root_sid or parent)
@@ -438,11 +447,15 @@ class SubAgentRuntime(Runnable):
                 status = "completed"
                 summary = brief(answer, SUMMARY_LIMIT)
                 summary_truncated = len(" ".join(answer.split())) > SUMMARY_LIMIT
-            except Exception as exc:
+            except BaseException as exc:  # noqa: BLE001
                 status = "cancelled" if controller.cancel_requested else "failed"
                 content = "Cancelled by parent" if controller.cancel_requested else _error_reason(exc, self.store._redact)
                 summary = content
                 saw_error = True
+                if not isinstance(exc, Exception):
+                    elapsed = round(max(0.0, monotonic() - started), 3)
+                    self.manager.record_terminal(run_id, status, content, elapsed)
+                    raise
             if status != "completed" and controller.cancel_requested:
                 status = "cancelled"
                 if not content:

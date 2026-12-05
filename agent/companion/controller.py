@@ -56,7 +56,13 @@ def clean(value):
     return "".join(c for c in str(value)[:512] if c.isprintable())[:240]
 
 
-async def start_worker(config_dir, config: CompanionConfig, api_key=None):
+from agent.core.http_env import HTTP_ENV_VARS
+
+COMPANION_IPC_LIMIT = 4 * 1024 * 1024
+MAX_PENDING_RECORDS = 4096
+
+
+async def start_worker(config_dir, config: CompanionConfig, api_key=None, *, trust_env: bool = False):
     # Isolated Python ignores user site packages and PYTHONPATH. Inject only
     # the install root so the same entry point also works in a source checkout.
     root = str(Path(__file__).resolve().parents[2])
@@ -64,11 +70,10 @@ async def start_worker(config_dir, config: CompanionConfig, api_key=None):
         "import runpy,sys;sys.path.insert(0,sys.argv.pop(1));"
         "runpy.run_module('agent.companion.worker',run_name='__main__')"
     )
-    env = {
-        k: os.environ[k]
-        for k in ("HOME", "PATH", "LANG")
-        if k in os.environ
-    }
+    allowed = ("HOME", "PATH", "LANG") + (HTTP_ENV_VARS if trust_env else ())
+    env = {k: os.environ[k] for k in allowed if k in os.environ}
+    if trust_env:
+        env["DEEP_AGENT_TRUST_ENV"] = "1"
     if api_key:
         env["DEEPSEEK_API_KEY"] = api_key
     return await asyncio.create_subprocess_exec(
@@ -84,6 +89,7 @@ async def start_worker(config_dir, config: CompanionConfig, api_key=None):
         str(config.rpc_timeout_seconds),
         str(config.question_timeout_seconds),
         env=env,
+        limit=COMPANION_IPC_LIMIT,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.DEVNULL,
@@ -112,10 +118,12 @@ class Companion:
         telemetry_provider=None,
         target_header_provider=None,
         remote_repository_provider=None,
+        trust_env: bool = False,
     ):
         self.workspace = workspace.resolve()
         self.protected = (config_dir, *protected)
         self.api_key = api_key
+        self._trust_env = bool(trust_env)
         from agent.redaction import SecretRef, secret_values
 
         refs: list[SecretRef] = []
@@ -682,6 +690,9 @@ class Companion:
                 self.invalidate()
             self.pending.extend(state.pending)
             state.pending.clear()
+            if len(self.pending) > MAX_PENDING_RECORDS:
+                # Bound memory if SQLite is persistently unwritable.
+                del self.pending[: len(self.pending) - MAX_PENDING_RECORDS]
             if not self.pending:
                 return
             count = len(self.pending)
@@ -917,7 +928,9 @@ class Companion:
         self.timeline.sample("services", sample_payload, self.turn if self.turn_start is not None else "")
 
     async def _wait_monitor(self, seconds: float) -> None:
-        self._monitor_wakeup.clear()
+        if self._monitor_wakeup.is_set():
+            self._monitor_wakeup.clear()
+            return
         sleep_task = asyncio.create_task(asyncio.sleep(seconds))
         wake_task = asyncio.create_task(self._monitor_wakeup.wait())
         try:
@@ -925,6 +938,7 @@ class Companion:
                 (sleep_task, wake_task),
                 return_when=asyncio.FIRST_COMPLETED,
             )
+            self._monitor_wakeup.clear()
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -1261,7 +1275,11 @@ class Companion:
     async def worker_session(self):
         process = None
         restart = False
-        spawn = asyncio.create_task(start_worker(self.config_dir, self.config, self.api_key))
+        spawn = asyncio.create_task(
+            start_worker(self.config_dir, self.config, self.api_key, trust_env=True)
+            if self._trust_env
+            else start_worker(self.config_dir, self.config, self.api_key)
+        )
         try:
             process = await asyncio.shield(spawn)
             hello = json.loads(await asyncio.wait_for(process.stdout.readline(), 30))
@@ -1379,8 +1397,8 @@ class Companion:
             self.connection = "STARTING" if restart else "OFFLINE"
             if process is None and not spawn.cancelled():
                 try:
-                    process = await spawn
-                except OSError:
+                    process = await asyncio.shield(spawn)
+                except (OSError, asyncio.CancelledError):
                     pass
             if process is not None and process.returncode is None:
                 try:
@@ -1388,7 +1406,13 @@ class Companion:
                 except ProcessLookupError:
                     pass
                 try:
-                    await asyncio.wait_for(process.wait(), 1)
-                except TimeoutError:
-                    process.kill()
-                    await process.wait()
+                    await asyncio.shield(asyncio.wait_for(process.wait(), 1))
+                except (TimeoutError, asyncio.CancelledError):
+                    try:
+                        process.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await asyncio.shield(asyncio.wait_for(process.wait(), 1))
+                    except (TimeoutError, asyncio.CancelledError):
+                        pass

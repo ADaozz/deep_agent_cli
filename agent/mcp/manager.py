@@ -186,6 +186,10 @@ class MCPManager:
                 new_cfg = document.servers.get(prev_name)
                 if new_cfg is None or new_cfg.fingerprint() != prev_cfg.fingerprint():
                     stale_servers.append(prev_cfg)
+            if not document.enabled or stale_servers:
+                self._activation_epoch += 1
+                for event in self._attempt_cancels.values():
+                    event.set()
             for name in self._versions:
                 self._versions[name] += 1
             for state in self._states.values():
@@ -452,12 +456,19 @@ class MCPManager:
                     self._document.invalid[name] = removed_invalid
                 return MCPResult(False, False, f"Could not save MCP config: {exc.strerror or exc}")
             self._versions[name] = self._versions.get(name, 0) + 1
+            if removed_server is not None:
+                for (srv_id, _ep), ev in list(self._attempt_cancels.items()):
+                    if srv_id == id(removed_server):
+                        ev.set()
             state = self._states.pop(name, None)
             if state is not None and state.client is not None:
                 self._retired.append(state.client)
             self._revision += 1
         if removed_server is not None:
             self._revoke_server_secrets(removed_server)
+            if removed_server.auth is not None and removed_server.auth.type == "oauth":
+                from agent.mcp.oauth_storage import clear_oauth_tokens
+                clear_oauth_tokens(self.path.parent / "oauth", server_name=removed_server.name)
         self._close_unpublished()
         return MCPResult(
             True, True,
@@ -504,11 +515,14 @@ class MCPManager:
             trusted: set[str] = set()
             untrusted: set[str] = set()
             if include:
+                seen_tools: set[str] = set()
                 for state in self._states.values():
                     if state.config.enabled and state.status is ServerStatus.CONNECTED and state.client is not None:
-                        tools.extend(state.tools)
+                        unique_tools = [t for t in state.tools if t.name not in seen_tools]
+                        seen_tools.update(t.name for t in unique_tools)
+                        tools.extend(unique_tools)
                         names = trusted if state.config.auto_approve else untrusted
-                        names.update(tool.name for tool in state.tools)
+                        names.update(tool.name for tool in unique_tools)
                         clients.append(state.client)
             current = self._snapshots.get(self._revision)
             holders = current.holders if current is not None else 0

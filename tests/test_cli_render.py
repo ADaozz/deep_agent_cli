@@ -2206,10 +2206,12 @@ def test_mcp_card_restores_from_saved_transcript() -> None:
 
 
 def test_mcp_ambiguous_server_name_uses_identity_or_registered_name() -> None:
+    import pytest
     from agent.mcp.names import external_tool_name
 
-    registered = external_tool_name("my__srv", "search")
-    assert registered == "mcp__my__srv__search"
+    with pytest.raises(ValueError, match="invalid MCP server name"):
+        external_tool_name("my__srv", "search")
+    registered = "mcp__my__srv__search"
     block = ToolBlock("mcp-us", registered, {"q": "x"}, output="ok", status="completed")
     fallback = _plain(_capture(_tool(block, False), 120))
     assert registered in fallback

@@ -15,7 +15,8 @@ import tempfile
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from agent.execution.layout import valid_env_name
+from agent.core.io_atomic import atomic_write_text as _core_atomic_write_text, read_private_text
+from agent.core.path_rules import valid_env_name
 from agent.mcp.names import valid_server_name
 
 
@@ -28,11 +29,13 @@ class MCPAuthError(MCPConfigError):
 
 
 _SECRET_FIELD = re.compile(r"(?i)token|secret|password|authorization|api_key|apikey")
-_URL_SECRET = re.compile(r"(?i)(token|access_token|api_key|key|password)=")
+_URL_SECRET = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
 
 
 # Deliberately limited to explicit credential flags, not paths or arbitrary words.
-_SECRET_ARG = re.compile(r"(?i)^--(?:token|access-token|api-key|api_key|password|secret|client-secret)(?:=|$)")
+_SECRET_ARG = re.compile(
+    r"(?i)^(?:--(?:token|access-token|api-key|api_key|password|secret|client-secret|header|auth|bearer)|-t)(?:=|$)"
+)
 
 
 @dataclass(frozen=True)
@@ -190,10 +193,10 @@ def server_from_fields(
 
 
 def load_mcp_file(path: Path) -> MCPFile:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return MCPFile()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_private_text(path)
     except OSError as exc:
         return MCPFile(fatal=f"Cannot read MCP config: {exc.strerror or exc}")
     except UnicodeError:
@@ -235,26 +238,8 @@ def dumps_mcp_file(document: MCPFile) -> str:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Replace path only after the new contents are flushed in the same directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".mcp-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    """Replace path only after the new contents are flushed in the same directory (O_NOFOLLOW)."""
+    _core_atomic_write_text(path, text, mode=0o600)
 
 
 def _reject_secret_fields(name: str, raw: dict[str, Any]) -> None:

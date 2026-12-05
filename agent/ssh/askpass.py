@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Callable
 from dataclasses import dataclass
 import fcntl
+import hashlib
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import struct
@@ -24,11 +27,9 @@ KnownHostState = Literal["trusted", "unknown", "changed", "error"]
 _DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 _KEY_PREFERENCE = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
 
-_ASKPASS_HELPER_TEMPLATE = """#!{python}
-import os
-import socket
-import sys
-
+_ASKPASS_HELPER_TEMPLATE = """#!/bin/sh
+exec {python_quoted} -I -c '
+import os, socket, sys
 sock_path = os.environ.get("DEEP_AGENT_ASKPASS_SOCK", "")
 prompt = sys.argv[1] if len(sys.argv) > 1 else ""
 if not sock_path:
@@ -55,6 +56,7 @@ except Exception:
     sys.exit(1)
 finally:
     client.close()
+' "$@"
 """
 
 
@@ -121,32 +123,30 @@ def resolve_ssh_effective_host_port(
 
 
 def _key_fingerprints(key_lines: list[str], *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
-    """Return list of (fingerprint, key_type, normalized_line) for OpenSSH key lines."""
+    """Return list of (SHA256 fingerprint, key_type, normalized_line) in pure Python (no subprocess per key)."""
+    del ssh_keygen
     entries: list[tuple[str, str, str]] = []
     for raw in key_lines:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
         parts = line.split()
-        if len(parts) < 3:
-            continue
-        key_type = parts[1]
+        if parts[0].startswith("@"):
+            if len(parts) < 4:
+                continue
+            key_type, key_b64 = parts[2], parts[3]
+        else:
+            if len(parts) < 3:
+                continue
+            key_type, key_b64 = parts[1], parts[2]
         try:
-            proc = subprocess.run(
-                [ssh_keygen, "-lf", "-"],
-                input=line + "\n",
-                capture_output=True,
-                text=True,
-                timeout=3.0,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
+            blob = base64.b64decode(key_b64.encode("ascii"), validate=True)
+        except (ValueError, UnicodeEncodeError):
             continue
-        if proc.returncode != 0:
+        if not blob:
             continue
-        out_parts = proc.stdout.strip().split()
-        if len(out_parts) >= 2 and out_parts[1].startswith("SHA256:"):
-            entries.append((out_parts[1], key_type, line))
+        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+        entries.append((f"SHA256:{digest}", key_type, line))
     return entries
 
 
@@ -334,27 +334,41 @@ class AskPassSession:
         self.prompts_seen: list[str] = []
 
     def __enter__(self) -> "AskPassSession":
-        temp_dir = Path(tempfile.mkdtemp(prefix="da-askpass-"))
-        os.chmod(temp_dir, 0o700)
-        self._dir = temp_dir
-        self._sock_path = temp_dir / "s"
-        self._helper_path = temp_dir / "ask.py"
+        # Always allocate under /tmp so AF_UNIX socket path stays well below the 104-byte limit.
+        temp_dir = Path(tempfile.mkdtemp(prefix="da-ap-", dir="/tmp"))
+        try:
+            os.chmod(temp_dir, 0o700)
+            self._dir = temp_dir
+            self._sock_path = temp_dir / "s"
+            self._helper_path = temp_dir / "ask.sh"
 
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        server.bind(str(self._sock_path))
-        os.chmod(self._sock_path, 0o600)
-        server.listen(4)
-        server.settimeout(0.2)
-        self._server = server
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(str(self._sock_path))
+                os.chmod(self._sock_path, 0o600)
+                server.listen(4)
+                server.settimeout(0.2)
+            except BaseException:
+                server.close()
+                raise
+            self._server = server
 
-        script = _ASKPASS_HELPER_TEMPLATE.format(python=sys.executable)
-        fd = os.open(self._helper_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o700)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(script)
+            script = _ASKPASS_HELPER_TEMPLATE.format(python_quoted=shlex.quote(sys.executable))
+            fd = os.open(self._helper_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o700)
+            try:
+                handle = os.fdopen(fd, "w", encoding="utf-8")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                handle.write(script)
 
-        self._thread = threading.Thread(target=self._serve, name="deep-agent-askpass", daemon=True)
-        self._thread.start()
-        return self
+            self._thread = threading.Thread(target=self._serve, name="deep-agent-askpass", daemon=True)
+            self._thread.start()
+            return self
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, *exc: object) -> None:
         self._stop.set()

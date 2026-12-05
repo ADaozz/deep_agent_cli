@@ -228,12 +228,22 @@ class ModelSelection:
         if interaction.kind == "model_reasoning":
             source = str(interaction.values.get("source") or "")
             if cancelled:
-                self._show_model_choices(source, self.runner.list_models())
-                model_id = interaction.values["model"]
-                for index, option in enumerate(self.dialogs.current.fields[0]["options"]):
-                    if option["value"] == model_id:
-                        self.dialogs.current.option_index = index
-                        break
+                profiles = self.runner.list_models()
+                try:
+                    self._show_model_choices(source, profiles)
+                except KeyError:
+                    try:
+                        self._show_model_choices("", profiles)
+                    except KeyError:
+                        self.dialogs.current = None
+                        self.set_status("Model switch cancelled")
+                        return
+                model_id = str(interaction.values.get("model") or "")
+                if self.dialogs.current is not None and self.dialogs.current.fields:
+                    for index, option in enumerate(self.dialogs.current.fields[0].get("options") or ()):
+                        if option.get("value") == model_id:
+                            self.dialogs.current.option_index = index
+                            break
                 return
             self.dialogs.current = None
             try:
