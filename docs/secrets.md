@@ -2,10 +2,6 @@
 
 Deep Agent CLI 提供独立的凭据录入、存储、注入与脱敏链路，目标是在 Agent 需要使用 API Key、Token 或服务密码时，**让模型只接触凭据引用名，不接触明文值**。
 
-<div align="center">
-  <img src="../assets/readme/secrets.svg" alt="安全凭据生命周期" width="960" />
-</div>
-
 ---
 
 ## 核心原则

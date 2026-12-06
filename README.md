@@ -1,6 +1,8 @@
 <div align="center">
 
-<img src="assets/readme/hero.svg" alt="Deep Agent CLI — 面向 Linux 与 WSL2 的终端 Agent" width="960" />
+# Deep Agent CLI
+
+**面向 Linux 与 WSL2 的沙箱化终端 Coding Agent**
 
 <p>
   <img src="https://img.shields.io/badge/version-v0.4.0-f18ab6?style=flat-square&labelColor=18131e" alt="v0.4.0" />
@@ -17,11 +19,6 @@
   <a href="#架构概览">架构概览</a> ·
   <a href="docs/README.md">完整文档</a>
 </p>
-
-<br />
-
-<img src="assets/readme/terminal.png" alt="Deep Agent CLI 终端界面：主转录区与右侧 Companion" width="960" />
-<p>早期终端界面截图。当前版本支持原生图像头像，本机显示 Lain，SSH 显示 Muko Aoi。</p>
 
 </div>
 
@@ -188,11 +185,26 @@ pipx upgrade deep-agent-cli
 
 ## 架构概览
 
-<div align="center">
-  <img src="assets/readme/runtime-map.svg" alt="Deep Agent CLI 架构概览" width="960" />
-</div>
+```mermaid
+flowchart TD
+    L4["组装根 Composition Root (agent/bootstrap)"]
+    L3["交互呈现 Presentation (agent/cli · ModalHost, agent/companion)"]
+    L2["应用编排 Application (agent/runtime · AgentRunner · reconciler)"]
+    L1["领域契约与适配器 (models, sessions, execution, ssh, mcp, tools, subagents, middleware, secrets)"]
+    L0["纯标准库内核 Layer 0 (agent/core/*, agent/redaction.py)"]
 
-Terminal UI 与 Python API 共同调用 `AgentRunner`，运行状态通过 `RunEvent` 事件流回传界面与 Companion；图装配、工具执行、SubAgent 委派与 Bubblewrap 沙箱分别由独立子域负责。详细设计见 [系统架构](docs/architecture.md) 与 [领域设计](docs/domain-design.md)。
+    L4 --> L2
+    L4 --> L1
+    L3 --> L4
+    L3 --> L2
+    L3 --> L1
+    L2 --> L1
+    L1 --> L0
+    L2 --> L0
+    L3 --> L0
+```
+
+项目采用五层整洁架构（Clean Architecture + DIP），单向向内依赖，并由 AST 门禁确保零循环依赖与毫秒级冷启动（`agent` / `agent.cli.main` 冷导入不预加载重型第三方库）。Terminal UI（所有弹窗统一托管于可编程 `ModalHost`）与 Python API 共同调用 `AgentRunner` 及其类型化端口（`runner.secrets` / `runner.executions` / `runner.tasks`），运行状态通过 `RunEvent` 事件流回传界面与 Companion；图装配、工具执行、SubAgent 委派、SSH 远端执行与 Bubblewrap 沙箱分别由独立子域负责。详细设计见 [系统架构](docs/architecture.md) 与 [领域设计](docs/domain-design.md)。
 
 ---
 

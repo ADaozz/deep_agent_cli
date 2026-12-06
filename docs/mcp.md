@@ -49,7 +49,7 @@ MCP 的全局开关位于 `~/.deep-agent/mcp.json` 根级的 `"enabled"` 字段�
 
 - **凭据不落明文配置**：`mcp.json` 仅保存变量名（`env_passthrough` 与 `auth.token_env`），拒绝直接写入 `env` 值映射、`headers` 未知字段、含凭据查询参数的 URL 或 `--token`/`--api-key` 等敏感命令行参数。
 - **服务名规则**：必须匹配 `^[A-Za-z][A-Za-z0-9_-]{0,32}$`。
-- **认证支持**：Streamable HTTP 支持 Bearer Token（`auth.type: "bearer"` + `token_env`，优先读取 `host` 作用域的加密持久化凭据，见 [安全凭据管理](secrets.md#host-作用域mcp-与宿主服务)），也支持 OAuth 2.0 授权码流程（`auth.type: "oauth"`，令牌加密保存在 `~/.deep-agent/oauth/` 中）。
+- **认证支持**：Streamable HTTP 支持 Bearer Token（`auth.type: "bearer"` + `token_env`，优先读取 `host` 作用域的加密持久化凭据，见 [安全凭据管理](secrets.md#host-作用域mcpssh-与宿主服务)），也支持 OAuth 2.0 授权码流程（`auth.type: "oauth"`，令牌加密保存在 `~/.deep-agent/oauth/` 中）。
 - **Node 依赖建议**：使用 Node.js 编写的 stdio MCP 服务时，推荐使用 **Node.js 24** 最新补丁版本。
 
 ---

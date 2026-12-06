@@ -2,10 +2,6 @@
 
 当任务能够拆分为多个独立、互不干扰的子问题（例如并行调研多个模块、独立运行专项检查）时，主 Agent 可通过 `start_task` 派发拥有独立上下文的 SubAgent。
 
-<div align="center">
-  <img src="../assets/readme/subagents.svg" alt="SubAgent 委派流程" width="960" />
-</div>
-
 ---
 
 ## 委派模型与工具

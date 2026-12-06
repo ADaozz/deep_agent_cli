@@ -82,7 +82,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 ### 系统与委派提示词
 
-构图时依次读取 `agent/bootstrap/prompts/system.md`、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
+构图时依次读取 `agent/bootstrap/prompts/system.md`（内置基础执行约束、信任边界与五段式工程规范 `## Engineering standards`）、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
 
 `start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/review.md`。
 
@@ -194,7 +194,7 @@ sequenceDiagram
     R->>S: 记录结束原因或待恢复状态
 ```
 
-`AgentRunner._stream()` 驱动图，使用 `stream_mode=["updates", "values"]` 和 `durability="sync"`。中断分类、消息文本和 `RunEvent` 的构造在 `agent/runtime/events.py`；`RunResult` 与 `RunEvent` 仍从 `agent.runtime.runner` 导入。Runner 负责运行边界、待生效配置、恢复与后续消息。流式回答和思考通过既有流回调转发。`RunController` 仍是取消当前 Run 的唯一入口。
+`AgentRunner._stream()` 驱动图，使用 `stream_mode=["updates", "values"]` 和 `durability="sync"`。中断分类、消息文本和 `RunEvent` 的构造在 `agent/runtime/events.py`；`RunResult` 与 `RunEvent` 定义在 `agent/runtime/contracts.py` 并由根包 `agent` 导出。Runner 负责运行边界、待生效配置、恢复与后续消息，凭据、交互进程与后台任务操作分别收敛在 `reconciler.py` 的 `runner.secrets` / `runner.executions` / `runner.tasks` 端口。流式回答和思考通过既有流回调转发。`RunController` 仍是取消当前 Run 的唯一入口。
 
 终端侧的所有者也是分开的：`Keymap` 只做按键映射，`InputActionRouter` 决定 Ctrl+C、Esc、Ctrl+D 和 `/exit`，`CliApplication` 执行界面动作，`AppLifecycle` 在离开全屏之后收尾界面任务，`Runner.close()` 才释放 Session 租约。离开 `ACTIVE` 之后不再登记新的 Run、Session 等待或 MCP 操作；已经在跑的工作仍由各自的所有者取消。MCP 的忙闲和工具表发布状态在 `MCPController`，连接和宿主执行仍在 `MCPManager`。`Esc` 取消 Session 等待会回到选择器；CLI 退出只取消等待，不打开选择器。
 
@@ -375,5 +375,5 @@ DeepAgents 升级前须重新核对 graph 模块导入的解析函数、调用�
 - 文件、进程与远程 SSH：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[ssh/](../agent/ssh/)、[execute.py](../agent/tools/execute.py)。
 - 终端控制与弹窗：[cli/modal_host.py](../agent/cli/modal_host.py)、[cli/ui_context.py](../agent/cli/ui_context.py)、[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。
 - Companion 侧栏：[companion/](../agent/companion/)、[cli 挂载与 RunEvent 转发](../agent/cli/app.py)。
-- 宿主 MCP：[mcp/](../agent/mcp/)、[cli/mcp_controller.py](../agent/cli/mcp_controller.py)、[cli/mcp_ui.py](../agent/cli/mcp_ui.py)。
+- 宿主 MCP：[mcp/](../agent/mcp/)、[cli/mcp_ui.py](../agent/cli/mcp_ui.py)。
 - 会话与模型：[store.py](../agent/sessions/store.py)、[reader.py](../agent/sessions/reader.py)、[lifecycle.py](../agent/sessions/lifecycle.py)、[locks.py](../agent/sessions/locks.py)、[summary.py](../agent/sessions/summary.py)、[client.py](../agent/models/client.py)。

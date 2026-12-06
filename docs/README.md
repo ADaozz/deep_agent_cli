@@ -37,30 +37,14 @@
 
 | 文档 | 内容摘要 |
 |---|---|
-| [系统架构](architecture.md) | 运行时分层、`AgentRunner` 与图装配、完整工具注册表、Middleware 链、`RunEvent` 事件流、会话持久化与上下文压缩 |
-| [领域设计](domain-design.md) | 各子域职责归属、依赖方向与边界约束（面向维护者与重构参考） |
+| [系统架构](architecture.md) | 五层整洁架构（含 `agent/core/` 纯标准库内核与 `agent/ssh/`）、`AgentRunner` 与图装配、完整工具注册表、Middleware 链、`RunEvent` 事件流、会话持久化与上下文压缩 |
+| [领域设计](domain-design.md) | 各子域职责归属、依赖方向、可编程 `ModalHost`、类型化端口与 AST DAG / 冷启动边界约束（面向维护者与重构参考） |
 | [TUI 渲染规范](tui-rendering-spec.md) | 工具卡片、交互面板、Markdown 与 Diff 渲染的锁定视觉规范（与黄金快照测试绑定） |
-| [Python API](library.md) | 顶层导出符号、`AgentRunner`、`create_agent`、中断恢复、`RunEvent` 消费与自定义工具接入 |
-| [开发与测试](development.md) | 本地开发环境、pytest 标记（`sandbox` / `integration` / `pty`）、冒烟脚本、CI 与发布流程 |
+| [Python API](library.md) | 顶层导出符号、`AgentRunner`、`runner.secrets` / `runner.executions` / `runner.tasks` 端口、`create_agent`、中断恢复与自定义工具接入 |
+| [开发与测试](development.md) | 本地开发环境、pytest 标记（`sandbox` / `integration` / `pty`）、架构门禁与性能基准（`tests/bench_perf.py`）、CI 与发布流程 |
 
-### 架构与流程图索引
+### 验证报告与历史记录
 
-所有矢量图位于 `assets/readme/`，统一采用与 TUI 一致的深色粉色系纯原生 SVG（无外部字体与脚本）：
-
-| 图表 | 对应文档 | 说明 |
-|---|---|---|
-| [hero.svg](../assets/readme/hero.svg) | [README.md](../README.md) | 项目首页 Hero 横幅 |
-| [runtime-map.svg](../assets/readme/runtime-map.svg) | [README.md](../README.md) | 产品级整体架构概览 |
-| [runtime.svg](../assets/readme/runtime.svg) | [系统架构](architecture.md) | Agent Runtime、图装配与事件流 |
-| [permissions.svg](../assets/readme/permissions.svg) | [沙箱与权限](sandbox.md) | 权限模式判断与宿主 / Bubblewrap 分流 |
-| [execution.svg](../assets/readme/execution.svg) | [交互式命令执行](execution.md) | 持久 Worker、单一写队列与前后台命令生命周期 |
-| [secrets.svg](../assets/readme/secrets.svg) | [安全凭据管理](secrets.md) | 凭据录入、存储确认、作用域注入与流式脱敏 |
-| [subagents.svg](../assets/readme/subagents.svg) | [SubAgent 委派](subagents.md) | SubAgent 并发控制、深度边界、通知队列与摘要日志 |
-| [companion.svg](../assets/readme/companion.svg) | [Companion](companion.md) | 本机 Lain 与 SSH Muko Aoi 的监控采样、像素头像及只读问答边界 |
-
-### 历史记录
-
-以下文件保留为早期重构基线与专项验证记录，不作为当前使用指南：
-
+- [架构重构与性能优化验收报告（2026-12-06）](reports/architecture-perf-overhaul-2026-12-06.md) — 五层整洁架构落地、13 项热路径性能基准对比、代码收敛统计与全量验证结果
 - [refactor-baseline.md](refactor-baseline.md) — 退出契约与早期重构基线映射（被 `tests/test_exit_contract.py` 引用）
 - `docs/reports/` — 历史阶段验证报告存档

@@ -20,6 +20,9 @@ Python 导入位置和依赖约束见 [领域设计](domain-design.md)。
 
 ```bash
 pytest -q                          # 全部自动测试，不调用真实模型
+pytest -v tests/test_domain_boundaries.py  # Layer 0 纯标准库、DAG 单向分层、零循环与冷启动门禁
+pytest -q tests/test_core_kernel.py tests/test_phase1_regressions.py  # 内核与安全/并发回归
+python tests/bench_perf.py         # 13 项核心热路径微基准（支持 --save / --compare）
 pytest -m "not sandbox"            # 未标记与集成测试；部分 SubAgent 用例仍启动沙箱
 pytest -m integration              # 只跑本地模拟模型端点的集成测试，需要能监听 127.0.0.1
 pytest -m pty                      # 真实 PTY 快捷键；这些测试同时带 sandbox 标记
@@ -30,7 +33,8 @@ REQUIRE_BWRAP_TEST=1 pytest -q     # bwrap 不可用时让沙箱测试失败，�
 - `integration` 测试启动一个本地模拟的 OpenAI Chat Completions 服务，覆盖流式回答、工具调用、审批、暂停、恢复和 SQLite 重启恢复。
 - `sandbox` 标记的测试需要真实可用的 Bubblewrap；不可用时默认跳过。跳过不代表当前环境兼容。
 - `pty` 标记的测试通过真实伪终端发送按键。输入、取消、退出和会话租约的当前契约见 [重构基线](refactor-baseline.md)。
-- CLI 测试按渲染、交互、布局和运行控制拆在 `tests/test_cli_render.py`、`tests/test_cli_interaction.py`、`tests/test_cli_layout.py` 和 `tests/test_cli.py`。共用绘制与按键辅助函数在 `tests/cli_support.py`。
+- CLI 测试按渲染、交互、布局和运行控制拆在 `tests/test_cli_render.py`、`tests/test_cli_interaction.py`、`tests/test_cli_layout.py` 和 `tests/test_cli.py`。共用绘制与按键辅助函数在 `tests/cli_support.py`。所有 CLI 弹窗统一托管于可编程的 `ModalHost`（`agent/cli/modal_host.py`），TUI 渲染变更必须同步更新 `docs/tui-rendering-spec.md` 与 `tests/test_tui_golden_snapshots.py`。
+- 架构约束由 `tests/test_domain_boundaries.py` 强制守护：`agent/core/*` 与 `agent/redaction.py` 为零第三方依赖的 Layer 0 纯标准库内核，全仓无顶层或跨包模块循环导入，`import agent` / `import agent.cli.main` 冷启动保持 `< 150 ms` 且不预加载重型第三方库。
 - `/sandbox mounts` 的文本来自当前模式筛选后的启动策略，测试不把它当成内核实时挂载表。
 
 默认挂载模板的验证分为两个目标：配置在可选目录缺失、HOME 不同的机器上仍可加载；指定 PATH 后，已挂载的工具能在真实沙箱中运行。修改模板时运行 `pytest tests/test_config.py tests/test_bootstrap.py -q`，并用临时安装目录验证多版本 Node 的手动选择、Rustup 路径、只读工具目录与读写缓存。启动时的 `true` 预检只验证沙箱本身，不替代工具运行验证。

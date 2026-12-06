@@ -1,10 +1,6 @@
 # 交互式命令执行与代码搜索
 
-本地命令由 Bubblewrap 内的持久 Worker 执行。连接 SSH 后，命令在远端工作区执行。下图展示本地路径，包括增量输出、后台执行和交互输入。
-
-<div align="center">
-  <img src="../assets/readme/execution.svg" alt="交互式命令执行生命周期" width="960" />
-</div>
+本地命令由 Bubblewrap 内的持久 Worker 执行。连接 SSH 后，命令在远端工作区执行。以下说明本地路径，包括增量输出、后台执行和交互输入。
 
 ---
 

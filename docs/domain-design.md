@@ -72,4 +72,4 @@ CLI 的功能入口位于对应控制器，例如 `app.model_selection.select_mo
 
 完整验证包含本地 HTTP 模拟服务、真实 Bubblewrap、PTY 和浏览器场景。运行这些测试需要对应系统权限及运行时；跳过与失败必须分别记录。构建还需验证 sdist/wheel 中包含新模块、配置模板和独立 Worker，并从安装环境而非源码工作区检查导入及入口。
 
-本次构建、完整套件及修复后复测结果见 [验证记录](reports/domain-refactor-validation.md)。
+最新架构重构与性能验收记录见 [架构重构与性能优化验收报告（2026-12-06）](reports/architecture-perf-overhaul-2026-12-06.md)；早期领域拆分记录见 [领域重构验证记录](reports/domain-refactor-validation.md)。

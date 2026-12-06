@@ -2,14 +2,6 @@
 
 **Companion** 是常驻于终端右侧的独立只读观察者与伴随对话面板。它将“纯本地、零模型开销的运行监控”与“按需触发的只读问答”彻底分离。
 
-<div align="center">
-  <img src="../assets/readme/companion.svg" alt="Companion 架构" width="960" />
-</div>
-
-早期界面截图，当前头像与布局见下方说明。
-
-![早期主转录区与右侧 Companion](../assets/readme/terminal.png)
-
 ---
 
 ## 显示与交互方式
