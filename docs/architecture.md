@@ -20,23 +20,21 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 ## 分层
 
-<div align="center">
-  <img src="../assets/readme/runtime.svg" alt="Agent 运行架构" width="960" />
-</div>
-
-文件与进程是两条不同的访问通路：普通文件工具在宿主 Python 进程中通过 Backend 访问授权路径；Shell 命令在 Bubblewrap 内运行。模型工具表不包含 `grep` 和 `glob`。代码搜索和文件发现通过 `execute` 调用沙箱 `PATH` 上的 `rg`。
+文件与进程是两条不同的访问通路：普通文件工具在宿主 Python 进程中通过 Backend 访问授权路径；Shell 命令在 Bubblewrap 或已连接的远程 SSH 环境中运行。模型工具表不包含 `grep` 和 `glob`。代码搜索和文件发现通过 `execute` 调用沙箱 `PATH` 上的 `rg`。
 
 | 层 | 实现 | 职责 |
 |---|---|---|
-| 交互入口 | `agent/cli/` | 输入、渲染、审批与提问界面；挂载 Lain 侧栏 |
-| 运行控制 | `agent/runtime/` | Run 生命周期、中断恢复、取消、steering、统一事件 |
+| 基础内核 | `agent/core/`、`agent/redaction.py` | 零第三方依赖纯标准库基元：原子写盘、路径规则、编辑批处理、错误分类、HTTP 环境、进程采样、仓库搜索与精确脱敏 |
+| 交互入口 | `agent/cli/`（含 `modal_host.py`、`ui_context.py`） | 输入、渲染、可编程弹窗宿主（`ModalHost`）、审批与提问界面；挂载 Lain 侧栏 |
+| 运行控制 | `agent/runtime/`（含 `runner.py`、`reconciler.py`） | Run 生命周期、配置协调与类型化端口（`runner.secrets` / `runner.executions` / `runner.tasks`）、中断恢复、取消、steering、统一事件 |
 | 子任务 | `agent/subagents/` | 独立图执行、并发许可、取消关联和日志持久化 |
-| 图装配 | `agent/bootstrap/factory.py`、`middleware/` | 工具、中间件、Backend 与 Deep Agents 的接线 |
+| 图装配 | `agent/bootstrap/factory.py`、`agent/middleware/` | 工具、中间件（含聚合后的 `model_hooks.py`）、Backend 与 Deep Agents 的接线 |
 | 模型适配 | `agent/models/` | API 协议、思考流、工具调用、附件与 usage |
 | 工具 | `agent/tools/`、上游文件工具、`agent/mcp/` | Schema、参数校验、结果与 artifact；MCP 在宿主注入 |
 | 文件与执行环境 | `agent/execution/` | 工作区真实路径、命名空间、持久 Worker、Pipe/PTY、超时与清理 |
+| 远程执行 | `agent/ssh/` | 远程 SSH 工作区连接、远端扩展、文件路由与交互式命令执行 |
 | 安全凭据 | `agent/secrets/`、`agent/redaction.py` | 会话内存与 Fernet 持久化存储、作用域与消费者绑定、流式精确脱敏 |
-| 会话状态 | `agent/sessions/` | Checkpoint、元数据、附件、独占租约、恢复与会话标题 |
+| 会话状态 | `agent/sessions/`（含 `reader.py`） | Checkpoint、只读快照读取、元数据、附件、独占租约、恢复与会话标题 |
 | Companion | `agent/companion/` | 侧栏监控、原始事件与统计、独立对话 Worker 与宿主只读 RPC |
 
 核心 Runtime 不依赖终端格式；`RunEvent` 不带 ANSI 样式，由 TUI 转换和展示。
@@ -86,7 +84,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 构图时依次读取 `agent/bootstrap/prompts/system.md`、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
 
-`start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/approval/review.md`。
+`start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/review.md`。
 
 ### SubAgent 委派边界
 
@@ -166,7 +164,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 | `MCPMiddleware` | `mcp.json` 根级 `enabled` 为 true 且 Manager 无配置错误时注入管理工具和已连接服务的工具；全局关闭时不进入中间件列表 |
 | `HiddenToolsMiddleware` | 按 `tools.hidden` 从模型请求中过滤工具，不改变审批规则 |
 
-工具名称与基础分类的唯一来源是 `agent/tools/catalog.py`（副作用集合、文件系统有序名、MCP 保留名等）；Ask 的 `interrupt_on` 由 `ask_interrupt_on()` / `host_decision_rule()` 每次新建，避免共享可变 `allowed_decisions`。工具审批通过 `interrupt_on` 交给 Deep Agents HITL，不在各工具内部重复实现审批流程。`auto` 模式下由 `AutoApprovalMiddleware`（`agent/runtime/auto_approval.py` 与 `agent/runtime/approval/`）先按由 Ask 规则派生的静态规则判断，再把剩余调用交给 Flash 审查授权；被拦截的调用把原因返回给 Agent，仅将 `ask` 交给 HITL；决策与环境指纹写入 Session SQLite。全局关闭 MCP 或未传入 Manager 时，工具表与未配置 MCP 一致。权限可用性、降级文案与 CLI 展示元数据集中在 `permissions.py`。
+工具名称与基础分类的唯一来源是 `agent/tools/catalog.py`（副作用集合、文件系统有序名、MCP 保留名等）；Ask 的 `interrupt_on` 由 `ask_interrupt_on()` / `host_decision_rule()` 每次新建，避免共享可变 `allowed_decisions`。工具审批通过 `interrupt_on` 交给 Deep Agents HITL，不在各工具内部重复实现审批流程。`auto` 模式下由 `AutoApprovalMiddleware`（`agent/runtime/auto_approval.py` 与 `agent/runtime/approval_policy.py`）先按由 Ask 规则派生的静态规则判断，再把剩余调用交给 Flash 审查授权；被拦截的调用把原因返回给 Agent，仅将 `ask` 交给 HITL；决策与环境指纹写入 Session SQLite。全局关闭 MCP 或未传入 Manager 时，工具表与未配置 MCP 一致。权限可用性、降级文案与 CLI 展示元数据集中在 `permissions.py`。
 
 ## 运行与中断
 
@@ -250,7 +248,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 | 模块 | 负责 | 不负责 |
 |---|---|---|
-| `agent/execution/mounts.py` | 按当前模式筛选用户挂载，并生成有效启动策略清单 | 启动沙箱、读取内核挂载表 |
+| `agent/execution/policy.py`、`layout.py` | 按当前模式筛选用户挂载，并生成有效启动策略清单与挂载布局 | 启动沙箱、读取内核挂载表 |
 | `agent/execution/backend.py` | 路径校验、挂载参数、文件工具路由、单次命令的输出收集与取消 | 跨会话复用沙箱进程 |
 | `agent/execution/pool.py` | 有网和无网实例的懒启动、复用、失效替换，以及关闭 Runner 时的清理 | 改写 restricted / full-access 的挂载规则 |
 | `agent/execution/worker.py` | 沙箱内常驻进程，按 request id 执行一条 shell 或 argv；`kill` 只作用于该命令 | import `agent`，或在 Worker 丢失后自动重放命令 |
@@ -372,9 +370,10 @@ DeepAgents 升级前须重新核对 graph 模块导入的解析函数、调用�
 
 ## 源码入口
 
-- 图与运行控制：[factory.py](../agent/bootstrap/factory.py)、[runner.py](../agent/runtime/runner.py)、[events.py](../agent/runtime/events.py)、[control.py](../agent/runtime/control.py)、[permissions.py](../agent/runtime/permissions.py)、[tools/catalog.py](../agent/tools/catalog.py)。
-- 文件与进程：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[execute.py](../agent/tools/execute.py)。
-- 终端控制：[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。
+- 基础内核与脱敏：[core/](../agent/core/)、[redaction.py](../agent/redaction.py)。
+- 图与运行控制：[factory.py](../agent/bootstrap/factory.py)、[model_hooks.py](../agent/middleware/model_hooks.py)、[runner.py](../agent/runtime/runner.py)、[reconciler.py](../agent/runtime/reconciler.py)、[events.py](../agent/runtime/events.py)、[control.py](../agent/runtime/control.py)、[permissions.py](../agent/runtime/permissions.py)、[tools/catalog.py](../agent/tools/catalog.py)。
+- 文件、进程与远程 SSH：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[ssh/](../agent/ssh/)、[execute.py](../agent/tools/execute.py)。
+- 终端控制与弹窗：[cli/modal_host.py](../agent/cli/modal_host.py)、[cli/ui_context.py](../agent/cli/ui_context.py)、[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。
 - Companion 侧栏：[companion/](../agent/companion/)、[cli 挂载与 RunEvent 转发](../agent/cli/app.py)。
 - 宿主 MCP：[mcp/](../agent/mcp/)、[cli/mcp_controller.py](../agent/cli/mcp_controller.py)、[cli/mcp_ui.py](../agent/cli/mcp_ui.py)。
-- 会话与模型：[store.py](../agent/sessions/store.py)、[lifecycle.py](../agent/sessions/lifecycle.py)、[locks.py](../agent/sessions/locks.py)、[summary.py](../agent/sessions/summary.py)、[client.py](../agent/models/client.py)。
+- 会话与模型：[store.py](../agent/sessions/store.py)、[reader.py](../agent/sessions/reader.py)、[lifecycle.py](../agent/sessions/lifecycle.py)、[locks.py](../agent/sessions/locks.py)、[summary.py](../agent/sessions/summary.py)、[client.py](../agent/models/client.py)。
