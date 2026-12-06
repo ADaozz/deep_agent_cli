@@ -1,51 +1,24 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from dataclasses import replace
+from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
 import tempfile
-import time
 from threading import Lock
-from typing import Any, Callable, Iterable, Mapping, Sequence
+import time
+from typing import Any, Callable, Mapping, Sequence
 from uuid import uuid4
 
+from deepagents.backends.protocol import BackendProtocol
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from langgraph.types import Command
-from deepagents.backends.protocol import BackendProtocol
 
-from agent.sessions.reader import read_snapshot
-from agent.sessions.summary import SummaryEligibility, redact_summary_input
-from agent.sessions.snapshots import SessionSnapshot, SessionSwitchResult
-from agent.runtime.cancellation import set_output_emitter
-from agent.sessions.attachments import AttachmentStore
-from agent.sessions.images import (
-    ATTACHMENT_META_KEY,
-    MAX_IMAGES_PER_MESSAGE,
-    AttachmentCleanupResult,
-    ImageAttachment,
-    ImageAttachmentRef,
-    refs_to_dicts,
-)
 from agent.bootstrap.config import Settings
-from agent.execution.policy import SandboxConfig, SandboxMode
-from agent.redaction import SecretRef, known_secret_refs
-from agent.secrets.store import (
-    ManagedStorage,
-    SecretExistsError,
-    SecretMetadata,
-    SecretScope,
-    SecretStore,
-    SecretSubmission,
-    validate_secret_name,
-    validate_secret_scope,
-)
-from agent.models.profile import InputKind, ModelProfile
-from agent.runtime.control import RunController
-from agent.runtime.configuration import RuntimeConfiguration
-from agent.runtime.graph_execution import GraphExecution
+from agent.bootstrap.factory import AgentSpec, PreparedAgent, build_agent
+from agent.execution.backend import BackendSelection, sandbox_pool_of
 from agent.execution.environment import (
     EnvironmentCache,
     EnvironmentSnapshot,
@@ -55,23 +28,54 @@ from agent.execution.environment import (
     reset_environment_cache,
     set_environment_cache,
 )
-from agent.bootstrap.factory import AgentSpec, PreparedAgent, build_agent
-from agent.execution.backend import BackendSelection, sandbox_pool_of
 from agent.execution.filesystem import WorkspaceCompositeBackend
 from agent.execution.ownership import reset_root_session_id, set_root_session_id
+from agent.execution.policy import SandboxConfig, SandboxMode
 from agent.execution.pool import SandboxPool
-from agent.execution.types import ExecutionMode
-from agent.ssh.backend import SSHExecutionBackend
-from agent.ssh.manager import SSHManager
-from agent.models.client import build_chat_model
-from agent.models.stream_lifecycle import reset_stream_owner, set_stream_owner
 from agent.middleware.model_hooks import (
     reset_attachment_store,
     reset_recovery_context,
     set_attachment_store,
     set_recovery_context,
 )
-from agent.sessions.contracts import RecoveryContext, SessionInfo, StopReason
+from agent.models.client import build_chat_model
+from agent.models.messages import DeltaHandler, StreamDeltaCallback, merge_stream_callbacks, message_text
+from agent.models.profile import InputKind, ModelProfile
+from agent.models.stream_lifecycle import reset_stream_owner, set_stream_owner
+from agent.redaction import SecretRef
+from agent.runtime.cancellation import set_output_emitter
+from agent.runtime.configuration import RuntimeConfiguration
+from agent.runtime.contracts import (
+    CompactResult,
+    InterruptKind,
+    InterruptState,
+    RunEvent,
+    RunEventHandler,
+    RunResult,
+    TurnTiming,
+    observation_scope,
+)
+from agent.runtime.control import RunController
+from agent.runtime.events import (
+    _emit,
+    _last_message_id,
+    _tool_decisions,
+    _usage_from_messages,
+    cancelled_result,
+    final_answer_committed,
+    interrupt_kind_from_state,
+    update_tool_events,
+)
+from agent.runtime.graph_execution import GraphExecution
+from agent.runtime.permissions import (
+    PermissionMode,
+    allow_mode_available,
+    allow_mode_unavailable_reason,
+    interrupt_on_for_mode,
+    parse_permission_mode,
+    permission_available,
+    permission_mode_from_interrupt_on,
+)
 from agent.runtime.reconciler import (
     ExecutionsPort,
     SecretsPort,
@@ -83,57 +87,36 @@ from agent.runtime.reconciler import (
     load_and_commit_switch,
     rebuild_prepared,
 )
-from agent.runtime.events import (
-    _emit,
-    _last_message_id,
-    _tool_decisions,
-    _usage_from_messages,
-    cancelled_result,
-    classify_interrupt,
-    final_answer_committed,
-    update_tool_events,
-    interrupt_kind_from_state,
-    is_valid_hitl_interrupt as is_valid_hitl_interrupt,
+from agent.secrets.store import (
+    ManagedStorage,
+    SecretScope,
+    SecretStore,
+    SecretSubmission,
+    validate_secret_name,
+    validate_secret_scope,
 )
-from agent.runtime.contracts import (
-    observation_scope,
-    CompactResult,
-    InterruptKind,
-    InterruptState,
-    RunEvent,
-    RunEventHandler,
-    RunResult,
-    TurnTiming,
+from agent.sessions.attachments import AttachmentStore
+from agent.sessions.contracts import RecoveryContext, SessionInfo, StopReason
+from agent.sessions.images import (
+    ATTACHMENT_META_KEY,
+    MAX_IMAGES_PER_MESSAGE,
+    AttachmentCleanupResult,
+    ImageAttachment,
+    ImageAttachmentRef,
+    refs_to_dicts,
 )
-from agent.runtime.permissions import (
-    AUTO_FALLBACK_REASON,
-    PermissionMode,
-    allow_mode_available,
-    allow_mode_unavailable_reason,
-    interrupt_on_for_mode,
-    parse_permission_mode,
-    permission_available,
-    permission_mode_from_interrupt_on,
-)
-from agent.sessions.store import SessionStore, workspace_state_path
-from agent.subagents.notifications import NOTIFICATION_KEY, notification_message
-from agent.sessions.contracts import SessionInfo, StopReason
+from agent.sessions.lifecycle import SessionRuntime
 from agent.sessions.locks import SessionLockBusyError
-from agent.sessions.lifecycle import RestorePlan, SessionLeaseLike, SessionRuntime
-from agent.models.messages import DeltaHandler, StreamDeltaCallback, merge_stream_callbacks, message_text
+from agent.sessions.reader import read_snapshot
+from agent.sessions.snapshots import SessionSnapshot, SessionSwitchResult
+from agent.sessions.store import SessionStore, workspace_state_path
+from agent.sessions.summary import SummaryEligibility, redact_summary_input
+from agent.ssh.backend import SSHExecutionBackend
+from agent.ssh.manager import SSHManager
+from agent.subagents.notifications import NOTIFICATION_KEY, notification_message
 from agent.tools.human_input import validate_human_input_values
 
-# Stream the compiled graph and resume with Command.
-# Interrupt classification and terminal RunResult / RunEvent construction live in run_events.
-# Token-level reasoning/assistant deltas use LangChain callbacks (ChatOpenAI streaming=True).
-
-
-# Maximum time close() waits for an active operation to drain. Timing out never
-# releases the session lease early: close() raises, keeps the lease, and can be
-# retried once the run finally drained.
 CLOSE_DRAIN_SECONDS = 30.0
-# How long a cancelled run waits for its model HTTP request to confirm it has
-# closed before reporting the cleanup as unconfirmed.
 MODEL_STREAM_CLOSE_SECONDS = 5.0
 MODEL_STREAM_UNCLOSED = "Cancelled, but the model request did not confirm it stopped"
 
@@ -145,7 +128,6 @@ def _exclusive_operation(method: Callable[..., Any]) -> Callable[..., Any]:
             raise RuntimeError("Runner is closed")
         if not self._operation_lock.acquire(blocking=False):
             raise RuntimeError("Runner already has an active operation")
-        # Re-check _closed after acquiring lock to eliminate close() TOCTOU race.
         if self._closed:
             self._operation_lock.release()
             raise RuntimeError("Runner is closed")
@@ -156,239 +138,159 @@ def _exclusive_operation(method: Callable[..., Any]) -> Callable[..., Any]:
             if reservation is not None:
                 self.control.release_reservation(reservation)
             self._operation_lock.release()
+
     return guarded
 
 
 def _user_turn_text(graph_input: Any) -> str:
-    """User text that starts this run. Host notifications are not a query."""
     if not isinstance(graph_input, dict):
         return ""
-    texts = []
-    for message in graph_input.get("messages") or []:
-        if not isinstance(message, HumanMessage):
-            continue
-        if NOTIFICATION_KEY in (getattr(message, "additional_kwargs", None) or {}):
-            continue
-        text = message_text(message).strip()
-        if text:
-            texts.append(text)
+    texts = [
+        text for msg in (graph_input.get("messages") or ())
+        if isinstance(msg, HumanMessage)
+        and NOTIFICATION_KEY not in (getattr(msg, "additional_kwargs", None) or {})
+        and (text := message_text(msg).strip())
+    ]
     return "\n\n".join(texts)
 
 
 class AgentRunner:
     def __init__(
-        self,
-        *,
-        prepared: PreparedAgent | None = None,
-        model: BaseChatModel | None = None,
-        checkpointer: Any | None = None,
-        backend: BackendProtocol | None = None,
-        sandbox_config: SandboxConfig | None = None,
-        thread_id: str | None = None,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-        session_store: SessionStore | None = None,
-        enable_sessions: bool = False,
-        persist_on_first_message: bool = False,
-        workspace: Path | None = None,
-        settings: Settings | None = None,
-        model_id: str | None = None,
-        mcp_manager: Any | None = None,
-        secret_store: SecretStore | None = None,
+        self, *, prepared: PreparedAgent | None = None, model: BaseChatModel | None = None,
+        checkpointer: Any | None = None, backend: BackendProtocol | None = None,
+        sandbox_config: SandboxConfig | None = None, thread_id: str | None = None,
+        on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
+        session_store: SessionStore | None = None, enable_sessions: bool = False,
+        persist_on_first_message: bool = False, workspace: Path | None = None,
+        settings: Settings | None = None, model_id: str | None = None,
+        mcp_manager: Any | None = None, secret_store: SecretStore | None = None,
     ) -> None:
         if prepared is not None and (backend is not None or sandbox_config is not None):
             raise ValueError("prepared already defines the backend and sandbox configuration")
         self.control = prepared.run_controller if prepared is not None and prepared.run_controller is not None else RunController()
         self.control.set_event_handler(self._on_control_event)
-        self.on_delta = on_delta
-        self.on_event = on_event
-        self._event_handler: RunEventHandler | None = None
+        self.on_delta, self.on_event, self._event_handler = on_delta, on_event, None
         self._seen_tool_calls: set[str] = set()
         self._subagent_tool_ids: set[str] = set()
-        self.settings = settings
-        self._summary_eligibility = SummaryEligibility()
+        self.settings, self._summary_eligibility = settings, SummaryEligibility()
         self._sandbox_config = sandbox_config or (settings.sandbox if settings else None)
-        self._busy = False
-        self._operation_lock = Lock()
+        self._busy, self._operation_lock = False, Lock()
         self.configuration = RuntimeConfiguration()
-        self.configuration.permission_mode = PermissionMode.ASK
-        self.configuration.reasoning_effort = "default"
-        self.configuration.pending_reasoning_effort: str | None = None
-        self.configuration.pending_model_id: str | None = None
-        self.configuration.pending_permission_mode: PermissionMode | None = None
-        configured_mode: SandboxMode = (
-            self._sandbox_config.mode if self._sandbox_config is not None else "restricted"
-        )
+        configured_mode: SandboxMode = self._sandbox_config.mode if self._sandbox_config is not None else "restricted"
         self._configured_sandbox_mode = configured_mode
         self.configuration.sandbox_mode = configured_mode
-        self.configuration.pending_sandbox_mode: SandboxMode | None = None
-        self._context_usage_invalidated = False
-        self._resume_context: RecoveryContext | None = None
+        self._context_usage_invalidated, self._resume_context = False, None
         self._environment = EnvironmentCache()
         self.control.environment_cache = self._environment
-        self._closed = False
-        self._close_completed = False
-        self.mcp = mcp_manager
-        self._runtime: SessionRuntime | None = None
+        self._closed = self._close_completed = False
+        self.mcp, self._runtime = mcp_manager, None
         secrets_dir = (
-            (settings.config_dir if settings is not None and settings.config_dir is not None else None)
-            or (
-                self._sandbox_config.protected_config_dir
-                if self._sandbox_config is not None and self._sandbox_config.protected_config_dir is not None
-                else None
-            )
-            or (
-                prepared.spec.settings.config_dir
-                if prepared is not None and prepared.spec.settings is not None
-                else None
-            )
+            (settings.config_dir if settings is not None else None)
+            or (self._sandbox_config.protected_config_dir if self._sandbox_config is not None else None)
+            or (prepared.spec.settings.config_dir if prepared is not None and prepared.spec.settings is not None else None)
         )
         self.secret_store = secret_store if secret_store is not None else SecretStore(secrets_dir)
-        self.secrets = SecretsPort(self)
-        self.executions = ExecutionsPort(self)
-        self.tasks = TasksPort(self)
+        self.secrets, self.executions, self.tasks = SecretsPort(self), ExecutionsPort(self), TasksPort(self)
         self._committed_secret_interactions: dict[str, dict[str, str]] = {}
         self.control.secret_refs_provider = self.summary_secrets
-        if self.mcp is not None:
-            bind_mcp_store = getattr(self.mcp, "set_secret_store", None)
-            if callable(bind_mcp_store):
-                bind_mcp_store(self.secret_store)
-
+        if self.mcp is not None and callable(bind_mcp := getattr(self.mcp, "set_secret_store", None)):
+            bind_mcp(self.secret_store)
         self.session_store = session_store
         if self.session_store is None and enable_sessions:
-            root = workspace or (
-                self._sandbox_config.workspace if self._sandbox_config else Path.cwd()
-            )
-            self.session_store = SessionStore.for_workspace(root)
-
+            self.session_store = SessionStore.for_workspace(workspace or (self._sandbox_config.workspace if self._sandbox_config else Path.cwd()))
         self._attachment_tempdir: tempfile.TemporaryDirectory[str] | None = None
         if self.session_store is not None:
             self.attachment_store = self.session_store.attachment_store
         else:
             self._attachment_tempdir = tempfile.TemporaryDirectory(prefix="deep-agent-attachments-")
             self.attachment_store = AttachmentStore(Path(self._attachment_tempdir.name))
-
         saver = checkpointer
         if saver is not None and self.session_store is not None and saver is not self.session_store.checkpointer:
             raise ValueError("checkpointer must be the session store checkpointer")
-        if saver is None and self.session_store is not None:
-            saver = self.session_store.checkpointer
-        if saver is None and prepared is not None:
-            saver = prepared.checkpointer
+        saver = saver or (self.session_store.checkpointer if self.session_store is not None else (prepared.checkpointer if prepared is not None else None))
 
         cfg = settings or Settings()
         profile = cfg.get_profile(model_id) if model_id else cfg.active_profile
         self.configuration.current_model_id = profile.id
-        initial_model = model or (prepared.model if prepared is not None else build_chat_model(
-            profile, attachment_store=self.attachment_store, trust_env=cfg.trust_env,
-            http_proxy_mode=cfg.http_proxy_mode,
-            timeout=cfg.request_timeout, session_id=thread_id,
-        ))
+        initial_model = model or (
+            prepared.model if prepared is not None else build_chat_model(
+                profile, attachment_store=self.attachment_store, trust_env=cfg.trust_env,
+                http_proxy_mode=cfg.http_proxy_mode, timeout=cfg.request_timeout, session_id=thread_id,
+            )
+        )
         object.__setattr__(initial_model, "_deep_agent_model_id", self.configuration.current_model_id)
         self._spec = prepared.spec if prepared is not None else AgentSpec(
-            settings=cfg,
-            trust_env=cfg.trust_env,
-            instructions=cfg.agent_instructions,
-            hidden_tools=cfg.hidden_tools,
-            backend=backend, sandbox=self._sandbox_config or cfg.sandbox,
-            deepseek_api_key=cfg.resolved_deepseek_api_key,
+            settings=cfg, trust_env=cfg.trust_env, instructions=cfg.agent_instructions,
+            hidden_tools=cfg.hidden_tools, backend=backend,
+            sandbox=self._sandbox_config or cfg.sandbox, deepseek_api_key=cfg.resolved_deepseek_api_key,
         )
         self._pause_condition = prepared.pause_condition if prepared is not None else (lambda: False)
         self._custom_interrupt_on = None
         if prepared is not None and prepared.interrupt_on and prepared.permission_mode is not PermissionMode.AUTO:
             from agent.mcp.contracts import is_managed_mcp_name
 
-            native_interrupt = {
-                name: rule for name, rule in prepared.interrupt_on.items() if not is_managed_mcp_name(name)
-            }
-            if native_interrupt and native_interrupt != (interrupt_on_for_mode(PermissionMode.ASK) or {}):
-                self._custom_interrupt_on = native_interrupt
+            native = {n: r for n, r in prepared.interrupt_on.items() if not is_managed_mcp_name(n)}
+            if native and native != (interrupt_on_for_mode(PermissionMode.ASK) or {}):
+                self._custom_interrupt_on = native
         if prepared is not None:
             inferred = prepared.permission_mode or permission_mode_from_interrupt_on(prepared.interrupt_on)
             if inferred is PermissionMode.ALLOW and not allow_mode_available(prepared.execution_mode):
                 raise ValueError(allow_mode_unavailable_reason(prepared.execution_mode))
             self.configuration.permission_mode = inferred
         reuse_prepared = (
-            prepared is not None
-            and saver is prepared.checkpointer
-            and initial_model is prepared.model
-            and mcp_manager is None
-            and (settings is None or prepared.spec.settings == settings)
+            prepared is not None and saver is prepared.checkpointer and initial_model is prepared.model
+            and mcp_manager is None and (settings is None or prepared.spec.settings == settings)
         )
-        override = prepared.interrupt_on if prepared is not None else None
-        if mcp_manager is not None:
-            override = self._custom_interrupt_on if self.configuration.permission_mode is PermissionMode.ASK else None
+        override = (self._custom_interrupt_on if self.configuration.permission_mode is PermissionMode.ASK else None) if mcp_manager is not None else (prepared.interrupt_on if prepared is not None else None)
         self.prepared = prepared if reuse_prepared else build_agent(
             self._spec, initial_model, self.configuration.permission_mode, saver,
-            self.control, self._pause_condition,
-            interrupt_on_override=override,
+            self.control, self._pause_condition, interrupt_on_override=override,
             backend_selection=prepared.backend_selection if prepared is not None else None,
             mcp=mcp_manager, settings=settings,
         )
-        self._local_backend_selection = self.prepared.backend_selection
-        self._local_spec_backend = self._spec.backend
+        self._local_backend_selection, self._local_spec_backend = self.prepared.backend_selection, self._spec.backend
         local_ws = workspace or (self._sandbox_config.workspace if self._sandbox_config else Path.cwd())
-        protected_local: list[Path] = []
-        if self._sandbox_config is not None:
-            protected_local.extend(self._sandbox_config.protected_files)
-            if self._sandbox_config.protected_config_dir is not None:
-                protected_local.append(self._sandbox_config.protected_config_dir)
+        protected_local: list[Path] = [*(self._sandbox_config.protected_files if self._sandbox_config else ())]
+        if self._sandbox_config is not None and self._sandbox_config.protected_config_dir is not None:
+            protected_local.append(self._sandbox_config.protected_config_dir)
         if secrets_dir is not None:
             protected_local.append(secrets_dir)
-        self.ssh = SSHManager(
-            config_dir=secrets_dir,
-            secret_store=self.secret_store,
-            local_workspace=local_ws,
-            protected_local_paths=protected_local,
-        )
+        self.ssh = SSHManager(config_dir=secrets_dir, secret_store=self.secret_store, local_workspace=local_ws, protected_local_paths=protected_local)
         self._bind_backend_secrets()
-        self._checkpointer = self.prepared.checkpointer
-        self._chat_model = initial_model
+        self._checkpointer, self._chat_model = self.prepared.checkpointer, initial_model
 
-        # Every runner owns exactly one lease for the thread it may write.
         self._runtime = SessionRuntime(
             session_store=self.session_store, checkpointer=self._checkpointer,
             settings=self.settings.model_catalog if self.settings is not None else None,
             persist_on_first_message=persist_on_first_message,
         )
-        self._runtime.acquire_initial(
-            thread_id, model_id=self.configuration.current_model_id,
-            permission_mode=self.configuration.permission_mode.value,
-        )
-        if self.session_store is not None:
-            saved = self.session_store.get(self.thread_id)
-            if saved is not None:
-                plan = self._runtime.restore_plan(saved, execution_mode=self.prepared.execution_mode, auto_available=self.auto_available())
-                try:
-                    apply_restore_plan(self, plan)
-                except Exception:
-                    self._runtime.release()
-                    raise
-                for notice in plan.notices:
-                    _emit(self.on_event, RunEvent(type="runtime_config_failed", content=notice))
-                self.configuration.pending_reasoning_effort = saved.pending_reasoning_effort
-                self.configuration.pending_model_id = saved.pending_model_id
-                self.configuration.pending_permission_mode = parse_permission_mode(saved.pending_permission_mode or "")
+        self._runtime.acquire_initial(thread_id, model_id=self.configuration.current_model_id, permission_mode=self.configuration.permission_mode.value)
+        if self.session_store is not None and (saved := self.session_store.get(self.thread_id)) is not None:
+            plan = self._runtime.restore_plan(saved, execution_mode=self.prepared.execution_mode, auto_available=self.auto_available())
+            try:
+                apply_restore_plan(self, plan)
+            except Exception:
+                self._runtime.release()
+                raise
+            for notice in plan.notices:
+                _emit(self.on_event, RunEvent(type="runtime_config_failed", content=notice))
+            self.configuration.pending_reasoning_effort = saved.pending_reasoning_effort
+            self.configuration.pending_model_id = saved.pending_model_id
+            self.configuration.pending_permission_mode = parse_permission_mode(saved.pending_permission_mode or "")
         try:
             ensure_runtime_ready(self, self.thread_id)
         except Exception:
             self._runtime.release()
             raise
         self.control.set_pending_config_check(self._has_pending_runtime_config)
-
-        self.state_path = (
-            self.session_store.path if self.session_store is not None
-            else workspace_state_path(workspace or Path.cwd())
-        )
+        self.state_path = self.session_store.path if self.session_store is not None else workspace_state_path(workspace or Path.cwd())
 
     @property
     def thread_id(self) -> str:
-        """The thread this runner currently points at (lease may be absent)."""
         assert self._runtime is not None and self._runtime.thread_id is not None
         return self._runtime.thread_id
 
     def _require_active_session(self) -> None:
-        """Invariant guard: writes to a persisted thread need its lease held."""
         assert self._runtime is not None
         if self._runtime.is_blank_draft and self._runtime.pending_switch is None:
             return
@@ -399,10 +301,13 @@ class AgentRunner:
         if self._runtime.pending_switch is not None:
             raise RuntimeError("A session switch is in progress")
 
+    def _require_open_session(self) -> None:
+        if self._closed:
+            raise RuntimeError("Runner is closed")
+        self._require_active_session()
+
     def list_models(self) -> list[ModelProfile]:
-        if self.settings is None:
-            return []
-        return list(self.settings.list_profiles())
+        return list(self.settings.list_profiles()) if self.settings is not None else []
 
     def current_model(self) -> ModelProfile | None:
         if self.settings is None:
@@ -434,34 +339,24 @@ class AgentRunner:
             return self.configuration.pending_sandbox_mode
 
     def request_sandbox_mode(self, mode: str) -> SandboxMode:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
+        self._require_open_session()
         return self.configuration.request_sandbox(mode)
 
     def active_ssh_backend(self) -> SSHExecutionBackend | None:
-        backend = self.prepared.backend
-        return backend if isinstance(backend, SSHExecutionBackend) else None
+        return self.prepared.backend if isinstance(self.prepared.backend, SSHExecutionBackend) else None
 
     def is_ssh_active(self) -> bool:
         return self.active_ssh_backend() is not None
 
     def ssh_status(self) -> dict[str, Any]:
-        backend = self.active_ssh_backend()
-        if backend is None:
+        if (b := self.active_ssh_backend()) is None:
             return {"active": False, "connected": False}
-        profile = backend.profile
+        p = b.profile
         return {
-            "active": True,
-            "connected": not backend.disconnected,
-            "alias": profile.alias,
-            "target": profile.display_target(),
-            "remote_dir": backend.workspace_root,
-            "scope": backend.scope,
-            "forwards": backend.connection.list_forwards(),
-            "disconnect_reason": backend.disconnect_reason,
-            "os_name": backend.remote_info.get("os_name", "unknown"),
-            "user": backend.remote_info.get("user", profile.user or "unknown"),
+            "active": True, "connected": not b.disconnected, "alias": p.alias, "target": p.display_target(),
+            "remote_dir": b.workspace_root, "scope": b.scope, "forwards": b.connection.list_forwards(),
+            "disconnect_reason": b.disconnect_reason, "os_name": b.remote_info.get("os_name", "unknown"),
+            "user": b.remote_info.get("user", p.user or "unknown"),
         }
 
     def pending_ssh_action(self) -> tuple[str, Any] | None:
@@ -470,34 +365,25 @@ class AgentRunner:
 
     @staticmethod
     def _discard_pending_ssh_action(action: tuple[str, Any] | None, *, keep: SSHExecutionBackend | None = None) -> None:
-        if action is not None and action[0] == "activate":
-            candidate = action[1]
-            if isinstance(candidate, SSHExecutionBackend) and candidate is not keep:
-                try:
-                    candidate.close(stop_services=False)
-                except Exception:  # noqa: BLE001
-                    pass
+        if action is not None and action[0] == "activate" and isinstance(action[1], SSHExecutionBackend) and action[1] is not keep:
+            try:
+                action[1].close(stop_services=False)
+            except Exception:  # noqa: BLE001
+                pass
 
     def request_ssh_activate(self, backend: SSHExecutionBackend) -> None:
-        if self._closed:
-            backend.close(stop_services=False)
-            raise RuntimeError("Runner is closed")
         try:
-            self._require_active_session()
+            self._require_open_session()
         except BaseException:
             backend.close(stop_services=False)
             raise
-        superseded = None
         with self.configuration.lock:
             superseded = self.configuration.pending_ssh_action
             self.configuration.pending_ssh_action = ("activate", backend)
         self._discard_pending_ssh_action(superseded, keep=backend)
 
     def request_ssh_deactivate(self, *, stop_services: bool = False) -> None:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
-        superseded = None
+        self._require_open_session()
         with self.configuration.lock:
             superseded = self.configuration.pending_ssh_action
             self.configuration.pending_ssh_action = ("deactivate", bool(stop_services))
@@ -508,10 +394,10 @@ class AgentRunner:
 
     def _save_pending_config(self) -> None:
         if self.session_store is not None:
+            cfg = self.configuration
             self.session_store.set_pending_config(
-                self.thread_id, model_id=self.configuration.pending_model_id,
-                reasoning_effort=self.configuration.pending_reasoning_effort,
-                permission_mode=self.configuration.pending_permission_mode.value if self.configuration.pending_permission_mode else None,
+                self.thread_id, model_id=cfg.pending_model_id, reasoning_effort=cfg.pending_reasoning_effort,
+                permission_mode=cfg.pending_permission_mode.value if cfg.pending_permission_mode else None,
             )
 
     def reasoning_effort(self) -> str:
@@ -521,12 +407,8 @@ class AgentRunner:
         with self.configuration.lock:
             return self.configuration.pending_reasoning_effort
 
-    def request_model_change(
-        self, id_or_prefix: str, *, reasoning_effort: str | None = None,
-    ) -> ModelProfile:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
+    def request_model_change(self, id_or_prefix: str, *, reasoning_effort: str | None = None) -> ModelProfile:
+        self._require_open_session()
         if self.settings is None:
             raise RuntimeError("Model switching requires Settings with llm.models")
         profile = self.settings.get_profile(id_or_prefix)
@@ -536,16 +418,10 @@ class AgentRunner:
         return profile
 
     def auto_available(self) -> bool:
-        return permission_available(
-            PermissionMode.AUTO,
-            execution_mode=self.prepared.execution_mode,
-            has_deepseek_key=bool(self._spec.deepseek_api_key),
-        )
+        return permission_available(PermissionMode.AUTO, execution_mode=self.prepared.execution_mode, has_deepseek_key=bool(self._spec.deepseek_api_key))
 
     def request_permission_change(self, mode: PermissionMode | str) -> PermissionMode:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
+        self._require_open_session()
         parsed = parse_permission_mode(mode) if isinstance(mode, str) else mode
         with self.configuration.lock:
             if parsed == PermissionMode.AUTO and not self.auto_available():
@@ -554,13 +430,7 @@ class AgentRunner:
             self._save_pending_config()
         return mode
 
-    def apply_pending_config_if_idle(
-        self,
-        handler: RunEventHandler | None = None,
-        *,
-        lock_timeout: float = 0,
-    ) -> bool:
-        """Apply a queued model, permission, sandbox, or MCP toolset change."""
+    def apply_pending_config_if_idle(self, handler: RunEventHandler | None = None, *, lock_timeout: float = 0) -> bool:
         if self._closed:
             raise RuntimeError("Runner is closed")
         if not self._operation_lock.acquire(timeout=lock_timeout):
@@ -571,11 +441,8 @@ class AgentRunner:
             if self.current_interrupt() is not None:
                 return False
             with self.configuration.lock:
-                has_env_switch = (
-                    self.configuration.pending_sandbox_mode is not None
-                    or self.configuration.pending_ssh_action is not None
-                )
-            if has_env_switch and self.tasks.background_count:
+                has_env = self.configuration.pending_sandbox_mode is not None or self.configuration.pending_ssh_action is not None
+            if has_env and self.tasks.background_count:
                 return False
             self._apply_pending_runtime_config(handler)
             return True
@@ -589,104 +456,78 @@ class AgentRunner:
         apply_sandbox_mode(self, mode)
 
     def supports_input(self, kind: InputKind) -> bool:
-        profile = self.current_model()
-        return kind == "text" if profile is None else profile.supports_input(kind)
+        p = self.current_model()
+        return kind == "text" if p is None else p.supports_input(kind)
 
     def supports_next_input(self, kind: InputKind) -> bool:
-        """Capability of the model the next inference will use, pending switch included."""
-        profile = self.pending_model() or self.current_model()
-        return kind == "text" if profile is None else profile.supports_input(kind)
+        p = self.pending_model() or self.current_model()
+        return kind == "text" if p is None else p.supports_input(kind)
 
     def context_window(self) -> int:
-        """Configured context window in tokens; 0 when the profile does not declare one."""
-        profile = self.current_model()
-        return 0 if profile is None else profile.context_window
+        p = self.current_model()
+        return 0 if p is None else p.context_window
 
     def model_metrics_history(self) -> list[dict[str, Any]]:
         return self.session_store.model_metrics_history(self.thread_id) if self.session_store is not None else []
 
     def latest_usage(self) -> dict[str, int]:
-        """Latest valid input usage from the current model in the effective checkpoint."""
         try:
             state = self.prepared.graph.get_state(self._thread_config())
             if self._context_usage_invalidated:
                 return {}
             values = state.values or {}
             messages = list(values.get("messages", []) or [])
-            middleware = self.prepared.compact_middleware
-            if middleware is not None:
-                messages = middleware._summarization._apply_event_to_messages(
-                    messages, values.get("_summarization_event"),
-                )
+            if (mw := self.prepared.compact_middleware) is not None:
+                messages = mw._summarization._apply_event_to_messages(messages, values.get("_summarization_event"))
             return _usage_from_messages(messages, model_id=self.configuration.current_model_id)
         except Exception:  # noqa: BLE001
-            # 恢复时压缩中间件私有接口或存储读取失败，保守返回 Unknown。
             return {}
 
     @_exclusive_operation
     def compact_context(self) -> CompactResult:
-        """Run Deep Agents' compact tool in the graph, then close its tool turn."""
         self._require_active_session()
         self._require_empty_input_queue()
-        middleware = self.prepared.compact_middleware
-        if middleware is None:
+        if (mw := self.prepared.compact_middleware) is None:
             raise RuntimeError("Manual compaction middleware is unavailable")
         config = self._thread_config()
         state = self.prepared.graph.get_state(config)
         if getattr(state, "next", ()) or self.current_interrupt() is not None:
             raise RuntimeError("Finish the pending interaction before compacting")
         values = state.values or {}
-        messages = list(values.get("messages", []) or [])
-        effective = middleware._summarization._apply_event_to_messages(
-            messages, values.get("_summarization_event"),
-        )
+        effective = mw._summarization._apply_event_to_messages(list(values.get("messages", []) or []), values.get("_summarization_event"))
         usage = _usage_from_messages(effective)
-        used = usage.get("input_tokens")
-        window = self.context_window()
-        if not window and self.prepared.model is not None:
-            profile = self.prepared.model.profile
-            if isinstance(profile, dict) and isinstance(profile.get("max_input_tokens"), int):
-                window = profile["max_input_tokens"]
-        if not middleware._is_eligible_for_compaction(effective):
+        used, window = usage.get("input_tokens"), self.context_window()
+        if not window and self.prepared.model is not None and isinstance(prof := self.prepared.model.profile, dict) and isinstance(prof.get("max_input_tokens"), int):
+            window = prof["max_input_tokens"]
+        if not mw._is_eligible_for_compaction(effective):
             return CompactResult("ineligible", used, window)
-        if not middleware._summarization._determine_cutoff_index(effective):
+        if not mw._summarization._determine_cutoff_index(effective):
             return CompactResult("nothing_to_compact", used, window)
-
         self._busy = True
         self.control.begin_run()
         try:
             call_id = f"manual-compact-{uuid4()}"
-            last_ai = next((item for item in reversed(effective) if isinstance(item, AIMessage)), None)
-            metadata = dict(last_ai.response_metadata) if last_ai is not None else {}
+            last_ai = next((m for m in reversed(effective) if isinstance(m, AIMessage)), None)
             self.prepared.graph.update_state(config, {"messages": [AIMessage(
-                content="",
-                tool_calls=[{"name": "compact_conversation", "args": {}, "id": call_id}],
-                usage_metadata=usage or None,
-                response_metadata=metadata,
+                content="", tool_calls=[{"name": "compact_conversation", "args": {}, "id": call_id}],
+                usage_metadata=usage or None, response_metadata=dict(last_ai.response_metadata) if last_ai is not None else {},
             )]}, as_node="model")
             self.prepared.graph.invoke(None, config, interrupt_after=["tools"])
             after = self.prepared.graph.get_state(config)
-            tool_result = next((
-                item for item in reversed((after.values or {}).get("messages", []) or [])
-                if isinstance(item, ToolMessage) and item.tool_call_id == call_id
-            ), None)
-            message = str(tool_result.content) if tool_result is not None else ""
-            status = "compacted" if message.startswith("Conversation compacted.") else "failed"
-            self.prepared.graph.update_state(
-                config, {"messages": [AIMessage(
-                    content="", additional_kwargs={"manual_compact_completed": True} if status == "compacted" else {},
-                )]}, as_node="model",
-            )
+            tr = next((m for m in reversed((after.values or {}).get("messages", []) or []) if isinstance(m, ToolMessage) and m.tool_call_id == call_id), None)
+            msg = str(tr.content) if tr is not None else ""
+            status = "compacted" if msg.startswith("Conversation compacted.") else "failed"
+            self.prepared.graph.update_state(config, {"messages": [AIMessage(content="", additional_kwargs={"manual_compact_completed": True} if status == "compacted" else {})]}, as_node="model")
             self.prepared.graph.invoke(None, config, interrupt_before=["model"])
             if self.prepared.graph.get_state(config).next:
                 raise RuntimeError("Compaction left the agent with a pending graph step")
-            if tool_result is None:
+            if tr is None:
                 raise RuntimeError("Compaction tool did not return a result")
             if status == "compacted":
                 self._context_usage_invalidated = True
-            if status == "compacted" and self.session_store is not None:
-                self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
-            return CompactResult(status, used, window, message)
+                if self.session_store is not None:
+                    self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
+            return CompactResult(status, used, window, msg)
         finally:
             self._busy = False
             self.control.end_run()
@@ -698,29 +539,14 @@ class AgentRunner:
         return build_chat_model(*args, **kwargs)
 
     def _rebuild_prepared(
-        self,
-        *,
-        model: BaseChatModel | None = None,
-        permission_mode: PermissionMode | None = None,
-        thread_id: str | None = ...,
-        backend_selection: BackendSelection | None = ...,
+        self, *, model: BaseChatModel | None = None, permission_mode: PermissionMode | None = None,
+        thread_id: str | None = ..., backend_selection: BackendSelection | None = ...,  # type: ignore[assignment]
     ) -> None:
-        rebuild_prepared(
-            self, model=model, permission_mode=permission_mode,
-            thread_id=thread_id, backend_selection=backend_selection,
-        )
+        rebuild_prepared(self, model=model, permission_mode=permission_mode, thread_id=thread_id, backend_selection=backend_selection)
 
     def _bind_backend_secrets(self) -> None:
-        bind = getattr(self.prepared.backend, "set_secret_provider", None)
-        if callable(bind):
-            bind(
-                self.secret_store.sandbox_env_for_session,
-                self.summary_secrets,
-                (
-                    self.secret_store.acquire_redaction_hold,
-                    self.secret_store.release_redaction_hold,
-                ),
-            )
+        if callable(bind := getattr(self.prepared.backend, "set_secret_provider", None)):
+            bind(self.secret_store.sandbox_env_for_session, self.summary_secrets, (self.secret_store.acquire_redaction_hold, self.secret_store.release_redaction_hold))
 
     @property
     def sandbox_pool(self) -> SandboxPool | None:
@@ -730,15 +556,12 @@ class AgentRunner:
         pool = self.executions.pool
         if pool is not None:
             pool.shutdown(reason)
-        if self._local_backend_selection is not None:
-            local_pool = sandbox_pool_of(self._local_backend_selection.backend)
-            if local_pool is not None and local_pool is not pool:
-                local_pool.shutdown(reason)
+        if self._local_backend_selection is not None and (lp := sandbox_pool_of(self._local_backend_selection.backend)) is not None and lp is not pool:
+            lp.shutdown(reason)
 
     def _close_mcp(self) -> None:
-        manager = getattr(self, "mcp", None)
-        if manager is not None:
-            manager.close()
+        if (m := getattr(self, "mcp", None)) is not None:
+            m.close()
 
     def request_pause(self) -> None:
         self.control.request_pause()
@@ -754,15 +577,11 @@ class AgentRunner:
         self.control.release_reservation(reservation)
 
     def steer(self, text: str) -> None:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
+        self._require_open_session()
         self.control.steer(text)
 
     def follow_up(self, text: str) -> None:
-        if self._closed:
-            raise RuntimeError("Runner is closed")
-        self._require_active_session()
+        self._require_open_session()
         self.control.follow_up(text)
 
     def take_unapplied_messages(self) -> list[str]:
@@ -776,8 +595,7 @@ class AgentRunner:
         return self._runtime.list_sessions(limit=limit)
 
     def thread_has_content(self, thread_id: str | None = None) -> bool:
-        tid = thread_id or self.thread_id
-        if not tid:
+        if not (tid := thread_id or self.thread_id):
             return False
         if self.session_store is not None:
             assert self._runtime is not None
@@ -786,60 +604,36 @@ class AgentRunner:
             state = self.prepared.graph.get_state({"configurable": {"thread_id": tid}})
         except Exception:  # noqa: BLE001
             return False
-        messages = list((state.values or {}).get("messages", []) or [])
-        return any(bool(getattr(message, "content", None) or getattr(message, "tool_calls", None)) for message in messages)
+        return any(bool(getattr(m, "content", None) or getattr(m, "tool_calls", None)) for m in ((state.values or {}).get("messages", []) or ()))
 
     def load_session(self, session_id: str) -> SessionSnapshot | None:
         assert self._runtime is not None
         info = self._runtime.resolve(session_id)
-        if info is None:
-            return None
-        return read_snapshot(self.prepared.graph, info, self.session_store)
+        return None if info is None else read_snapshot(self.prepared.graph, info, self.session_store)
 
     @_exclusive_operation
     def switch_session(self, session_id: str) -> SessionSnapshot:
-        """Switch synchronously; a busy target raises instead of detaching."""
         result = self._begin_session_switch(session_id, detach_on_busy=False)
         if result.status == "busy":
-            raise SessionLockBusyError(
-                f"Session {result.target_id} is already open in another window"
-            )
+            raise SessionLockBusyError(f"Session {result.target_id} is already open in another window")
         assert result.snapshot is not None
         return result.snapshot
 
     @_exclusive_operation
     def begin_session_switch(self, session_id: str) -> SessionSwitchResult:
-        """Phase one of a switch: either finish immediately or detach to wait."""
         return self._begin_session_switch(session_id, detach_on_busy=True)
 
     @_exclusive_operation
-    def complete_session_switch(
-        self,
-        session_id: str,
-        *,
-        cancelled: Callable[[], bool] | None = None,
-    ) -> SessionSnapshot | None:
-        """Phase two: wait for a busy target, then load it and take ownership.
-
-        Returns None when the wait was cancelled or superseded; the runner stays
-        detached (no lease) in that case.
-        """
+    def complete_session_switch(self, session_id: str, *, cancelled: Callable[[], bool] | None = None) -> SessionSnapshot | None:
         assert self._runtime is not None
         if self._runtime.pending_switch != session_id or self._runtime.lease is not None:
             return None
-        lease = self._runtime.wait_acquire(session_id, cancelled=cancelled)
-        if lease is None:
+        if (lease := self._runtime.wait_acquire(session_id, cancelled=cancelled)) is None:
             return None
-        if (
-            self._closed
-            or self._runtime.pending_switch != session_id
-            or self._runtime.lease is not None
-            or (cancelled is not None and cancelled())
-        ):
+        if self._closed or self._runtime.pending_switch != session_id or self._runtime.lease is not None or (cancelled and cancelled()):
             lease.release()
             return None
-        info = self._runtime.get(session_id)
-        if info is None:
+        if (info := self._runtime.get(session_id)) is None:
             self._runtime.clear_pending()
             lease.release()
             raise KeyError(f"Unknown session: {session_id}")
@@ -847,30 +641,26 @@ class AgentRunner:
 
     def _begin_session_switch(self, session_id: str, *, detach_on_busy: bool) -> SessionSwitchResult:
         assert self._runtime is not None
-        info = self._runtime.resolve(session_id)
-        if info is None:
+        if (info := self._runtime.resolve(session_id)) is None:
             raise KeyError(f"Unknown session: {session_id}")
         if info.id != self.thread_id:
             self._require_empty_input_queue()
             self.tasks.drop()
         self._runtime.clear_pending()
-        already_owned = self._runtime.owns(info.id)
-        lease = None if already_owned else self._runtime.try_acquire(info.id)
-        if lease is None and not already_owned:
-            if not detach_on_busy:
-                return SessionSwitchResult(status="busy", target_id=info.id)
-            self._runtime.detach_for_wait(info.id)
+        owned = self._runtime.owns(info.id)
+        lease = None if owned else self._runtime.try_acquire(info.id)
+        if lease is None and not owned:
+            if detach_on_busy:
+                self._runtime.detach_for_wait(info.id)
             return SessionSwitchResult(status="busy", target_id=info.id)
-        snapshot = load_and_commit_switch(self, info, lease)
-        return SessionSwitchResult(status="switched", target_id=info.id, snapshot=snapshot)
+        return SessionSwitchResult(status="switched", target_id=info.id, snapshot=load_and_commit_switch(self, info, lease))
 
     def _restore_configured_sandbox_mode(self) -> None:
         self.configuration.pending_sandbox_mode = None
         if self.configuration.sandbox_mode == self._configured_sandbox_mode:
             return
-        backend = self.prepared.backend
-        if isinstance(backend, WorkspaceCompositeBackend):
-            backend.apply_sandbox_mode(self._configured_sandbox_mode)
+        if isinstance(self.prepared.backend, WorkspaceCompositeBackend):
+            self.prepared.backend.apply_sandbox_mode(self._configured_sandbox_mode)
         self.configuration.sandbox_mode = self._configured_sandbox_mode
 
     @_exclusive_operation
@@ -883,32 +673,20 @@ class AgentRunner:
         self.control.set_defer_steering(False)
         self._runtime.clear_pending()
         with self.configuration.lock:
-            self.configuration.pending_reasoning_effort = None
-            self.configuration.pending_model_id = None
-            self.configuration.pending_permission_mode = None
-            self.configuration.pending_sandbox_mode = None
-            pending_ssh = self.configuration.pending_ssh_action
-            self.configuration.pending_ssh_action = None
+            cfg = self.configuration
+            cfg.pending_reasoning_effort = cfg.pending_model_id = cfg.pending_permission_mode = cfg.pending_sandbox_mode = None
+            pending_ssh, cfg.pending_ssh_action = cfg.pending_ssh_action, None
         self._discard_pending_ssh_action(pending_ssh)
         self._context_usage_invalidated = False
         info = self._runtime.create_new(
             title=title, model_id=self.configuration.current_model_id,
-            permission_mode=self.configuration.permission_mode.value,
-            reasoning_effort=self.configuration.reasoning_effort,
+            permission_mode=self.configuration.permission_mode.value, reasoning_effort=self.configuration.reasoning_effort,
         )
         self._environment.invalidate(info.id)
         ensure_runtime_ready(self, info.id)
         return info
 
     def close(self) -> None:
-        """Forbid new operations, drain an active run, then drop the lease.
-
-        The lease is never released while a run can still write the thread: a
-        close that times out keeps the lease (and the temporary attachment
-        store) and raises, so no other window can take the thread mid-write.
-        The lock then either drops when this process exits or when close() is
-        retried after the run finally drained.
-        """
         assert self._runtime is not None
         if self._closed and self._close_completed:
             return
@@ -917,31 +695,18 @@ class AgentRunner:
         if self._busy:
             self.request_cancel()
         self.tasks.drop(wait=MODEL_STREAM_CLOSE_SECONDS)
-        drained = self._operation_lock.acquire(timeout=CLOSE_DRAIN_SECONDS)
-        if drained:
+        if drained := self._operation_lock.acquire(timeout=CLOSE_DRAIN_SECONDS):
             self._operation_lock.release()
-        # 卡住的命令不得在 close 之后继续占用沙箱，即便租约必须保留。
-        # ExecutionRegistry 挂在本 Runner 的 SandboxPool 上，随 pool.shutdown 清理。
         self._end_sandbox_session("agent session closed")
         if not drained:
-            # The active graph may still be unwinding an MCP call. Keep its
-            # bridge and clients alive with the lease until close is retried.
-            raise RuntimeError(
-                "Runner close timed out with a run still active; the session "
-                "lease is kept until the run drains and close is retried"
-            )
+            raise RuntimeError("Runner close timed out with a run still active; the session lease is kept until the run drains and close is retried")
         if not self.control.wait_model_streams_closed(MODEL_STREAM_CLOSE_SECONDS):
-            raise RuntimeError(
-                "Runner close could not confirm the model request stopped; the "
-                "session lease is kept until it closes and close is retried"
-            )
-        manager = self.tasks._manager()
-        if manager is not None:
-            manager.reap_closed()
+            raise RuntimeError("Runner close could not confirm the model request stopped; the session lease is kept until it closes and close is retried")
+        if (mgr := self.tasks._manager()) is not None:
+            mgr.reap_closed()
         self._close_mcp()
         with self.configuration.lock:
-            pending_ssh = self.configuration.pending_ssh_action
-            self.configuration.pending_ssh_action = None
+            pending_ssh, self.configuration.pending_ssh_action = self.configuration.pending_ssh_action, None
         self._discard_pending_ssh_action(pending_ssh)
         self.ssh.disconnect(stop_services=False)
         self.secret_store.clear_all_sessions()
@@ -958,22 +723,9 @@ class AgentRunner:
             raise RuntimeError("Unapplied input belongs to the current session; reclaim it before switching")
 
     @_exclusive_operation
-    def deliver_notifications(
-        self,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult | None:
-        """Start a turn from finished background subagents while the runner is idle.
-
-        Returns None when nothing was delivered: no result is queued, or an
-        interrupt is pending and the results wait for its resumed run.
-        """
+    def deliver_notifications(self, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult | None:
         self._require_active_session()
-        if self.current_interrupt() is not None:
-            return None
-        notices = self.control.pop_notifications()
-        if not notices:
+        if self.current_interrupt() is not None or not (notices := self.control.pop_notifications()):
             return None
         try:
             self._apply_pending_runtime_config(on_event)
@@ -985,76 +737,47 @@ class AgentRunner:
             for item in notices:
                 self.control.enqueue_notification(item)
             raise
-        return self._stream(
-            {"messages": [notification_message(item) for item in notices]},
-            on_delta=on_delta, on_event=on_event,
-        )
+        return self._stream({"messages": [notification_message(i) for i in notices]}, on_delta=on_delta, on_event=on_event)
+
+    def _validate_images(self, items: Sequence[Any]) -> None:
+        if not items:
+            return
+        if not self.supports_next_input("image"):
+            raise ValueError("The current model does not declare image input support")
+        if len(items) > MAX_IMAGES_PER_MESSAGE:
+            raise ValueError(f"A message can contain at most {MAX_IMAGES_PER_MESSAGE} images")
+        if not self._can_materialize_attachments():
+            raise RuntimeError("The current custom model does not implement Deep-Agent image attachment resolution")
 
     @_exclusive_operation
     def invoke(
-        self,
-        text: str,
-        *,
-        images: Sequence[ImageAttachment] = (),
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
+        self, text: str, *, images: Sequence[ImageAttachment] = (),
+        on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
     ) -> RunResult:
-        if images and not self.supports_next_input("image"):
-            raise ValueError("The current model does not declare image input support")
-        if len(images) > MAX_IMAGES_PER_MESSAGE:
-            raise ValueError(f"A message can contain at most {MAX_IMAGES_PER_MESSAGE} images")
-        if images and not self._can_materialize_attachments():
-            raise RuntimeError(
-                "The current custom model does not implement Deep-Agent image attachment resolution"
-            )
-        refs = tuple(self.attachment_store.put(image) for image in images)
-        return self._invoke_with_attachment_refs(
-            text,
-            image_refs=refs,
-            on_delta=on_delta,
-            on_event=on_event,
-        )
+        self._validate_images(images)
+        refs = tuple(self.attachment_store.put(img) for img in images)
+        return self._invoke_with_attachment_refs(text, image_refs=refs, on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
     def invoke_with_attachment_refs(
-        self,
-        text: str,
-        *,
-        image_refs: Sequence[ImageAttachmentRef] = (),
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
+        self, text: str, *, image_refs: Sequence[ImageAttachmentRef] = (),
+        on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
     ) -> RunResult:
-        return self._invoke_with_attachment_refs(
-            text, image_refs=image_refs, on_delta=on_delta, on_event=on_event,
-        )
+        return self._invoke_with_attachment_refs(text, image_refs=image_refs, on_delta=on_delta, on_event=on_event)
 
     def _invoke_with_attachment_refs(
-        self,
-        text: str,
-        *,
-        image_refs: Sequence[ImageAttachmentRef] = (),
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
+        self, text: str, *, image_refs: Sequence[ImageAttachmentRef] = (),
+        on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
     ) -> RunResult:
         self._require_active_session()
-        current_interrupt = self.current_interrupt()
-        if current_interrupt is not None and current_interrupt.kind is InterruptKind.RUNTIME_CONFIG_BOUNDARY:
+        cur_int = self.current_interrupt()
+        if cur_int is not None and cur_int.kind is InterruptKind.RUNTIME_CONFIG_BOUNDARY:
             raise RuntimeError("Pending runtime config recovery must resume before new input")
-        if current_interrupt is None:
+        if cur_int is None:
             self._apply_pending_runtime_config(on_event)
         refs = tuple(image_refs)
-        if refs and not self.supports_next_input("image"):
-            raise ValueError("The current model does not declare image input support")
-        if len(refs) > MAX_IMAGES_PER_MESSAGE:
-            raise ValueError(f"A message can contain at most {MAX_IMAGES_PER_MESSAGE} images")
-        if refs and not self._can_materialize_attachments():
-            raise RuntimeError(
-                "The current custom model does not implement Deep-Agent image attachment resolution"
-            )
+        self._validate_images(refs)
         additional = {ATTACHMENT_META_KEY: refs_to_dicts(refs)} if refs else {}
-        graph_input: dict[str, Any] = {
-            "messages": [HumanMessage(content=text, additional_kwargs=additional)],
-        }
         if self._resume_context is not None:
             self._resume_context.armed = True
         if self.session_store is not None:
@@ -1062,29 +785,22 @@ class AgentRunner:
                 model_id=self.configuration.current_model_id, permission_mode=self.configuration.permission_mode.value,
                 reasoning_effort=self.configuration.reasoning_effort,
             )
-            # A blank draft gets its real thread ID here; bind headers before
-            # the graph writes or sends its first request.
             ensure_runtime_ready(self, self.thread_id)
             summary = None
-            if (self.settings is not None and isinstance(self._chat_model, ChatOpenAI)
-                    and self._summary_eligibility.needs_inspection(self.thread_id)):
+            if self.settings is not None and isinstance(self._chat_model, ChatOpenAI) and self._summary_eligibility.needs_inspection(self.thread_id):
                 info = self.session_store.get(self.thread_id)
                 summary = self._summary_eligibility.begin(
                     self.thread_id, redact_summary_input(text, self.summary_secrets())[:2000],
-                    self.configuration.current_model_id,
-                    has_content=self.thread_has_content(), has_summary=bool(info and info.summary),
+                    self.configuration.current_model_id, has_content=self.thread_has_content(), has_summary=bool(info and info.summary),
                 )
             title = text.strip().splitlines()[0][:80] if text.strip() else None
-            self.session_store.touch(self.thread_id, title=title,
-                                     last_run_status=StopReason.PENDING)
+            self.session_store.touch(self.thread_id, title=title, last_run_status=StopReason.PENDING)
             if summary is not None:
                 _emit(on_event or self.on_event, RunEvent(type="session_summary_requested", result=summary))
-        return self._stream(graph_input, on_delta=on_delta, on_event=on_event)
+        return self._stream({"messages": [HumanMessage(content=text, additional_kwargs=additional)]}, on_delta=on_delta, on_event=on_event)
 
     def _can_materialize_attachments(self) -> bool:
-        return isinstance(self._chat_model, ChatOpenAI) or bool(
-            getattr(self._chat_model, "materializes_attachment_refs", False)
-        )
+        return isinstance(self._chat_model, ChatOpenAI) or bool(getattr(self._chat_model, "materializes_attachment_refs", False))
 
     def store_image(self, image: ImageAttachment) -> ImageAttachmentRef:
         if not self.supports_next_input("image"):
@@ -1092,160 +808,86 @@ class AgentRunner:
         return self.attachment_store.put(image)
 
     @_exclusive_operation
-    def cleanup_attachments(
-        self,
-        *,
-        protected: Sequence[ImageAttachmentRef] = (),
-    ) -> AttachmentCleanupResult:
+    def cleanup_attachments(self, *, protected: Sequence[ImageAttachmentRef] = ()) -> AttachmentCleanupResult:
         if self.session_store is None:
-            return self.attachment_store.cleanup(
-                set(), protected_storage_keys=(ref.storage_key for ref in protected),
-            )
-        return self.session_store.cleanup_attachments(
-            protected=tuple(protected), release_runtime_lease=True,
-        )
+            return self.attachment_store.cleanup(set(), protected_storage_keys=(r.storage_key for r in protected))
+        return self.session_store.cleanup_attachments(protected=tuple(protected), release_runtime_lease=True)
 
     @_exclusive_operation
-    def continue_run(
-        self,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
+    def continue_run(self, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         self._require_interrupt(InterruptKind.PAUSED, "continue_run")
         self.control.clear_pause()
         return self._resume(True, on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
-    def approve_tool(
-        self,
-        tool_call_id: str,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
+    def approve_tool(self, tool_call_id: str, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, "approve_tool")
-        # Validate tool_call_ids BEFORE persisting any host credential authorizations.
         decisions = _tool_decisions(list(state.pending_tools), decision_type="approve", tool_call_ids=[tool_call_id])
         self._authorize_approved_mcp_adds(state.pending_tools, {tool_call_id})
         return self._resume(decisions, on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
-    def reject_tool(
-        self,
-        tool_call_id: str,
-        message: str | None = None,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
+    def reject_tool(self, tool_call_id: str, message: str | None = None, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, "reject_tool")
-        return self._resume(
-            _tool_decisions(
-                list(state.pending_tools), decision_type="reject", tool_call_ids=[tool_call_id], message=message,
-            ),
-            on_delta=on_delta,
-            on_event=on_event,
-        )
+        return self._resume(_tool_decisions(list(state.pending_tools), decision_type="reject", tool_call_ids=[tool_call_id], message=message), on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
     def submit_human_input(
-        self,
-        values: dict[str, Any],
-        *,
-        secrets: Mapping[str, SecretSubmission | str] | None = None,
-        overwrite_secrets: bool = False,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
+        self, values: dict[str, Any], *, secrets: Mapping[str, SecretSubmission | str] | None = None,
+        overwrite_secrets: bool = False, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
     ) -> RunResult:
         self._require_active_session()
         state = self._require_interrupt(InterruptKind.WAITING_HUMAN, "submit_human_input")
-        fields = [item for item in (state.payload.get("fields") or []) if isinstance(item, dict)]
-        secret_fields = [item for item in fields if item.get("type") == "secret"]
-        secret_ids = {str(item.get("id") or "") for item in secret_fields}
-        # Never allow raw secret values to enter through the plain values dictionary.
-        for field_id in secret_ids:
-            if field_id in values and values[field_id] not in (None, ""):
-                raise ValueError(
-                    f"Secret field {field_id!r} must be submitted via isolated secrets, never in plain values"
-                )
+        fields = [i for i in (state.payload.get("fields") or ()) if isinstance(i, dict)]
+        secret_fields = [i for i in fields if i.get("type") == "secret"]
+        secret_ids = {str(i.get("id") or "") for i in secret_fields}
+        for fid in secret_ids:
+            if fid in values and values[fid] not in (None, ""):
+                raise ValueError(f"Secret field {fid!r} must be submitted via isolated secrets, never in plain values")
         validate_human_input_values(values, state.payload, allow_omitted_secrets=True)
-
         interaction_id = str(state.payload.get("interactionId") or "")
         committed = self._committed_secret_interactions.get(interaction_id) if interaction_id else None
         raw_secrets = dict(secrets or {})
-        unknown_secret_ids = set(raw_secrets) - secret_ids
-        if unknown_secret_ids:
-            raise ValueError(f"Unknown secret field(s): {', '.join(sorted(unknown_secret_ids))}")
-
+        if unknown := set(raw_secrets) - secret_ids:
+            raise ValueError(f"Unknown secret field(s): {', '.join(sorted(unknown))}")
         batch: list[tuple[str, str, SecretScope, ManagedStorage, tuple[str, ...]]] = []
         resolved_refs: dict[str, str] = {}
-        all_overwrite = bool(overwrite_secrets)
         sub_overwrites: list[bool] = []
-        for field in secret_fields:
-            field_id = str(field.get("id") or "")
-            secret_name = validate_secret_name(field.get("secret_name"))
-            secret_scope = validate_secret_scope(field.get("secret_scope"))
-            required = bool(field.get("required"))
-            if field_id in raw_secrets:
-                submitted = raw_secrets[field_id]
-                if isinstance(submitted, SecretSubmission):
-                    raw_value = submitted.value
-                    storage: ManagedStorage = submitted.storage
-                    consumers = submitted.consumers
-                    sub_overwrites.append(submitted.overwrite)
-                elif isinstance(submitted, str):
-                    raw_value = submitted
-                    storage = "session"
-                    consumers = ()
-                    sub_overwrites.append(False)
+        for f in secret_fields:
+            fid, sname, sscope, req = str(f.get("id") or ""), validate_secret_name(f.get("secret_name")), validate_secret_scope(f.get("secret_scope")), bool(f.get("required"))
+            if fid in raw_secrets:
+                sub = raw_secrets[fid]
+                if isinstance(sub, SecretSubmission):
+                    raw_val, storage, consumers, ow = sub.value, sub.storage, sub.consumers, sub.overwrite
+                elif isinstance(sub, str):
+                    raw_val, storage, consumers, ow = sub, "session", (), False
                 else:
-                    raise ValueError(f"Secret field {field_id!r} must be a string or SecretSubmission")
-                if raw_value == "":
-                    if required:
+                    raise ValueError(f"Secret field {fid!r} must be a string or SecretSubmission")
+                sub_overwrites.append(ow)
+                if raw_val == "":
+                    if req:
                         raise ValueError("Required secret fields must not be empty")
                     continue
-                batch.append((secret_name, raw_value, secret_scope, storage, consumers))
-                resolved_refs[field_id] = secret_name
-            elif (
-                committed is not None
-                and committed.get(field_id) == secret_name
-                and self.secret_store.get_metadata(secret_name, session_id=self.thread_id) is not None
-            ):
-                # Safe retry when a previous save succeeded before Graph resume failed.
-                resolved_refs[field_id] = secret_name
-            elif required:
+                batch.append((sname, raw_val, sscope, storage, consumers))
+                resolved_refs[fid] = sname
+            elif committed is not None and committed.get(fid) == sname and self.secret_store.get_metadata(sname, session_id=self.thread_id) is not None:
+                resolved_refs[fid] = sname
+            elif req:
                 raise ValueError("Required secret fields must not be empty")
-
         if batch:
             committed_names = set(committed.values()) if committed else set()
-            retry_same_commit = bool(committed_names) and all(entry[0] in committed_names for entry in batch)
-            effective_overwrite = (
-                all_overwrite
-                or retry_same_commit
-                or (bool(sub_overwrites) and all(sub_overwrites))
-            )
-            stored = self.secret_store.set_secrets_atomic(
-                batch,
-                session_id=self.thread_id,
-                overwrite=effective_overwrite,
-            )
-            self.secrets.notify_changed(meta.name for meta in stored)
+            effective_ow = bool(overwrite_secrets) or (bool(committed_names) and all(e[0] in committed_names for e in batch)) or (bool(sub_overwrites) and all(sub_overwrites))
+            stored = self.secret_store.set_secrets_atomic(batch, session_id=self.thread_id, overwrite=effective_ow)
+            self.secrets.notify_changed(m.name for m in stored)
             if interaction_id:
                 self._committed_secret_interactions[interaction_id] = dict(resolved_refs)
         batch.clear()
         raw_secrets.clear()
-
-        sanitized_values = {
-            key: val for key, val in values.items() if key not in secret_ids
-        }
-        sanitized_values.update(resolved_refs)
-        envelope: dict[str, Any] = {"type": "human_input", "values": sanitized_values}
-        if interaction_id:
-            envelope["interactionId"] = interaction_id
+        sanitized = {k: v for k, v in values.items() if k not in secret_ids} | resolved_refs
+        envelope: dict[str, Any] = {"type": "human_input", "values": sanitized, **({"interactionId": interaction_id} if interaction_id else {})}
         result = self._resume(envelope, on_delta=on_delta, on_event=on_event)
         if interaction_id:
             pending = self.current_interrupt()
@@ -1254,117 +896,65 @@ class AgentRunner:
         return result
 
     @_exclusive_operation
-    def decide_tools(
-        self,
-        decisions: Sequence[dict[str, Any]],
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
-        """Resume a complete approval batch with an explicit decision per call."""
+    def decide_tools(self, decisions: Sequence[dict[str, Any]], *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, "decide_tools")
-        pending_ids = [str(call.get("toolCallId", "")) for call in state.pending_tools]
+        pending_ids = [str(c.get("toolCallId", "")) for c in state.pending_tools]
         by_id: dict[str, dict[str, Any]] = {}
-        for decision in decisions:
-            call_id = decision.get("tool_call_id")
-            kind = decision.get("decision")
-            if call_id not in pending_ids or call_id in by_id or kind not in ("approve", "reject"):
+        for d in decisions:
+            cid, kind, msg = d.get("tool_call_id"), d.get("decision"), d.get("message")
+            if cid not in pending_ids or cid in by_id or kind not in ("approve", "reject"):
                 raise ValueError("Each pending tool must have exactly one approve/reject decision")
-            item = {"type": kind}
-            message = decision.get("message")
-            if message is not None and not isinstance(message, str):
+            if msg is not None and not isinstance(msg, str):
                 raise ValueError("Decision message must be a string")
-            if kind == "reject" and message:
-                item["message"] = message
-            by_id[call_id] = item
+            by_id[cid] = {"type": kind, **({"message": msg} if kind == "reject" and msg else {})}
         if set(by_id) != set(pending_ids):
             raise ValueError("Decisions must cover every pending tool call")
-        approved_ids = {call_id for call_id, item in by_id.items() if item.get("type") == "approve"}
-        if approved_ids:
-            self._authorize_approved_mcp_adds(state.pending_tools, approved_ids)
-        return self._resume(
-            {"decisions": [by_id[call_id] for call_id in pending_ids]},
-            on_delta=on_delta, on_event=on_event,
-        )
+        if approved := {cid for cid, item in by_id.items() if item.get("type") == "approve"}:
+            self._authorize_approved_mcp_adds(state.pending_tools, approved)
+        return self._resume({"decisions": [by_id[cid] for cid in pending_ids]}, on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
-    def _decide_listed_tools(  # HITL adapter: one Command must carry the full decisions list.
-        self,
-        tool_call_ids: Sequence[str],
-        *,
-        approved: bool,
-        message: str | None = None,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
+    def _decide_listed_tools(
+        self, tool_call_ids: Sequence[str], *, approved: bool, message: str | None = None,
+        on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
     ) -> RunResult:
         self._require_active_session()
-        action = "approve_tool" if approved else "reject_tool"
-        state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, action)
-        decisions = _tool_decisions(
-            list(state.pending_tools),
-            decision_type="approve" if approved else "reject",
-            tool_call_ids=tool_call_ids,
-            message=message,
-            others="same",
-        )
+        state = self._require_interrupt(InterruptKind.WAITING_CONFIRMATION, "approve_tool" if approved else "reject_tool")
+        decisions = _tool_decisions(list(state.pending_tools), decision_type="approve" if approved else "reject", tool_call_ids=tool_call_ids, message=message, others="same")
         if approved:
-            target_ids = set(tool_call_ids) or {str(call.get("toolCallId") or "") for call in state.pending_tools}
-            self._authorize_approved_mcp_adds(state.pending_tools, target_ids)
+            self._authorize_approved_mcp_adds(state.pending_tools, set(tool_call_ids) or {str(c.get("toolCallId") or "") for c in state.pending_tools})
         return self._resume(decisions, on_delta=on_delta, on_event=on_event)
 
-    def _authorize_approved_mcp_adds(
-        self,
-        pending_tools: Sequence[dict[str, Any]],
-        approved_ids: set[str],
-    ) -> None:
-        """Grant managed persistent host credential access ONLY for human-approved mcp_add targets."""
+    def _authorize_approved_mcp_adds(self, pending_tools: Sequence[dict[str, Any]], approved_ids: set[str]) -> None:
         from agent.mcp.adapter import mcp_secret_consumer, mcp_secret_names
         from agent.mcp.config import MCPConfigError, server_from_fields
 
         for call in pending_tools:
-            call_id = str(call.get("toolCallId") or "")
-            if call_id not in approved_ids or call.get("name") != "mcp_add":
-                continue
-            raw_args = call.get("args")
-            if not isinstance(raw_args, dict):
+            if str(call.get("toolCallId") or "") not in approved_ids or call.get("name") != "mcp_add" or not isinstance(raw := call.get("args"), dict):
                 continue
             try:
                 server = server_from_fields(
-                    name=raw_args.get("name", ""),
-                    transport=raw_args.get("transport", ""),
-                    url=raw_args.get("url", ""),
-                    command=raw_args.get("command", ""),
-                    args=raw_args.get("argv") if "argv" in raw_args else raw_args.get("args"),
-                    auth_type=raw_args.get("auth_type", "none"),
-                    token_env=raw_args.get("token_env", ""),
-                    env_passthrough=raw_args.get("env_passthrough"),
+                    name=raw.get("name", ""), transport=raw.get("transport", ""), url=raw.get("url", ""),
+                    command=raw.get("command", ""), args=raw.get("argv") if "argv" in raw else raw.get("args"),
+                    auth_type=raw.get("auth_type", "none"), token_env=raw.get("token_env", ""), env_passthrough=raw.get("env_passthrough"),
                 )
             except MCPConfigError:
                 continue
             consumer = mcp_secret_consumer(server)
-            for cred_name in mcp_secret_names(server):
+            for cred in mcp_secret_names(server):
                 try:
-                    self.secret_store.authorize_consumer(
-                        cred_name, consumer, expected_scope="host", session_id=None,
-                    )
+                    self.secret_store.authorize_consumer(cred, consumer, expected_scope="host", session_id=None)
                 except Exception:  # noqa: BLE001
                     continue
 
     def _require_interrupt(self, expected: InterruptKind, action: str) -> InterruptState:
         state = self.current_interrupt()
         if state is None or state.kind is not expected:
-            current = state.kind.value if state is not None else "none"
-            raise ValueError(f"{action} requires a {expected.value} interrupt, current is {current}")
+            raise ValueError(f"{action} requires a {expected.value} interrupt, current is {state.kind.value if state is not None else 'none'}")
         return state
 
-    def _resume(
-        self,
-        value: Any,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
+    def _resume(self, value: Any, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         self.control.set_defer_steering(False)
         if self.session_store is not None:
@@ -1372,344 +962,192 @@ class AgentRunner:
         return self._stream(Command(resume=value), on_delta=on_delta, on_event=on_event)
 
     @_exclusive_operation
-    def resume_runtime_config(
-        self, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None,
-    ) -> RunResult:
+    def resume_runtime_config(self, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
         self._require_active_session()
         self._require_interrupt(InterruptKind.RUNTIME_CONFIG_BOUNDARY, "resume_runtime_config")
         self._apply_pending_runtime_config(on_event)
         return self._resume(True, on_delta=on_delta, on_event=on_event)
 
     def current_interrupt(self) -> InterruptState | None:
-        if not self.thread_id:
-            return None
-        return interrupt_kind_from_state(self.prepared.graph, self._thread_config())
+        return interrupt_kind_from_state(self.prepared.graph, self._thread_config()) if self.thread_id else None
 
     def _thread_config(self) -> dict[str, Any]:
         return {"configurable": {"thread_id": self.thread_id}}
 
-    def _run_config(
-        self,
-        on_delta: DeltaHandler | None,
-        on_event: RunEventHandler | None,
-    ) -> dict[str, Any]:
-        handler = on_delta or self.on_delta
-        event_handler = on_event or self.on_event
-        config = self._thread_config()
-        def stream_usage(usage: dict[str, int]) -> None:
+    def _run_config(self, on_delta: DeltaHandler | None, on_event: RunEventHandler | None) -> dict[str, Any]:
+        handler, ev, tid = on_delta or self.on_delta, on_event or self.on_event, self.thread_id
+
+        def _stream_usage(usage: dict[str, int]) -> None:
             if "input_tokens" in usage:
                 self._context_usage_invalidated = False
-            _emit(event_handler, RunEvent(type="usage", result=usage))
+            _emit(ev, RunEvent(type="usage", result=usage))
 
-        metrics_thread_id = self.thread_id
-
-        def record_model_metrics(metrics: dict[str, Any]) -> None:
+        def _record_metrics(metrics: dict[str, Any]) -> None:
             if self.session_store is not None:
-                self.session_store.append_model_metrics(metrics_thread_id, metrics)
-            _emit(event_handler, RunEvent(type="model_metrics", result=metrics))
+                self.session_store.append_model_metrics(tid, metrics)
+            _emit(ev, RunEvent(type="model_metrics", result=metrics))
 
-        callback = StreamDeltaCallback(
-            handler or (lambda _kind, _text: None),
-            on_usage=stream_usage,
-            on_metrics=record_model_metrics,
-            on_compaction=(
-                (lambda active: _emit(event_handler, RunEvent(
-                    type="compaction_started" if active else "compaction_finished",
-                ))) if event_handler else None
-            ),
-            on_reasoning=(
-                (lambda text: _emit(event_handler, RunEvent(type="thinking_delta", content=text)))
-                if event_handler else None
-            ),
-            on_assistant=(
-                (lambda text: _emit(event_handler, RunEvent(type="assistant_delta", content=text)))
-                if event_handler else None
-            ),
-            on_start=(
-                (lambda: _emit(event_handler, RunEvent(type="assistant_started")))
-                if event_handler else None
-            ),
-            on_end=(
-                (lambda assistant, reasoning: _emit(event_handler, RunEvent(
-                    type="assistant_completed", content=assistant, result={"thinking": reasoning},
-                )))
-                if event_handler else None
-            ),
+        cb = StreamDeltaCallback(
+            handler or (lambda _k, _t: None), on_usage=_stream_usage, on_metrics=_record_metrics,
+            on_compaction=(lambda active: _emit(ev, RunEvent(type="compaction_started" if active else "compaction_finished"))) if ev else None,
+            on_reasoning=(lambda t: _emit(ev, RunEvent(type="thinking_delta", content=t))) if ev else None,
+            on_assistant=(lambda t: _emit(ev, RunEvent(type="assistant_delta", content=t))) if ev else None,
+            on_start=(lambda: _emit(ev, RunEvent(type="assistant_started"))) if ev else None,
+            on_end=(lambda a, r: _emit(ev, RunEvent(type="assistant_completed", content=a, result={"thinking": r}))) if ev else None,
         )
-        return merge_stream_callbacks(config, callback)
+        return merge_stream_callbacks(self._thread_config(), cb)
 
-    def _stream(
-        self,
-        graph_input: Any,
-        *,
-        on_delta: DeltaHandler | None = None,
-        on_event: RunEventHandler | None = None,
-    ) -> RunResult:
-        event_handler = on_event or self.on_event
-        self._event_handler = event_handler
+    def _stream(self, graph_input: Any, *, on_delta: DeltaHandler | None = None, on_event: RunEventHandler | None = None) -> RunResult:
+        ev = on_event or self.on_event
+        self._event_handler = ev
         config = self._run_config(on_delta, on_event)
         self._seen_tool_calls.clear()
-        run_control = self.control.begin_run()
+        run_control, origin_thread = self.control.begin_run(), self.thread_id
 
-        origin_thread_id = self.thread_id
-
-        def emit_tool_output_event(
-            tool_call_id: str,
-            content: str = "",
-            stream: str = "merged",
-            *,
-            result: Any = None,
-            name: str = "",
-            thread_id: str = "",
-            execution_id: str = "",
+        def _emit_tool_output(
+            tool_call_id: str, content: str = "", stream: str = "merged", *,
+            result: Any = None, name: str = "", thread_id: str = "", execution_id: str = "",
         ) -> None:
-            # Close over this run's handler so background pumps can still publish
-            # after invoke clears ``self._event_handler``, while blocking output
-            # from leaking into a different session after a switch.
-            owner_thread = thread_id or origin_thread_id
-            if owner_thread and self.thread_id and owner_thread != self.thread_id:
+            owner = thread_id or origin_thread
+            if owner and self.thread_id and owner != self.thread_id:
                 return
-            payload = result
-            if isinstance(result, dict):
-                payload = dict(result)
+            if isinstance(result, dict) or (result is None and (execution_id or owner)):
+                payload: Any = dict(result) if isinstance(result, dict) else {}
                 if execution_id and not payload.get("execution_id"):
                     payload["execution_id"] = execution_id
-                if owner_thread and not payload.get("thread_id"):
-                    payload["thread_id"] = owner_thread
-            elif result is None and (execution_id or owner_thread):
-                payload = {}
-                if execution_id:
-                    payload["execution_id"] = execution_id
-                if owner_thread:
-                    payload["thread_id"] = owner_thread
-            _emit(event_handler, RunEvent(
-                type="tool_output_delta",
-                tool_call_id=tool_call_id,
-                content=content,
-                stream=stream,
-                result=payload,
-                name=name or "execute",
-            ))
+                if owner and not payload.get("thread_id"):
+                    payload["thread_id"] = owner
+            else:
+                payload = result
+            _emit(ev, RunEvent(type="tool_output_delta", tool_call_id=tool_call_id, content=content, stream=stream, result=payload, name=name or "execute"))
 
-        set_output_emitter(emit_tool_output_event)
-        root_session_token = set_root_session_id(self.thread_id)
+        set_output_emitter(_emit_tool_output)
+        root_tok, att_tok = set_root_session_id(self.thread_id), set_attachment_store(self.attachment_store)
+        rec_tok, env_tok, stream_tok = set_recovery_context(self._resume_context), set_environment_cache(self._environment), set_stream_owner(self.control)
         self.secret_store.acquire_redaction_hold()
-        attachment_token = set_attachment_store(self.attachment_store)
-        recovery_token = set_recovery_context(self._resume_context)
-        environment_token = set_environment_cache(self._environment)
-        stream_owner_token = set_stream_owner(self.control)
-        self._busy = True
-        run_id, turn_id = uuid4().hex, uuid4().hex
-        scope_token = observation_scope.set((self.thread_id, run_id, turn_id))
-        _emit(event_handler, RunEvent(
-            type="run_started", run_id=run_id, turn_id=turn_id,
-            content=_user_turn_text(graph_input),
-        ))
-
+        self._busy, run_id, turn_id = True, uuid4().hex, uuid4().hex
+        scope_tok = observation_scope.set((self.thread_id, run_id, turn_id))
+        _emit(ev, RunEvent(type="run_started", run_id=run_id, turn_id=turn_id, content=_user_turn_text(graph_input)))
         result: RunResult | None = None
         turn_started = time.monotonic()
 
-        def emit_turn_completed(output: str) -> None:
-            timing = TurnTiming(
-                elapsed_seconds=max(0.0, time.monotonic() - turn_started),
-                finished_at=datetime.now(timezone.utc),
-            )
+        def _emit_turn_completed(output: str) -> None:
+            timing = TurnTiming(elapsed_seconds=max(0.0, time.monotonic() - turn_started), finished_at=datetime.now(timezone.utc))
             if self.session_store is not None:
-                state = self.prepared.graph.get_state(self._thread_config())
-                messages = list((state.values or {}).get("messages", []) or [])
-                answer = next((item for item in reversed(messages) if isinstance(item, AIMessage)), None)
-                if answer is not None and answer.id:
-                    self.session_store.save_turn_timing(
-                        self.thread_id, answer.id, timing.elapsed_seconds, timing.finished_at,
-                    )
-            _emit(event_handler, RunEvent(
-                type="turn_completed",
-                content=output,
-                result=timing,
-            ))
+                msgs = list((self.prepared.graph.get_state(self._thread_config()).values or {}).get("messages", []) or [])
+                if (ans := next((m for m in reversed(msgs) if isinstance(m, AIMessage)), None)) is not None and ans.id:
+                    self.session_store.save_turn_timing(self.thread_id, ans.id, timing.elapsed_seconds, timing.finished_at)
+            _emit(ev, RunEvent(type="turn_completed", content=output, result=timing))
 
         try:
-            result = self._stream_once(graph_input, config, run_control, event_handler)
-            result = self._resume_config_boundaries(result, config, run_control, event_handler)
-            # Consume queued input at the same run boundary for every client.
+            result = self._resume_config_boundaries(self._stream_once(graph_input, config, run_control, ev), config, run_control, ev)
             while result.status == "completed" and not self.control.cancel_requested:
-                text = self.control.pop_steering()
-                if text is None:
-                    text = self.control.pop_follow_up()
-                # A background result that arrived after the last model
-                # boundary continues the run like queued input does.
+                text = self.control.pop_steering() or self.control.pop_follow_up()
                 notices = self.control.pop_notifications() if text is None else []
                 if text is None and not notices:
                     break
-                emit_turn_completed(result.output)
+                _emit_turn_completed(result.output)
                 run_control = self.control.begin_run()
                 self._seen_tool_calls.clear()
-                turn_started = time.monotonic()
-                turn_id = uuid4().hex
+                turn_started, turn_id = time.monotonic(), uuid4().hex
                 observation_scope.set((self.thread_id, run_id, turn_id))
-                self._apply_pending_runtime_config(event_handler)
-                _emit(event_handler, RunEvent(
-                    type="turn_started", run_id=run_id, turn_id=turn_id, content=text or "",
-                ))
-                result = self._stream_once(
-                    {"messages": [HumanMessage(content=text)] if text is not None
-                     else [notification_message(item) for item in notices]},
-                    config,
-                    run_control,
-                    event_handler,
-                )
-                result = self._resume_config_boundaries(result, config, run_control, event_handler)
+                self._apply_pending_runtime_config(ev)
+                _emit(ev, RunEvent(type="turn_started", run_id=run_id, turn_id=turn_id, content=text or ""))
+                nxt_in = {"messages": [HumanMessage(content=text)] if text is not None else [notification_message(i) for i in notices]}
+                result = self._resume_config_boundaries(self._stream_once(nxt_in, config, run_control, ev), config, run_control, ev)
             if result.status == "completed":
-                _emit(event_handler, RunEvent(type="run_completed", content=result.output))
-                emit_turn_completed(result.output)
+                _emit(ev, RunEvent(type="run_completed", content=result.output))
+                _emit_turn_completed(result.output)
                 self._touch_status(StopReason.STOP)
             return result
         finally:
-            observation_scope.reset(scope_token)
+            observation_scope.reset(scope_tok)
             self._busy = False
             self.control.end_run()
             set_output_emitter(None)
-            reset_root_session_id(root_session_token)
+            reset_root_session_id(root_tok)
             self.secret_store.release_redaction_hold()
-            reset_stream_owner(stream_owner_token)
-            reset_attachment_store(attachment_token)
-            reset_recovery_context(recovery_token)
-            reset_environment_cache(environment_token)
-            if (result is not None and result.status == "completed") or (
-                self._resume_context is not None and self._resume_context.text is None
-            ):
+            reset_stream_owner(stream_tok)
+            reset_attachment_store(att_tok)
+            reset_recovery_context(rec_tok)
+            reset_environment_cache(env_tok)
+            if (result is not None and result.status == "completed") or (self._resume_context is not None and self._resume_context.text is None):
                 self._resume_context = None
             self._event_handler = None
 
-    def _resume_config_boundaries(
-        self,
-        result: RunResult,
-        config: dict[str, Any],
-        run_control: Any,
-        event_handler: RunEventHandler | None,
-    ) -> RunResult:
-        """Apply a queued runtime change and resume the same run. Not a new generation."""
+    def _resume_config_boundaries(self, result: RunResult, config: dict[str, Any], run_control: Any, ev: RunEventHandler | None) -> RunResult:
         while result.status == "runtime_config_boundary":
-            self._apply_pending_runtime_config(event_handler)
-            result = self._stream_once(Command(resume=True), config, run_control, event_handler)
+            self._apply_pending_runtime_config(ev)
+            result = self._stream_once(Command(resume=True), config, run_control, ev)
         return result
 
     def execute_environment_context(self) -> str:
-        """Provide the main agent's execute view without replacing its active snapshot."""
-        snapshot = self._ensure_environment_snapshot(activate=False)
-        return render_environment_context(snapshot) if snapshot is not None else ""
+        snap = self._ensure_environment_snapshot(activate=False)
+        return render_environment_context(snap) if snap is not None else ""
 
     def _ensure_environment_snapshot(self, *, activate: bool) -> EnvironmentSnapshot | None:
-        """Reuse a matching sandbox fingerprint. Probe again only when it changed."""
         try:
-            runtime = self._runtime
-            thread_id = runtime.thread_id if runtime is not None else None
-            if thread_id is None:
+            if (tid := self._runtime.thread_id if self._runtime is not None else None) is None:
                 return None
-            env_snap_fn = getattr(self.prepared.backend, "environment_snapshot", None)
-            if callable(env_snap_fn):
-                snap = env_snap_fn(self.configuration.permission_mode)
+            if callable(fn := getattr(self.prepared.backend, "environment_snapshot", None)):
+                snap = fn(self.configuration.permission_mode)
                 if activate:
                     self._environment.snapshot = snap
                 return snap
-            backend = bubblewrap_backend(self.prepared.backend)
-            if backend is None:
+            if (backend := bubblewrap_backend(self.prepared.backend)) is None:
                 return None
-            return self._environment.ensure(
-                thread_id, backend.config, self.configuration.permission_mode,
-                probe=lambda: probe_sandbox(backend), activate=activate,
-            )
+            return self._environment.ensure(tid, backend.config, self.configuration.permission_mode, probe=lambda: probe_sandbox(backend), activate=activate)
         except Exception:  # noqa: BLE001
             return None
 
-    def _stream_once(
-        self,
-        graph_input: Any,
-        config: dict[str, Any],
-        run_control: Any,
-        event_handler: RunEventHandler | None,
-    ) -> RunResult:
+    def _stream_once(self, graph_input: Any, config: dict[str, Any], run_control: Any, ev: RunEventHandler | None) -> RunResult:
         from agent.execution.ownership import reset_execution_thread_id, set_execution_thread_id
 
         ownership = set_execution_thread_id(self.thread_id)
         try:
-            return self._stream_once_owned(graph_input, config, run_control, event_handler)
+            return self._stream_once_owned(graph_input, config, run_control, ev)
         finally:
             reset_execution_thread_id(ownership)
 
-    def _stream_once_owned(
-        self,
-        graph_input: Any,
-        config: dict[str, Any],
-        run_control: Any,
-        event_handler: RunEventHandler | None,
-    ) -> RunResult:
+    def _stream_once_owned(self, graph_input: Any, config: dict[str, Any], run_control: Any, ev: RunEventHandler | None) -> RunResult:
         if self._ensure_environment_snapshot(activate=True) is None:
             self._environment.snapshot = None
         state_values = self.prepared.graph.get_state(self._thread_config()).values or {}
-        resume_calls = {}
+        resume_calls: dict[str, str] = {}
         self._subagent_tool_ids.clear()
         if isinstance(graph_input, Command):
-            completed = set()
-            for message in reversed(state_values.get("messages", [])):
-                if isinstance(message, ToolMessage):
-                    completed.add(message.tool_call_id)
-                if isinstance(message, AIMessage):
-                    for call in message.tool_calls:
-                        call_id = str(call.get("id") or "")
-                        if not call_id or call_id in completed:
+            completed: set[str] = set()
+            for msg in reversed(state_values.get("messages", [])):
+                if isinstance(msg, ToolMessage):
+                    completed.add(msg.tool_call_id)
+                if isinstance(msg, AIMessage):
+                    for call in msg.tool_calls:
+                        cid = str(call.get("id") or "")
+                        if not cid or cid in completed:
                             continue
-                        resume_calls[call_id] = message.id or ""
+                        resume_calls[cid] = msg.id or ""
                         name = str(call.get("name") or "tool")
                         if name == "start_task":
-                            self._subagent_tool_ids.add(call_id)
-                        _emit(event_handler, RunEvent(
-                            "tool_resumed", tool_call_id=call_id, message_id=message.id or "", name=name,
-                            arguments=call["args"],
-                        ))
+                            self._subagent_tool_ids.add(cid)
+                        _emit(ev, RunEvent("tool_resumed", tool_call_id=cid, message_id=msg.id or "", name=name, arguments=call["args"]))
                     break
-        last_message_id = _last_message_id(state_values)
-        execution = GraphExecution(
-            graph=self.prepared.graph, control=self.control, record_status=self._touch_status,
-        )
-        return execution.run(
+        last_msg_id = _last_message_id(state_values)
+        return GraphExecution(graph=self.prepared.graph, control=self.control, record_status=self._touch_status).run(
             graph_input, config, thread_config=self._thread_config(), run_control=run_control,
-            on_update=lambda chunk: self._emit_update_events(chunk, event_handler, resume_calls),
-            handler=event_handler, on_cancelled=lambda: self._cancelled_result(event_handler),
-            answer_committed=lambda: self._final_answer_committed(last_message_id),
+            on_update=lambda chunk: self._emit_update_events(chunk, ev, resume_calls),
+            handler=ev, on_cancelled=lambda: self._cancelled_result(ev),
+            answer_committed=lambda: final_answer_committed((self.prepared.graph.get_state(self._thread_config()).values or {}).get("messages") or [], last_msg_id),
         )
 
-    def _final_answer_committed(self, last_message_id: str | None) -> bool:
-        """Whether this run checkpointed a final answer before it was drained.
-
-        After an answer without tool calls only no-op middleware hooks remain
-        (or a steering continuation, which the cancel stops), so the turn is
-        complete and the late cancel must not report it as cancelled.
-        """
-        values = self.prepared.graph.get_state(self._thread_config()).values or {}
-        return final_answer_committed(values.get("messages") or [], last_message_id)
-
-    def _cancelled_result(self, event_handler: RunEventHandler | None) -> RunResult:
-        """Finish a cancelled run once its model request is confirmed closed.
-
-        graph.stream has returned, so no node can still write a checkpoint.
-        An unconfirmed close is reported on the result and makes close() keep
-        the session lease.
-        """
+    def _cancelled_result(self, ev: RunEventHandler | None) -> RunResult:
         closed = self.control.wait_model_streams_closed(MODEL_STREAM_CLOSE_SECONDS)
         self._touch_status(StopReason.ABORTED)
-        error, result = cancelled_result(
-            model_stream_closed=closed, unclosed_message=MODEL_STREAM_UNCLOSED,
-        )
-        _emit(event_handler, RunEvent(type="run_cancelled", content=error, is_error=not closed))
+        error, result = cancelled_result(model_stream_closed=closed, unclosed_message=MODEL_STREAM_UNCLOSED)
+        _emit(ev, RunEvent(type="run_cancelled", content=error, is_error=not closed))
         return result
 
     def _on_control_event(self, event_type: str, payload: dict[str, Any]) -> None:
-        _emit(self._event_handler or self.on_event, RunEvent(
-            type=event_type,
-            content=str(payload.get("content") or ""),
-            result=payload,
-        ))
+        _emit(self._event_handler or self.on_event, RunEvent(type=event_type, content=str(payload.get("content") or ""), result=payload))
 
     def _touch_status(self, reason: StopReason) -> None:
         if self.session_store is not None:
@@ -1717,22 +1155,19 @@ class AgentRunner:
         if reason in {StopReason.ABORTED, StopReason.ERROR}:
             self._resume_context = RecoveryContext.for_stop_reason(reason)
 
-    def _emit_update_events(self, chunk: Any, handler: RunEventHandler | None, resume_calls=None) -> None:
+    def _emit_update_events(self, chunk: Any, handler: RunEventHandler | None, resume_calls: dict[str, str] | None = None) -> None:
         events, saw_input_usage = update_tool_events(chunk, self._seen_tool_calls)
-        # 图更新可能省略 Usage，不能覆盖同次调用已收到的流式输入用量。
         if saw_input_usage:
             self._context_usage_invalidated = False
         for event in events:
             if resume_calls and event.tool_call_id in resume_calls:
                 origin = resume_calls[event.tool_call_id]
                 if event.type == "tool_started" and event.message_id == origin:
-                    # HITL can replay the saved AI message after tool_resumed.
                     event = replace(event, checkpoint_replay=True)
                 if event.type == "tool_completed":
                     event = replace(event, message_id=resume_calls.pop(event.tool_call_id))
             if event.type == "tool_started" and event.name == "start_task":
                 self._subagent_tool_ids.add(event.tool_call_id)
             elif event.type == "tool_completed" and event.tool_call_id in self._subagent_tool_ids:
-                # The tool node may omit the name. Task failure stays in the artifact.
                 event = replace(event, name="start_task")
             _emit(handler, event)

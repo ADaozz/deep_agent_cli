@@ -6,9 +6,8 @@ from dataclasses import dataclass, replace
 import logging
 import os
 from pathlib import Path, PurePosixPath
-import re
-import stat
 import shutil
+import stat
 import sysconfig
 
 from agent.core.http_env import apply_http_environment
@@ -29,46 +28,25 @@ from agent.execution.policy import (
 )
 from agent.execution.types import SANDBOX_ROOT, SKILLS_ROOT
 
-
 WORKER_SANDBOX_PATH = "/run/deep-agent/sandbox_worker.py"
 LOG = logging.getLogger(__name__)
 FIXED_PATH = "/run/deep-agent:/usr/local/bin:/usr/bin:/bin"
-
-
 RUNTIME_PATHS = ("/usr", "/bin", "/lib", "/lib64")
-
-
 RUNTIME_FILES = (
-    "/etc/alternatives",
-    "/etc/group",
-    "/etc/ld.so.cache",
-    "/etc/localtime",
-    "/etc/nsswitch.conf",
-    "/etc/os-release",
-    "/etc/passwd",
+    "/etc/alternatives", "/etc/group", "/etc/ld.so.cache",
+    "/etc/localtime", "/etc/nsswitch.conf", "/etc/os-release", "/etc/passwd",
 )
-
-
 NETWORK_FILES = ("/etc/hosts", "/etc/resolv.conf", "/etc/ssl")
-
-
 SEARCH_BINARY_PATH = "/run/deep-agent/rg"
-
-
 CONFIG_DENIED = "Permission denied: agent configuration is not accessible"
-
-
 INSTALL_READ_ONLY = "Permission denied: agent installation is read-only"
 
 
 def sandbox_config_dir(config: SandboxConfig) -> Path:
-    """Directory that holds agent configuration, sessions, and the persistent sandbox home."""
-    raw = config.protected_config_dir or (Path.home() / ".deep-agent")
-    return raw.expanduser().resolve()
+    return (config.protected_config_dir or (Path.home() / ".deep-agent")).expanduser().resolve()
 
 
 def sandbox_state_dirs(config: SandboxConfig) -> tuple[Path, Path]:
-    """Host directories mounted at ``/home`` and ``/tmp`` in restricted mode."""
     root = sandbox_config_dir(config) / "sandbox"
     return root / "home", root / "tmp"
 
@@ -81,53 +59,36 @@ def ensure_sandbox_state_dirs(config: SandboxConfig) -> tuple[Path, Path]:
 
 
 def agent_install_paths() -> tuple[Path, ...]:
-    """The agent package and its console script, without the rest of site-packages."""
     package = Path(__file__).resolve().parents[1]
-    paths: list[Path] = []
-    if package.is_dir():
-        paths.append(package)
+    paths = [package] if package.is_dir() else []
     entry = Path(sysconfig.get_path("scripts")) / "deep-agent"
     if entry.exists() and not entry.is_dir():
         resolved = entry.resolve()
-        if not any(resolved == path or _is_within(path, resolved) for path in paths):
+        if not any(resolved == p or _is_within(p, resolved) for p in paths):
             paths.append(resolved)
-        if entry.is_symlink() and not any(_same_path(entry, path) for path in paths):
+        if entry.is_symlink() and not any(entry.expanduser().absolute() == p.expanduser().absolute() for p in paths):
             paths.append(entry)
     return tuple(paths)
 
 
-def _same_path(left: Path, right: Path) -> bool:
-    return left.expanduser().absolute() == right.expanduser().absolute()
-
-
 def _path_inside_config(path: Path, config_dir: Path, skills: Path | None) -> bool:
-    if not _is_within(config_dir, path):
-        return False
-    return skills is None or not _is_within(skills, path)
+    return _is_within(config_dir, path) and (skills is None or not _is_within(skills, path))
 
 
 def _path_overlaps_config(source: Path, config_dir: Path, skills: Path | None) -> bool:
-    """True when ``source`` lies inside ``config_dir`` (excluding ``skills``) OR contains ``config_dir``."""
-    if _path_inside_config(source, config_dir, skills):
-        return True
-    return source != config_dir and _is_within(source, config_dir)
+    return _path_inside_config(source, config_dir, skills) or (source != config_dir and _is_within(source, config_dir))
 
 
 def _resolved_protected_files(config: SandboxConfig) -> tuple[Path, ...]:
-    out: list[Path] = []
+    out = []
     for raw in config.protected_files:
-        expanded = raw.expanduser()
-        resolved = expanded.resolve() if expanded.exists() else (
-            expanded.parent.resolve() / expanded.name if expanded.parent.exists() else expanded.absolute()
-        )
-        out.append(resolved)
+        exp = raw.expanduser()
+        out.append(exp.resolve() if exp.exists() else (exp.parent.resolve() / exp.name if exp.parent.exists() else exp.absolute()))
     return tuple(dict.fromkeys(out))
 
 
 @dataclass(frozen=True)
 class _MountPoint:
-    """One host path exposed at a fixed virtual destination."""
-
     destination: PurePosixPath
     source: Path
     read_only: bool
@@ -139,84 +100,54 @@ class _MountPoint:
 
 
 def _mount_points(config: SandboxConfig, skills_dir: Path | None) -> tuple[_MountPoint, ...]:
-    """Resolve the file-tool mount stack and reject layouts file tools cannot honor.
-
-    The workspace, extra mounts, and skills are applied in that order, matching
-    ``BubblewrapBackend.sandbox_args`` after the runtime directories. A later
-    mount hides an earlier mount at the same path or at a descendant.
-    A nested mount is expressible only when its source is exactly the
-    corresponding path inside the parent mount. The same host directory may
-    also be mounted at several paths with different permissions; file tools
-    then judge read-only versus read-write by the path the caller used.
-    """
-    read_only, read_write = effective_user_mounts(config)
-    ordered: list[tuple[Path, str, bool]] = [(config.workspace, sandbox_workspace_root(config.workspace), False)]
-    ordered.extend((mount.source, mount.destination, True) for mount in read_only)
-    ordered.extend((mount.source, mount.destination, False) for mount in read_write)
-    if skills_dir is not None:
-        ordered.append((skills_dir, SKILLS_ROOT, False))
-
+    ro_mounts, rw_mounts = effective_user_mounts(config)
+    ordered: list[tuple[Path, str, bool]] = [
+        (config.workspace, sandbox_workspace_root(config.workspace), False),
+        *((m.source, m.destination, True) for m in ro_mounts),
+        *((m.source, m.destination, False) for m in rw_mounts),
+        *(([(skills_dir, SKILLS_ROOT, False)]) if skills_dir is not None else []),
+    ]
     effective: list[_MountPoint] = []
-    for raw_source, raw_destination, read_only in ordered:
+    for raw_source, raw_dest, read_only in ordered:
         source = raw_source.expanduser().resolve()
-        destination = PurePosixPath(PurePosixPath(raw_destination).as_posix())
-        if not destination.is_absolute() or ".." in destination.parts:
-            raise ValueError(f"mount destination must be an absolute sandbox path: {raw_destination!r}")
+        dest = PurePosixPath(PurePosixPath(raw_dest).as_posix())
+        if not dest.is_absolute() or ".." in dest.parts:
+            raise ValueError(f"mount destination must be an absolute sandbox path: {raw_dest!r}")
         if not source.exists():
             raise ValueError(f"mount source does not exist: {source}")
         is_file = source.is_file() or _is_device_node(source)
         if not is_file and not source.is_dir():
-            raise ValueError(f"mount source must be a file, directory, or device node: {destination}")
-        point = _MountPoint(destination, source, read_only, is_file)
-        for existing in effective:
-            if existing.destination == destination:
-                raise ValueError(f"duplicate mount destination: {destination}")
-            if existing.destination.is_relative_to(destination):
-                raise ValueError(
-                    f"mount {existing.destination} is hidden by later mount {destination}; "
-                    "file tools cannot preserve the declared permissions"
-                )
-        parents = [
-            item for item in effective
-            if destination.is_relative_to(item.destination) and destination != item.destination
-        ]
-        if parents:
-            parent = max(parents, key=lambda item: len(item.destination.parts))
+            raise ValueError(f"mount source must be a file, directory, or device node: {dest}")
+        for ex in effective:
+            if ex.destination == dest:
+                raise ValueError(f"duplicate mount destination: {dest}")
+            if ex.destination.is_relative_to(dest):
+                raise ValueError(f"mount {ex.destination} is hidden by later mount {dest}; file tools cannot preserve the declared permissions")
+        if parents := [it for it in effective if dest.is_relative_to(it.destination) and dest != it.destination]:
+            parent = max(parents, key=lambda it: len(it.destination.parts))
             if parent.is_file:
-                raise ValueError(f"cannot mount {destination} inside file mount {parent.destination}")
-            expected = (parent.source / destination.relative_to(parent.destination)).resolve()
-            if source != expected:
-                raise ValueError(
-                    f"nested mount {destination} does not match the contents of {parent.destination}; "
-                    "refusing a file-tool route that would disagree with the sandbox mount"
-                )
-        effective.append(point)
+                raise ValueError(f"cannot mount {dest} inside file mount {parent.destination}")
+            if source != (parent.source / dest.relative_to(parent.destination)).resolve():
+                raise ValueError(f"nested mount {dest} does not match the contents of {parent.destination}; refusing a file-tool route that would disagree with the sandbox mount")
+        effective.append(_MountPoint(dest, source, read_only, is_file))
     return tuple(effective)
 
 
 def sandbox_environment(config: SandboxConfig, environ: dict[str, str] | None = None) -> dict[str, str]:
-    source = os.environ if environ is None else environ
+    src = os.environ if environ is None else environ
     result = {
         "PATH": FIXED_PATH,
         "HOME": str(Path.home()) if config.mode == "full-access" else "/home/agent",
         "PWD": sandbox_workspace_root(config.workspace),
         "TMPDIR": "/tmp",
+        **{k: src[k] for k in SAFE_INHERITED_ENV if k in src},
+        **{k: v for k, v in src.items() if k.startswith("LC_")},
+        **{k: src[k] for k in config.env_allowlist if k in src},
+        **config.env_set,
     }
-    for name in SAFE_INHERITED_ENV:
-        if name in source:
-            result[name] = source[name]
-    for name, value in source.items():
-        if name.startswith("LC_"):
-            result[name] = value
-    for name in config.env_allowlist:
-        if name in source:
-            result[name] = source[name]
-    result.update(config.env_set)
-    result = apply_http_environment(result, source, trust_env=config.trust_env)
-    # Keep built-in executables available even when configuration replaces PATH.
+    result = apply_http_environment(result, src, trust_env=config.trust_env)
     tools_path = str(PurePosixPath(SEARCH_BINARY_PATH).parent)
-    configured_paths = [part for part in result["PATH"].split(":") if part != tools_path]
-    result["PATH"] = ":".join([tools_path, *configured_paths])
+    result["PATH"] = ":".join([tools_path, *(p for p in result["PATH"].split(":") if p != tools_path)])
     return result
 
 
@@ -227,8 +158,7 @@ def _validated_skills_dir(workspace: Path) -> Path | None:
     if source.exists() and not source.is_dir():
         raise ValueError(f"skills directory must be a directory: {source}")
     parent = source.parent
-    resolved_parent = parent.expanduser().resolve() if parent.exists() else parent.expanduser()
-    resolved = resolved_parent / source.name
+    resolved = (parent.expanduser().resolve() if parent.exists() else parent.expanduser()) / source.name
     if resolved == workspace or _is_within(workspace, resolved):
         raise ValueError(f"skills directory must be outside workspace: {source}")
     if not source.exists():
@@ -239,7 +169,6 @@ def _validated_skills_dir(workspace: Path) -> Path | None:
 
 
 def _mark_missing_mount(path: str, created: set[str]) -> None:
-    """Record a sandbox path that does not exist on the host, including missing parents."""
     current = PurePosixPath(path)
     if current.as_posix() in {"", "/"}:
         return
@@ -247,86 +176,52 @@ def _mark_missing_mount(path: str, created: set[str]) -> None:
     for part in current.parts[1:]:
         built = built / part
         text = built.as_posix()
-        if text in created or Path(text).exists():
-            continue
-        created.add(text)
+        if text not in created and not Path(text).exists():
+            created.add(text)
 
 
-def _full_access_created_dirs(
-    config: SandboxConfig, workspace_root: str, skills_dir: Path | None,
-) -> set[str]:
-    """Directories Bubblewrap must create because they are not already on the host.
-
-    Parents of these paths stay on the sandbox tmpfs. Binding that parent from
-    the host would make ``mkdir`` run on a root-owned directory such as ``/run``
-    or ``/opt``.
-    """
-    created: set[str] = set()
+def _full_access_created_dirs(config: SandboxConfig, workspace_root: str, skills_dir: Path | None) -> set[str]:
+    created: set[str] = {"/run/deep-agent"}
     _mark_missing_mount(workspace_root, created)
     if skills_dir is not None:
         _mark_missing_mount(SKILLS_ROOT, created)
-    created.add("/run/deep-agent")
-    read_only, read_write = effective_user_mounts(config)
-    for mount in (*read_only, *read_write):
-        destination = str(PurePosixPath(mount.destination))
-        if Path(destination).exists():
+    ro, rw = effective_user_mounts(config)
+    for mount in (*ro, *rw):
+        dest = str(PurePosixPath(mount.destination))
+        if Path(dest).exists():
             continue
-        source = mount.source.expanduser()
-        if source.is_dir():
-            _mark_missing_mount(destination, created)
-        else:
-            parent = str(PurePosixPath(destination).parent)
-            if parent != "/":
-                created.add(parent)
-                _mark_missing_mount(parent, created)
+        if mount.source.expanduser().is_dir():
+            _mark_missing_mount(dest, created)
+        elif (parent := str(PurePosixPath(dest).parent)) != "/":
+            created.add(parent)
+            _mark_missing_mount(parent, created)
     return created
 
 
 def _contains_created(dest: str, created: set[str]) -> bool:
     prefix = dest.rstrip("/") or "/"
-    return any(path == prefix or path.startswith(prefix + "/") for path in created)
+    return any(p == prefix or p.startswith(prefix + "/") for p in created)
 
 
 def _host_root_mirror_args(workspace_root: str, created: set[str]) -> list[str]:
-    """Expose the host root without binding ``/`` onto ``/``.
-
-    ``--bind / /`` makes the sandbox root the host root. Bubblewrap then
-    tries to create sandbox-only paths such as ``/skills`` and
-    ``/run/deep-agent`` on that real root, which a normal user cannot do.
-    The empty tmpfs root can hold those new directories. Host directories
-    that must contain one of them are recreated there, and their existing
-    children are mounted individually. ``/proc`` is left for the sandbox's
-    own instance. ``/dev`` is skipped here so ``sandbox_args`` can attach a
-    private tmpfs, which extra ``dev_bind`` mounts may overlay. The
-    workspace itself is its real absolute path and is not created as a new
-    top-level name.
-    """
     del workspace_root
     try:
         return _mirror_host_directory(Path("/"), "/", created)
     except OSError:
-        args: list[str] = []
-        for path in sorted(created):
-            if path.count("/") == 1:
-                args += ["--dir", path]
-        return args
+        return [tok for p in sorted(created) if p.count("/") == 1 for tok in ("--dir", p)]
 
 
 def _mirror_host_directory(host: Path, dest: str, created: set[str]) -> list[str]:
     dest = dest.rstrip("/") or "/"
     if dest != "/" and not _contains_created(dest, created):
-        if host.is_symlink():
-            return ["--symlink", os.readlink(host), dest]
-        return ["--bind", str(host), dest]
-    args: list[str] = []
-    if dest != "/":
-        args += ["--dir", dest]
+        return ["--symlink", os.readlink(host), dest] if host.is_symlink() else ["--bind", str(host), dest]
+    args = ["--dir", dest] if dest != "/" else []
     target = host.resolve() if host.is_symlink() else host
     if not target.is_dir():
         return args
     names: set[str] = set()
     try:
-        entries = sorted(os.scandir(target), key=lambda item: item.name)
+        entries = sorted(os.scandir(target), key=lambda it: it.name)
     except OSError:
         entries = []
     for entry in entries:
@@ -338,105 +233,76 @@ def _mirror_host_directory(host: Path, dest: str, created: set[str]) -> list[str
             args += _mirror_host_directory(Path(entry.path), child_dest, created)
         except OSError:
             continue
-    for path in sorted(created):
-        parent = str(PurePosixPath(path).parent)
-        if parent != dest or PurePosixPath(path).name in names:
-            continue
-        args += ["--dir", path]
+    for p in sorted(created):
+        pp = PurePosixPath(p)
+        if str(pp.parent) == dest and pp.name not in names:
+            args += ["--dir", p]
     if dest == "/":
-        host_names = names
-        for path in sorted(created):
-            top = path.strip("/").split("/", 1)[0]
-            if top in host_names:
-                continue
-            args += ["--dir", path]
+        for p in sorted(created):
+            if p.strip("/").split("/", 1)[0] not in names:
+                args += ["--dir", p]
     return args
 
 
 def _full_access_protection_args(config: SandboxConfig, skills_dir: Path | None) -> list[str]:
-    """Mask configuration and remount the agent install read-only. Applied last."""
-    del skills_dir  # skills stay reachable at /skills; the config directory mask hides the host path
-    ensure_sandbox_state_dirs(config)
+    del skills_dir
+    state_parent = ensure_sandbox_state_dirs(config)[0].parent
     args: list[str] = []
-    for path in agent_install_paths():
-        if path.is_symlink():
-            args += ["--ro-bind", str(path.resolve()), str(path)]
-        elif path.exists():
-            args += ["--ro-bind", str(path), str(path)]
+    for p in agent_install_paths():
+        if p.is_symlink():
+            args += ["--ro-bind", str(p.resolve()), str(p)]
+        elif p.exists():
+            args += ["--ro-bind", str(p), str(p)]
     config_dir = sandbox_config_dir(config)
     masked: list[Path] = []
     if config_dir.is_dir():
         masked.append(config_dir)
-        real = config_dir.resolve()
-        if real != config_dir and real.is_dir():
+        if (real := config_dir.resolve()) != config_dir and real.is_dir():
             masked.append(real)
-    for path in masked:
-        args += ["--perms", "000", "--tmpfs", str(path)]
-    for path in config.protected_files:
-        if not path.exists() or any(_is_within(root, path) for root in masked):
+    for p in masked:
+        args += ["--perms", "000", "--tmpfs", str(p)]
+    for p in config.protected_files:
+        if not p.exists() or any(_is_within(root, p) for root in masked):
             continue
-        if path.is_dir():
-            args += ["--perms", "000", "--tmpfs", str(path)]
+        if p.is_dir():
+            args += ["--perms", "000", "--tmpfs", str(p)]
             continue
-        mask = ensure_sandbox_state_dirs(config)[0].parent / "protected-file"
-        if not mask.exists():
-            mask.touch(mode=0o000)
-        else:
-            mask.chmod(0o000)
-        args += ["--ro-bind", str(mask), str(path)]
+        mask = state_parent / "protected-file"
+        mask.touch(mode=0o000) if not mask.exists() else mask.chmod(0o000)
+        args += ["--ro-bind", str(mask), str(p)]
     return args
 
 
-def _validate_extra_mount_protections(
-    config: SandboxConfig,
-    config_dir: Path,
-    skills: Path | None,
-    *,
-    full_access: bool,
-) -> None:
+def _validate_extra_mount_protections(config: SandboxConfig, config_dir: Path, skills: Path | None, *, full_access: bool) -> None:
     protected_files = _resolved_protected_files(config)
     protected_paths = (config_dir, *protected_files)
     installs = agent_install_paths() if full_access else ()
-    read_only, read_write = effective_user_mounts(config)
-    for mount in (*read_only, *read_write):
-        source = mount.source.expanduser().resolve()
-        destination = PurePosixPath(mount.destination)
-        writable = mount in read_write
-        # Refuse mounting config_dir, anything inside config_dir (other than skills), or any
-        # ancestor directory containing config_dir (e.g. mounting $HOME to /mnt/alias).
+    ro, rw = effective_user_mounts(config)
+    for mount in (*ro, *rw):
+        source, dest, writable = mount.source.expanduser().resolve(), PurePosixPath(mount.destination), mount in rw
         if _path_overlaps_config(source, config_dir, skills):
             raise ValueError(f"extra mount cannot expose the agent configuration directory: {source}")
-        # Refuse mounting any protected_files entry or a parent directory containing one.
-        for pfile in protected_files:
-            if source == pfile or _is_within(pfile, source) or _is_within(source, pfile):
-                raise ValueError(f"extra mount cannot expose a protected path: {source}")
-        if full_access:
-            for ppath in protected_paths:
-                pdest = PurePosixPath(ppath.as_posix())
-                if (
-                    destination == pdest
-                    or destination.is_relative_to(pdest)
-                    or (pdest.is_relative_to(destination) and destination != PurePosixPath("/"))
-                ):
-                    raise ValueError(f"extra mount cannot uncover a protected path: {destination}")
-            if not writable:
-                continue
-            for install in installs:
-                install_path = PurePosixPath(install.as_posix())
-                if (
-                    source == install or _is_within(install, source) or _is_within(source, install)
-                    or destination == install_path or install_path.is_relative_to(destination)
-                    or destination.is_relative_to(install_path)
-                ):
-                    raise ValueError(f"extra mount cannot make the agent installation writable: {destination}")
+        if any(source == pf or _is_within(pf, source) or _is_within(source, pf) for pf in protected_files):
+            raise ValueError(f"extra mount cannot expose a protected path: {source}")
+        if not full_access:
+            continue
+        for pp in protected_paths:
+            pd = PurePosixPath(pp.as_posix())
+            if dest == pd or dest.is_relative_to(pd) or (pd.is_relative_to(dest) and dest != PurePosixPath("/")):
+                raise ValueError(f"extra mount cannot uncover a protected path: {dest}")
+        if writable:
+            for inst in installs:
+                ip = PurePosixPath(inst.as_posix())
+                if source == inst or _is_within(inst, source) or _is_within(source, inst) or dest == ip or ip.is_relative_to(dest) or dest.is_relative_to(ip):
+                    raise ValueError(f"extra mount cannot make the agent installation writable: {dest}")
 
 
 def _validate_full_access(config: SandboxConfig, workspace: Path, skills: Path | None) -> None:
     config_dir = sandbox_config_dir(config)
-    if config_dir == Path("/") or config_dir == workspace or _is_within(config_dir, workspace):
+    if config_dir in {Path("/"), workspace} or _is_within(config_dir, workspace):
         raise ValueError("full-access cannot hide a configuration directory that contains the workspace")
-    for path in agent_install_paths():
-        if path == Path("/") or path == workspace or _is_within(path, workspace):
+    for p in agent_install_paths():
+        if p in {Path("/"), workspace} or _is_within(p, workspace):
             raise ValueError("full-access cannot protect an install path that contains the workspace")
     _validate_extra_mount_protections(config, config_dir, skills, full_access=True)
 
@@ -454,20 +320,19 @@ def _validate_config(config: SandboxConfig) -> Path:
         raise ValueError(f"timeout_seconds must be positive, got {config.timeout_seconds}")
     if config.max_output_bytes <= 0:
         raise ValueError(f"max_output_bytes must be positive, got {config.max_output_bytes}")
-    skills = _validated_skills_dir(workspace)
-    config_dir = sandbox_config_dir(config)
+    skills, config_dir = _validated_skills_dir(workspace), sandbox_config_dir(config)
     home, tmp = sandbox_state_dirs(config)
-    if any(path == workspace or _is_within(workspace, path) for path in (home, tmp, config_dir)):
+    if any(p == workspace or _is_within(workspace, p) for p in (home, tmp, config_dir)):
         raise ValueError("sandbox state directories must be outside the workspace")
     if config.mode == "full-access":
         _validate_full_access(config, workspace, skills)
     else:
         _validate_extra_mount_protections(config, config_dir, skills, full_access=False)
-    read_only, read_write = effective_user_mounts(config)
-    for mount in read_only:
-        _mount_args("--ro-bind", mount, workspace_root=sandbox_workspace_root(workspace))
-    for mount in read_write:
-        _mount_args("--bind", mount, workspace_root=sandbox_workspace_root(workspace))
+    ro, rw = effective_user_mounts(config)
+    ws_root = sandbox_workspace_root(workspace)
+    for flag, mounts in (("--ro-bind", ro), ("--bind", rw)):
+        for m in mounts:
+            _mount_args(flag, m, workspace_root=ws_root)
     _mount_points(replace(config, workspace=workspace), skills)
     for name in (*config.env_allowlist, *config.env_set):
         if not valid_env_name(name):
@@ -476,14 +341,10 @@ def _validate_config(config: SandboxConfig) -> Path:
 
 
 def _sandbox_python() -> str | None:
-    """解析到只读运行时挂载内的 python3。"""
     for directory in FIXED_PATH.split(":"):
-        candidate = Path(directory) / "python3"
-        if not (candidate.is_file() and os.access(candidate, os.X_OK)):
-            continue
-        resolved = candidate.resolve()
-        if any(resolved.is_relative_to(root) for root in RUNTIME_PATHS):
-            return str(candidate)
+        cand = Path(directory) / "python3"
+        if cand.is_file() and os.access(cand, os.X_OK) and any(cand.resolve().is_relative_to(r) for r in RUNTIME_PATHS):
+            return str(cand)
     return None
 
 
@@ -491,33 +352,29 @@ def _resolve_executable(value: str) -> str | None:
     if not value.strip():
         raise ValueError("bwrap_path cannot be empty")
     if "/" in value:
-        candidate = Path(value).expanduser().resolve()
-        return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+        cand = Path(value).expanduser().resolve()
+        return str(cand) if cand.is_file() and os.access(cand, os.X_OK) else None
     return shutil.which(value)
 
 
 def _mount_args(flag: str, mount: BindMount, *, workspace_root: str = SANDBOX_ROOT) -> list[str]:
-    source = mount.source.expanduser().resolve()
-    destination = PurePosixPath(mount.destination)
+    source, dest = mount.source.expanduser().resolve(), PurePosixPath(mount.destination)
     if not source.exists():
         raise ValueError(f"mount source does not exist: {source}")
-    if not destination.is_absolute() or ".." in destination.parts:
+    if not dest.is_absolute() or ".." in dest.parts:
         raise ValueError(f"mount destination must be an absolute sandbox path: {mount.destination!r}")
-    protected = {PurePosixPath(workspace_root), PurePosixPath("/tmp"), PurePosixPath("/home/agent")}
-    if destination in protected:
-        raise ValueError(f"extra mount cannot replace protected destination: {destination}")
-    worker_dir = PurePosixPath(WORKER_SANDBOX_PATH).parent
-    if destination == worker_dir or worker_dir in destination.parents or destination in worker_dir.parents:
-        raise ValueError(f"extra mount conflicts with the sandbox worker: {destination}")
-    if destination == PurePosixPath(SKILLS_ROOT) or PurePosixPath(SKILLS_ROOT) in destination.parents or destination in PurePosixPath(SKILLS_ROOT).parents:
-        raise ValueError(f"extra mount conflicts with skills destination: {destination}")
+    if dest in {PurePosixPath(workspace_root), PurePosixPath("/tmp"), PurePosixPath("/home/agent")}:
+        raise ValueError(f"extra mount cannot replace protected destination: {dest}")
+    for reserved, label in ((PurePosixPath(WORKER_SANDBOX_PATH).parent, "the sandbox worker"), (PurePosixPath(SKILLS_ROOT), "skills destination")):
+        if dest == reserved or reserved in dest.parents or dest in reserved.parents:
+            raise ValueError(f"extra mount conflicts with {label}: {dest}")
     if mount.dev_bind:
         if flag == "--ro-bind":
             raise ValueError("dev_bind cannot be used on extra_read_only_mounts")
         flag = "--dev-bind"
     elif _is_device_node(source):
         raise ValueError(f"device node {source} requires extra_read_write_mounts with dev_bind: true")
-    return [flag, str(source), str(destination)]
+    return [flag, str(source), str(dest)]
 
 
 def _is_device_node(path: Path) -> bool:
@@ -529,25 +386,17 @@ def _is_device_node(path: Path) -> bool:
 
 
 def render_launch_manifest(
-    config: SandboxConfig,
-    *,
-    skills_dir: Path | None,
-    pending_mode: SandboxMode | None = None,
-    rg_path: str | None = None,
+    config: SandboxConfig, *, skills_dir: Path | None, pending_mode: SandboxMode | None = None, rg_path: str | None = None,
 ) -> str:
-    """Text for ``/sandbox mounts``. Effective policy for the next worker, not a live mount table."""
     from agent.execution.ripgrep import resolve_rg
 
-    read_only, read_write = effective_user_mounts(config)
-    workspace = sandbox_workspace_root(config.workspace)
-    host_workspace = str(config.workspace.expanduser().resolve())
+    ro, rw = effective_user_mounts(config)
+    ws, host_ws = sandbox_workspace_root(config.workspace), str(config.workspace.expanduser().resolve())
     lines = [
         f"Sandbox filesystem: {config.mode}",
         f"Pending mode: {pending_mode or 'none'}",
         "Manifest: effective launch policy (not a live kernel mount table)",
-        "",
-        "Execution mounts:",
-        f"  RW  {workspace}  <- {host_workspace} [workspace]",
+        "", "Execution mounts:", f"  RW  {ws}  <- {host_ws} [workspace]",
     ]
     if skills_dir is not None:
         lines.append(f"  RW  {SKILLS_ROOT}  <- {skills_dir} [skills]")
@@ -557,41 +406,29 @@ def render_launch_manifest(
         lines.extend(f"  RO  {p}  <- {p} [runtime]" for p in (*RUNTIME_PATHS, *RUNTIME_FILES) if Path(p).exists())
         lines.extend(f"  RO  {p}  <- {p} [runtime, online-only]" for p in NETWORK_FILES if Path(p).exists())
     else:
-        lines.extend((
-            "  RW  /  <- / [host filesystem, then protections below]",
-            f"  --  {sandbox_config_dir(config)} [config hidden]",
-            "  RO  agent install paths [install]",
-        ))
-    lines.extend(f"  RO  {m.destination}  <- {m.source} [user]" for m in read_only)
-    host_dev = any(m.dev_bind and m.destination.rstrip("/") == "/dev" for m in read_write)
-    lines.extend(
-        f"  RW  {m.destination}  <- {m.source} [{'host dev-bind' if m.dev_bind else 'user'}]"
-        for m in read_write
-    )
-    rg = rg_path if rg_path is not None else resolve_rg()
-    if rg:
+        lines.extend(("  RW  /  <- / [host filesystem, then protections below]", f"  --  {sandbox_config_dir(config)} [config hidden]", "  RO  agent install paths [install]"))
+    lines.extend(f"  RO  {m.destination}  <- {m.source} [user]" for m in ro)
+    host_dev = any(m.dev_bind and m.destination.rstrip("/") == "/dev" for m in rw)
+    lines.extend(f"  RW  {m.destination}  <- {m.source} [{'host dev-bind' if m.dev_bind else 'user'}]" for m in rw)
+    if (rg := rg_path if rg_path is not None else resolve_rg()):
         lines.append(f"  RO  {SEARCH_BINARY_PATH}  <- {rg} [internal]")
     lines.append("  --  /proc  [private]")
     if not host_dev:
         lines.append("  --  /dev  [private]")
     lines.extend(["", "User mounts:"])
-    user = [*read_only, *read_write]
-    if user:
-        for m in user:
-            access = "RW" if m in read_write else "RO"
-            scope = "both modes" if m.modes is None else ",".join(m.modes)
-            lines.append(f"  {access}  {m.destination}  <- {m.source} [{scope}]")
-    else:
-        lines.append("  None")
-    lines.extend(["", "File-tool access:", f"  RW  {workspace}"])
+    user = [*ro, *rw]
+    lines.extend(
+        (f"  {'RW' if m in rw else 'RO'}  {m.destination}  <- {m.source} [{'both modes' if m.modes is None else ','.join(m.modes)}]" for m in user)
+        if user else ("  None",)
+    )
+    lines.extend(["", "File-tool access:", f"  RW  {ws}"])
     if skills_dir is not None:
         lines.append(f"  RW  {SKILLS_ROOT}")
-    lines.extend(f"  RO  {m.destination}" for m in read_only)
-    lines.extend(f"  RW  {m.destination}" for m in read_write)
+    lines.extend(f"  RO  {m.destination}" for m in ro)
+    lines.extend(f"  RW  {m.destination}" for m in rw)
     lines.append(
         "  RW  other host paths, except the hidden config directory and read-only install paths"
-        if config.mode == "full-access"
-        else "  --  runtime directories such as /usr and /etc are execute-only"
+        if config.mode == "full-access" else "  --  runtime directories such as /usr and /etc are execute-only"
     )
     lines.extend(["", "Network:", "  Offline instance: network namespace", "  Online instance: host network"])
     return "\n".join(lines)

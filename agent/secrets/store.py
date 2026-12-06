@@ -18,25 +18,23 @@ from agent.core.io_atomic import atomic_write_bytes, open_private_dir
 from agent.core.path_rules import valid_env_name
 from agent.redaction import SecretRef
 
-
 SecretScope = Literal["host", "sandbox"]
 SecretStorage = Literal["session", "persistent", "environment"]
 ManagedStorage = Literal["session", "persistent"]
 
 SECRET_SCOPES: tuple[SecretScope, ...] = ("host", "sandbox")
 MANAGED_STORAGES: tuple[ManagedStorage, ...] = ("session", "persistent")
-
 RESERVED_SECRET_NAMES: frozenset[str] = frozenset({
     "PATH", "HOME", "PWD", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM",
     "LANG", "LC_ALL", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
     "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "NODE_OPTIONS",
     "BASH_ENV", "ENV", "IFS", "DEEP_AGENT_CONFIG", "DEEP_AGENT_EXECUTION_OWNER",
 })
+_FERNET_CACHE_LOCK = threading.Lock()
+_FERNET_CACHE: dict[Path, tuple[tuple[int, int, int], Fernet]] = {}
 
 
 class SecretExistsError(ValueError):
-    """Raised when writing an existing secret without explicit overwrite confirmation."""
-
     def __init__(self, names: Sequence[str]) -> None:
         super().__init__(f"Credential already exists and requires overwrite confirmation: {', '.join(names)}")
         self.names = tuple(names)
@@ -47,12 +45,7 @@ class SecretAccessError(PermissionError):
 
 
 def valid_secret_name(name: object) -> bool:
-    return (
-        isinstance(name, str)
-        and valid_env_name(name)
-        and name not in RESERVED_SECRET_NAMES
-        and not name.startswith("LC_")
-    )
+    return isinstance(name, str) and valid_env_name(name) and name not in RESERVED_SECRET_NAMES and not name.startswith("LC_")
 
 
 def validate_secret_name(name: object) -> str:
@@ -71,12 +64,7 @@ def validate_secret_scope(scope: object) -> SecretScope:
     raise ValueError(f"Invalid secret_scope {scope!r}: must be 'host' or 'sandbox'")
 
 
-_FERNET_CACHE_LOCK = threading.Lock()
-_FERNET_CACHE: dict[Path, tuple[tuple[int, int, int], Fernet]] = {}
-
-
 def load_or_create_fernet(directory: Path) -> Fernet:
-    """Create ``directory`` (0700) and safely load or atomically initialize ``directory/key`` (0600)."""
     target_dir = directory.expanduser()
     key_path = target_dir / "key"
     try:
@@ -84,20 +72,17 @@ def load_or_create_fernet(directory: Path) -> Fernet:
         if not os.path.islink(key_path):
             stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
             with _FERNET_CACHE_LOCK:
-                cached = _FERNET_CACHE.get(target_dir)
-                if cached is not None and cached[0] == stat_key:
+                if (cached := _FERNET_CACHE.get(target_dir)) is not None and cached[0] == stat_key:
                     return cached[1]
     except OSError:
         pass
-
     dir_fd = open_private_dir(target_dir, mode=0o700, create=True)
     try:
         fd = os.open("key", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0), 0o600, dir_fd=dir_fd)
         with os.fdopen(fd, "r+b") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX)
             os.fchmod(stream.fileno(), 0o600)
-            key = stream.read().strip()
-            if not key:
+            if not (key := stream.read().strip()):
                 key = Fernet.generate_key()
                 stream.seek(0)
                 stream.truncate()
@@ -118,8 +103,6 @@ def load_or_create_fernet(directory: Path) -> Fernet:
 
 @dataclass(frozen=True)
 class SecretSubmission:
-    """Isolated credential input submitted from a trusted host controller."""
-
     value: str = field(repr=False)
     storage: ManagedStorage = "session"
     overwrite: bool = False
@@ -128,8 +111,6 @@ class SecretSubmission:
 
 @dataclass(frozen=True)
 class SecretMetadata:
-    """Public, value-free metadata for UI display and inspection."""
-
     name: str
     scope: SecretScope
     storage: ManagedStorage
@@ -140,8 +121,6 @@ class SecretMetadata:
 
 @dataclass(frozen=True)
 class ResolvedSecret:
-    """Resolved credential for an authorized host or sandbox consumer."""
-
     name: str
     value: str = field(repr=False)
     scope: SecretScope = "host"
@@ -160,34 +139,25 @@ class _SecretRecord:
     updated_at: str = ""
 
     def metadata(self) -> SecretMetadata:
-        return SecretMetadata(
-            name=self.name, scope=self.scope, storage=self.storage,
-            session_id=self.session_id, consumers=self.consumers, updated_at=self.updated_at,
-        )
+        return SecretMetadata(self.name, self.scope, self.storage, self.session_id, self.consumers, self.updated_at)
 
 
 def _consumer_matches(authorized: Iterable[str], requested: str | None, scope: SecretScope) -> bool:
     if requested is None:
         return True
     allowed = set(authorized)
-    if scope == "sandbox":
-        return requested == "sandbox" and ("sandbox" in allowed or "*" in allowed)
-    return requested in allowed or "host:*" in allowed
+    return (requested == "sandbox" and ("sandbox" in allowed or "*" in allowed)) if scope == "sandbox" else (requested in allowed or "host:*" in allowed)
 
 
 class SecretStore:
-    """Thread-safe session + encrypted persistent credential store."""
-
     def __init__(self, config_dir: Path | None = None, *, environ: Mapping[str, str] | None = None) -> None:
-        base = (config_dir or (Path.home() / ".deep-agent")).expanduser()
-        self.directory = base / "secrets"
+        self.directory = (config_dir or (Path.home() / ".deep-agent")).expanduser() / "secrets"
         self.entries_dir = self.directory / "entries"
         self._environ = os.environ if environ is None else environ
         self._lock = threading.RLock()
         self._session_entries: dict[str, dict[str, _SecretRecord]] = {}
         self._persistent_cache: dict[str, tuple[tuple[int, int, int], _SecretRecord]] = {}
-        self._persistent_loaded = False
-        self._entries_dir_mtime_ns: int = -1
+        self._persistent_loaded, self._entries_dir_mtime_ns = False, -1
         self._retired_refs: dict[tuple[str, str], SecretRef] = {}
         self._redaction_holds = 0
 
@@ -228,34 +198,23 @@ class SecretStore:
         try:
             raw = json.loads(cipher.decrypt(token).decode("utf-8"))
         except (InvalidToken, UnicodeError, ValueError):
-            # Never chain JSONDecodeError (.doc carries decrypted plaintext secret!).
             raise OSError(f"Corrupted encrypted credential {name}") from None
         if not isinstance(raw, dict) or raw.get("name") != name:
             raise OSError(f"Invalid credential record for {name}")
-        scope = validate_secret_scope(raw.get("scope"))
-        value = raw.get("value")
+        scope, value = validate_secret_scope(raw.get("scope")), raw.get("value")
         if not isinstance(value, str) or value == "":
             raise OSError(f"Invalid credential value for {name}")
-        consumers_raw = raw.get("consumers")
-        consumers = tuple(dict.fromkeys(str(item) for item in consumers_raw if item)) if isinstance(consumers_raw, list) else ()
-        return _SecretRecord(
-            name=name, value=value, scope=scope, storage="persistent",
-            session_id=None, consumers=consumers, updated_at=str(raw.get("updated_at") or ""),
-        )
+        craw = raw.get("consumers")
+        consumers = tuple(dict.fromkeys(str(i) for i in craw if i)) if isinstance(craw, list) else ()
+        return _SecretRecord(name, value, scope, "persistent", None, consumers, str(raw.get("updated_at") or ""))
 
-    def _write_persistent_locked(self, record: _SecretRecord, fernet: Fernet | None = None) -> None:
+    def _write_persistent_locked(self, rec: _SecretRecord, fernet: Fernet | None = None) -> None:
         cipher = fernet or load_or_create_fernet(self.directory)
-        payload = json.dumps(
-            {
-                "name": record.name, "scope": record.scope, "value": record.value,
-                "consumers": list(record.consumers), "updated_at": record.updated_at,
-            },
-            ensure_ascii=False,
-        ).encode("utf-8")
-        target = self._entry_path(record.name)
+        payload = json.dumps({"name": rec.name, "scope": rec.scope, "value": rec.value, "consumers": list(rec.consumers), "updated_at": rec.updated_at}, ensure_ascii=False).encode("utf-8")
+        target = self._entry_path(rec.name)
         atomic_write_bytes(target, cipher.encrypt(payload), mode=0o600, dir_mode=0o700)
         st = os.lstat(target)
-        self._persistent_cache[record.name] = ((st.st_ino, st.st_mtime_ns, st.st_size), record)
+        self._persistent_cache[rec.name] = ((st.st_ino, st.st_mtime_ns, st.st_size), rec)
         self._persistent_loaded = True
         self._record_entries_mtime_locked()
 
@@ -264,12 +223,6 @@ class SecretStore:
             self._retired_refs[(name, value)] = SecretRef(name=name, value=value, raw=False)
 
     def _refresh_persistent_cache_locked(self, *, strict: bool = False) -> dict[str, _SecretRecord]:
-        """Refresh persistent cache using cheap stat keys; decrypt only new/modified entries.
-
-        When ``strict=True``, entries that fail verification/decryption are excluded from
-        the returned mapping (fail-closed injection) while keeping the last-known cache
-        intact for output redaction.
-        """
         if not self.entries_dir.is_dir():
             self._persistent_cache.clear()
             self._persistent_loaded = True
@@ -277,11 +230,9 @@ class SecretStore:
         failed: set[str] = set()
         try:
             with self._file_lock():
-                fernet: Fernet | None = None
-                seen: set[str] = set()
+                fernet, seen = None, set()
                 for path in sorted(self.entries_dir.glob("*.enc")):
-                    name = path.stem
-                    if not valid_secret_name(name):
+                    if not valid_secret_name(name := path.stem):
                         continue
                     seen.add(name)
                     try:
@@ -292,34 +243,27 @@ class SecretStore:
                     if path.is_symlink():
                         failed.add(name)
                         continue
-                    stat_key = (st.st_ino, st.st_mtime_ns, st.st_size)
+                    skey = (st.st_ino, st.st_mtime_ns, st.st_size)
                     cached = self._persistent_cache.get(name)
-                    if cached is not None and cached[0] == stat_key:
+                    if cached is not None and cached[0] == skey:
                         continue
                     try:
                         fernet = fernet or load_or_create_fernet(self.directory)
-                        rec = self._read_persistent_locked(name, fernet)
-                        if rec is not None:
+                        if (rec := self._read_persistent_locked(name, fernet)) is not None:
                             if cached is not None and cached[1].value != rec.value:
                                 self._retire_locked(cached[1].name, cached[1].value)
-                            self._persistent_cache[name] = (stat_key, rec)
+                            self._persistent_cache[name] = (skey, rec)
                     except (OSError, ValueError):
                         failed.add(name)
-                        continue
-                for stale in list(self._persistent_cache):
-                    if stale not in seen:
-                        old_rec = self._persistent_cache.pop(stale)[1]
-                        self._retire_locked(old_rec.name, old_rec.value)
+                for stale in [k for k in self._persistent_cache if k not in seen]:
+                    old = self._persistent_cache.pop(stale)[1]
+                    self._retire_locked(old.name, old.value)
                 self._persistent_loaded = True
                 self._record_entries_mtime_locked()
         except (OSError, ValueError):
             if strict:
                 return {}
-        return {
-            name: entry[1]
-            for name, entry in self._persistent_cache.items()
-            if not (strict and name in failed)
-        }
+        return {n: e[1] for n, e in self._persistent_cache.items() if not (strict and n in failed)}
 
     def acquire_redaction_hold(self) -> None:
         with self._lock:
@@ -330,18 +274,18 @@ class SecretStore:
             if self._redaction_holds > 0:
                 self._redaction_holds -= 1
             if self._redaction_holds == 0 and self._retired_refs:
-                reclaimed = len(self._retired_refs)
+                n = len(self._retired_refs)
                 self._retired_refs.clear()
-                return reclaimed
+                return n
             return 0
 
     def prune_retired(self, *, force: bool = False) -> int:
         with self._lock:
             if not force and self._redaction_holds > 0:
                 return 0
-            reclaimed = len(self._retired_refs)
+            n = len(self._retired_refs)
             self._retired_refs.clear()
-            return reclaimed
+            return n
 
     @property
     def retired_count(self) -> int:
@@ -350,143 +294,99 @@ class SecretStore:
 
     def has_session_secret(self, name: str) -> bool:
         try:
-            validated = validate_secret_name(name)
+            v = validate_secret_name(name)
         except ValueError:
             return False
         with self._lock:
-            return any(validated in bucket for bucket in self._session_entries.values())
+            return any(v in b for b in self._session_entries.values())
 
-    def get_metadata(
-        self,
-        name: str,
-        *,
-        session_id: str | None = None,
-        storage: ManagedStorage | None = None,
-    ) -> SecretMetadata | None:
-        validated = validate_secret_name(name)
+    def get_metadata(self, name: str, *, session_id: str | None = None, storage: ManagedStorage | None = None) -> SecretMetadata | None:
+        v = validate_secret_name(name)
         with self._lock:
             if storage in (None, "session") and session_id:
-                rec = self._session_entries.get(session_id, {}).get(validated)
-                if rec is not None:
+                if (rec := self._session_entries.get(session_id, {}).get(v)) is not None:
                     return rec.metadata()
                 if storage == "session":
                     return None
             if storage in (None, "persistent") and self.entries_dir.is_dir():
                 with self._file_lock():
-                    rec = self._read_persistent_locked(validated)
-                    if rec is not None:
+                    if (rec := self._read_persistent_locked(v)) is not None:
                         return rec.metadata()
         return None
 
-    def find_conflicts(
-        self,
-        items: Sequence[tuple[str, ManagedStorage]],
-        *,
-        session_id: str | None = None,
-    ) -> list[SecretMetadata]:
-        conflicts: list[SecretMetadata] = []
+    def find_conflicts(self, items: Sequence[tuple[str, ManagedStorage]], *, session_id: str | None = None) -> list[SecretMetadata]:
+        out: list[SecretMetadata] = []
         with self._lock:
             for name, storage in items:
-                validated = validate_secret_name(name)
+                v = validate_secret_name(name)
                 other: ManagedStorage = "persistent" if storage == "session" else "session"
-                existing = (
-                    self.get_metadata(validated, session_id=session_id, storage=storage)
-                    or self.get_metadata(validated, session_id=session_id, storage=other)
-                )
-                if existing is not None:
-                    conflicts.append(existing)
-        return conflicts
+                if (ex := self.get_metadata(v, session_id=session_id, storage=storage) or self.get_metadata(v, session_id=session_id, storage=other)) is not None:
+                    out.append(ex)
+        return out
 
     def set_secret(
-        self,
-        name: str,
-        value: str,
-        *,
-        scope: SecretScope,
-        storage: ManagedStorage = "session",
-        session_id: str | None = None,
-        consumers: Iterable[str] = (),
-        overwrite: bool = False,
+        self, name: str, value: str, *, scope: SecretScope, storage: ManagedStorage = "session",
+        session_id: str | None = None, consumers: Iterable[str] = (), overwrite: bool = False,
     ) -> SecretMetadata:
-        return self.set_secrets_atomic(
-            [(name, value, scope, storage, tuple(consumers))],
-            session_id=session_id,
-            overwrite=overwrite,
-        )[0]
+        return self.set_secrets_atomic([(name, value, scope, storage, tuple(consumers))], session_id=session_id, overwrite=overwrite)[0]
 
     def set_secrets_atomic(
-        self,
-        entries: Sequence[tuple[str, str, SecretScope, ManagedStorage, Sequence[str]]],
-        *,
-        session_id: str | None = None,
-        overwrite: bool = False,
+        self, entries: Sequence[tuple[str, str, SecretScope, ManagedStorage, Sequence[str]]],
+        *, session_id: str | None = None, overwrite: bool = False,
     ) -> list[SecretMetadata]:
-        """Validate and store a batch of secrets atomically; rolls back on failure."""
         if not entries:
             return []
         normalized: list[tuple[str, str, SecretScope, ManagedStorage, tuple[str, ...]]] = []
-        seen_names: set[str] = set()
-        for raw_name, raw_value, raw_scope, raw_storage, raw_consumers in entries:
+        seen: set[str] = set()
+        for raw_name, raw_val, raw_scope, raw_storage, raw_cons in entries:
             name = validate_secret_name(raw_name)
-            if name in seen_names:
+            if name in seen:
                 raise ValueError(f"Duplicate credential name in batch: {name}")
-            seen_names.add(name)
+            seen.add(name)
             scope = validate_secret_scope(raw_scope)
             if raw_storage not in MANAGED_STORAGES:
                 raise ValueError(f"Unsupported credential storage {raw_storage!r}")
             if raw_storage == "session" and not session_id:
                 raise ValueError("Session-scoped credentials require an active session_id")
-            if not isinstance(raw_value, str) or raw_value == "":
+            if not isinstance(raw_val, str) or raw_val == "":
                 raise ValueError(f"Credential {name} must not be empty")
-            default_consumers = ("sandbox",) if scope == "sandbox" else ()
-            merged = tuple(dict.fromkeys([*default_consumers, *(str(c) for c in raw_consumers if c)]))
-            normalized.append((name, raw_value, scope, raw_storage, merged))
-
+            merged = tuple(dict.fromkeys([*(("sandbox",) if scope == "sandbox" else ()), *(str(c) for c in raw_cons if c)]))
+            normalized.append((name, raw_val, scope, raw_storage, merged))
         now = datetime.now(timezone.utc).isoformat()
-        has_persistent = any(storage == "persistent" for _, _, _, storage, _ in normalized)
-        needs_disk = has_persistent or self.entries_dir.is_dir()
+        has_pers = any(s == "persistent" for _, _, _, s, _ in normalized)
         with self._lock:
-            lock_ctx = self._file_lock() if needs_disk else None
+            lock_ctx = self._file_lock() if (has_pers or self.entries_dir.is_dir()) else None
             try:
-                fernet = load_or_create_fernet(self.directory) if has_persistent else None
+                fernet = load_or_create_fernet(self.directory) if has_pers else None
                 if not overwrite:
                     conflicts = [
-                        name
-                        for name, _val, _scope, _storage, _cons in normalized
-                        if (session_id and name in self._session_entries.get(session_id, {}))
-                        or (self.entries_dir.is_dir() and self._read_persistent_locked(name, fernet) is not None)
+                        n for n, _, _, _, _ in normalized
+                        if (session_id and n in self._session_entries.get(session_id, {}))
+                        or (self.entries_dir.is_dir() and self._read_persistent_locked(n, fernet) is not None)
                     ]
                     if conflicts:
                         raise SecretExistsError(conflicts)
-
-                prev_session: dict[str, _SecretRecord | None] = {}
-                prev_persistent: dict[str, bytes | None] = {}
-                for name, _val, _scope, storage, _cons in normalized:
+                prev_sess: dict[str, _SecretRecord | None] = {}
+                prev_pers: dict[str, bytes | None] = {}
+                for name, _, _, storage, _ in normalized:
                     if storage == "session" and session_id:
-                        prev_session[name] = self._session_entries.get(session_id, {}).get(name)
+                        prev_sess[name] = self._session_entries.get(session_id, {}).get(name)
                     elif storage == "persistent":
-                        path = self._entry_path(name)
-                        if path.is_symlink():
-                            raise OSError(f"Refusing symlinked secret entry: {path}")
-                        if path.exists():
-                            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
-                                prev_persistent[name] = handle.read()
-                        else:
-                            prev_persistent[name] = None
-
-                results: list[SecretMetadata] = []
-                written_persistent: list[str] = []
-                written_session: list[str] = []
+                        p = self._entry_path(name)
+                        if p.is_symlink():
+                            raise OSError(f"Refusing symlinked secret entry: {p}")
+                        prev_pers[name] = os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), "rb").read() if p.exists() else None
+                results, w_pers, w_sess = [], [], []
                 try:
-                    for name, value, scope, storage, consumers in normalized:
+                    for name, val, scope, storage, cons in normalized:
                         if storage == "session":
                             assert session_id is not None
                             bucket = self._session_entries.setdefault(session_id, {})
                             old = bucket.get(name)
-                            merged = tuple(dict.fromkeys([*old.consumers, *consumers])) if (old and old.scope == scope) else consumers
-                            record = _SecretRecord(name, value, scope, "session", session_id, merged, now)
-                            bucket[name] = record
-                            written_session.append(name)
+                            merged = tuple(dict.fromkeys([*old.consumers, *cons])) if (old and old.scope == scope) else cons
+                            rec = _SecretRecord(name, val, scope, "session", session_id, merged, now)
+                            bucket[name] = rec
+                            w_sess.append(name)
                         else:
                             try:
                                 old = self._read_persistent_locked(name, fernet)
@@ -494,30 +394,28 @@ class SecretStore:
                                 if not overwrite:
                                     raise
                                 old = None
-                            merged = tuple(dict.fromkeys([*old.consumers, *consumers])) if (old and old.scope == scope) else consumers
-                            record = _SecretRecord(name, value, scope, "persistent", None, merged, now)
-                            self._write_persistent_locked(record, fernet)
-                            written_persistent.append(name)
-                        if old is not None and old.value != value:
+                            merged = tuple(dict.fromkeys([*old.consumers, *cons])) if (old and old.scope == scope) else cons
+                            rec = _SecretRecord(name, val, scope, "persistent", None, merged, now)
+                            self._write_persistent_locked(rec, fernet)
+                            w_pers.append(name)
+                        if old is not None and old.value != val:
                             self._retire_locked(name, old.value)
-                        results.append(record.metadata())
+                        results.append(rec.metadata())
                 except BaseException:
-                    if session_id and written_session:
+                    if session_id and w_sess:
                         bucket = self._session_entries.get(session_id, {})
-                        for name in written_session:
-                            prior = prev_session.get(name)
-                            if prior is None:
+                        for name in w_sess:
+                            if (prior := prev_sess.get(name)) is None:
                                 bucket.pop(name, None)
                             else:
                                 bucket[name] = prior
-                    for name in written_persistent:
-                        path = self._entry_path(name)
-                        prior_bytes = prev_persistent.get(name)
+                    for name in w_pers:
+                        p, pb = self._entry_path(name), prev_pers.get(name)
                         try:
-                            if prior_bytes is None:
-                                path.unlink(missing_ok=True)
+                            if pb is None:
+                                p.unlink(missing_ok=True)
                             else:
-                                atomic_write_bytes(path, prior_bytes, mode=0o600, dir_mode=0o700)
+                                atomic_write_bytes(p, pb, mode=0o600, dir_mode=0o700)
                                 self._persistent_loaded = False
                             self._persistent_cache.pop(name, None)
                         except OSError:
@@ -528,45 +426,26 @@ class SecretStore:
                 if lock_ctx is not None:
                     lock_ctx.close()
 
-    def _mutate_record_consumers(
-        self,
-        name: str,
-        *,
-        session_id: str | None,
-        updater: Callable[[_SecretRecord], bool],
-    ) -> bool:
-        validated = validate_secret_name(name)
-        changed = False
+    def _mutate_record_consumers(self, name: str, *, session_id: str | None, updater: Callable[[_SecretRecord], bool]) -> bool:
+        v, changed = validate_secret_name(name), False
         with self._lock:
-            if session_id:
-                rec = self._session_entries.get(session_id, {}).get(validated)
-                if rec is not None and updater(rec):
-                    changed = True
+            if session_id and (rec := self._session_entries.get(session_id, {}).get(v)) is not None and updater(rec):
+                changed = True
             if self.entries_dir.is_dir():
                 with self._file_lock():
                     fernet = load_or_create_fernet(self.directory)
-                    rec = self._read_persistent_locked(validated, fernet)
-                    if rec is not None and updater(rec):
+                    if (rec := self._read_persistent_locked(v, fernet)) is not None and updater(rec):
                         self._write_persistent_locked(rec, fernet)
                         changed = True
         return changed
 
-    def authorize_consumer(
-        self,
-        name: str,
-        consumer: str,
-        *,
-        expected_scope: SecretScope = "host",
-        session_id: str | None = None,
-    ) -> bool:
+    def authorize_consumer(self, name: str, consumer: str, *, expected_scope: SecretScope = "host", session_id: str | None = None) -> bool:
         if not consumer or (consumer in ("*", "host:*") and expected_scope == "sandbox"):
             return False
 
         def _grant(rec: _SecretRecord) -> bool:
             if rec.scope != expected_scope:
-                raise SecretAccessError(
-                    f"Credential {rec.name} has scope '{rec.scope}', cannot authorize for '{expected_scope}'"
-                )
+                raise SecretAccessError(f"Credential {rec.name} has scope '{rec.scope}', cannot authorize for '{expected_scope}'")
             if consumer not in rec.consumers:
                 rec.consumers = (*rec.consumers, consumer)
             return True
@@ -585,141 +464,82 @@ class SecretStore:
 
         return self._mutate_record_consumers(name, session_id=session_id, updater=_revoke)
 
-    def _resolve_record_locked(
-        self,
-        record: _SecretRecord,
-        *,
-        target_scope: SecretScope,
-        consumer: str | None,
-        allow_session: bool,
-    ) -> ResolvedSecret:
-        if record.storage == "session" and not allow_session:
-            raise SecretAccessError(
-                f"Session credential {record.name} cannot be used by a persistent global consumer"
-            )
-        if record.scope != target_scope:
-            raise SecretAccessError(
-                f"Credential {record.name} has scope '{record.scope}' and cannot be used in '{target_scope}'"
-            )
-        if not _consumer_matches(record.consumers, consumer, target_scope):
-            raise SecretAccessError(
-                f"Credential {record.name} is not authorized for consumer {consumer!r}"
-            )
-        return ResolvedSecret(record.name, record.value, record.scope, record.storage, record.consumers)
+    def _resolve_record_locked(self, rec: _SecretRecord, *, target_scope: SecretScope, consumer: str | None, allow_session: bool) -> ResolvedSecret:
+        if rec.storage == "session" and not allow_session:
+            raise SecretAccessError(f"Session credential {rec.name} cannot be used by a persistent global consumer")
+        if rec.scope != target_scope:
+            raise SecretAccessError(f"Credential {rec.name} has scope '{rec.scope}' and cannot be used in '{target_scope}'")
+        if not _consumer_matches(rec.consumers, consumer, target_scope):
+            raise SecretAccessError(f"Credential {rec.name} is not authorized for consumer {consumer!r}")
+        return ResolvedSecret(rec.name, rec.value, rec.scope, rec.storage, rec.consumers)
 
     def resolve_secret(
-        self,
-        name: str,
-        *,
-        scope: SecretScope,
-        session_id: str | None = None,
-        consumer: str | None = None,
-        allow_session: bool = True,
-        allow_env: bool = False,
+        self, name: str, *, scope: SecretScope, session_id: str | None = None,
+        consumer: str | None = None, allow_session: bool = True, allow_env: bool = False,
     ) -> ResolvedSecret | None:
-        validated = validate_secret_name(name)
-        target_scope = validate_secret_scope(scope)
+        v, target_scope = validate_secret_name(name), validate_secret_scope(scope)
         with self._lock:
-            if session_id:
-                sess_rec = self._session_entries.get(session_id, {}).get(validated)
-                if sess_rec is not None:
-                    return self._resolve_record_locked(
-                        sess_rec, target_scope=target_scope, consumer=consumer, allow_session=allow_session,
-                    )
+            if session_id and (rec := self._session_entries.get(session_id, {}).get(v)) is not None:
+                return self._resolve_record_locked(rec, target_scope=target_scope, consumer=consumer, allow_session=allow_session)
             if self.entries_dir.is_dir():
                 with self._file_lock():
-                    pers_rec = self._read_persistent_locked(validated)
-                if pers_rec is not None:
-                    return self._resolve_record_locked(
-                        pers_rec, target_scope=target_scope, consumer=consumer, allow_session=True,
-                    )
-            if allow_env:
-                env_val = self._environ.get(validated)
-                if env_val:
-                    return ResolvedSecret(validated, env_val, target_scope, "environment")
+                    pers = self._read_persistent_locked(v)
+                if pers is not None:
+                    return self._resolve_record_locked(pers, target_scope=target_scope, consumer=consumer, allow_session=True)
+            if allow_env and (env_val := self._environ.get(v)):
+                return ResolvedSecret(v, env_val, target_scope, "environment")
         return None
 
     def sandbox_env_for_session(self, session_id: str | None) -> dict[str, str]:
-        """Return all authorized ``sandbox`` credentials with single-lock stat-verified reads."""
         merged: dict[str, str] = {}
         with self._lock:
-            sess_bucket = self._session_entries.get(session_id, {}) if session_id else {}
-            for name, rec in sorted(sess_bucket.items()):
+            sess = self._session_entries.get(session_id, {}) if session_id else {}
+            pers = self._refresh_persistent_cache_locked(strict=True)
+            for name, rec in [*sorted(sess.items()), *((n, r) for n, r in sorted(pers.items()) if n not in sess)]:
                 try:
-                    resolved = self._resolve_record_locked(
-                        rec, target_scope="sandbox", consumer="sandbox", allow_session=True,
-                    )
-                    merged[resolved.name] = resolved.value
-                except SecretAccessError:
-                    continue
-            for name, rec in sorted(self._refresh_persistent_cache_locked(strict=True).items()):
-                if name in sess_bucket:
-                    continue
-                try:
-                    resolved = self._resolve_record_locked(
-                        rec, target_scope="sandbox", consumer="sandbox", allow_session=True,
-                    )
-                    merged[resolved.name] = resolved.value
+                    merged[name] = self._resolve_record_locked(rec, target_scope="sandbox", consumer="sandbox", allow_session=True).value
                 except SecretAccessError:
                     continue
         return merged
 
-    def delete_secret(
-        self,
-        name: str,
-        *,
-        storage: ManagedStorage | None = None,
-        session_id: str | None = None,
-    ) -> bool:
-        validated = validate_secret_name(name)
-        removed = False
+    def delete_secret(self, name: str, *, storage: ManagedStorage | None = None, session_id: str | None = None) -> bool:
+        v, removed = validate_secret_name(name), False
         with self._lock:
-            if storage in (None, "session") and session_id:
-                bucket = self._session_entries.get(session_id)
-                if bucket is not None:
-                    old = bucket.pop(validated, None)
-                    if old is not None:
-                        self._retire_locked(validated, old.value)
-                        removed = True
-                    if not bucket:
-                        self._session_entries.pop(session_id, None)
+            if storage in (None, "session") and session_id and (bucket := self._session_entries.get(session_id)) is not None:
+                if (old := bucket.pop(v, None)) is not None:
+                    self._retire_locked(v, old.value)
+                    removed = True
+                if not bucket:
+                    self._session_entries.pop(session_id, None)
             if storage in (None, "persistent") and self.entries_dir.is_dir():
                 with self._file_lock():
-                    path = self._entry_path(validated)
-                    cached = self._persistent_cache.pop(validated, None)
+                    path, cached = self._entry_path(v), self._persistent_cache.pop(v, None)
                     if path.exists():
                         retired_val = ""
                         try:
-                            old = self._read_persistent_locked(validated)
-                            if old is not None:
+                            if (old := self._read_persistent_locked(v)) is not None:
                                 retired_val = old.value
                         except OSError:
-                            if cached is not None:
-                                retired_val = cached[1].value
+                            retired_val = cached[1].value if cached is not None else ""
                         if retired_val:
-                            self._retire_locked(validated, retired_val)
+                            self._retire_locked(v, retired_val)
                         path.unlink(missing_ok=True)
                         removed = True
                     elif cached is not None:
-                        self._retire_locked(validated, cached[1].value)
+                        self._retire_locked(v, cached[1].value)
         return removed
 
     def list_secrets(self, *, session_id: str | None = None) -> list[SecretMetadata]:
         with self._lock:
-            items = [
-                self._session_entries[session_id][name].metadata()
-                for name in sorted(self._session_entries.get(session_id, {}))
-            ] if session_id else []
-            pers_records = self._refresh_persistent_cache_locked()
-            items.extend(pers_records[name].metadata() for name in sorted(pers_records))
-            return items
+            items = [self._session_entries[session_id][n].metadata() for n in sorted(self._session_entries.get(session_id, {}))] if session_id else []
+            pers = self._refresh_persistent_cache_locked()
+            return [*items, *(pers[n].metadata() for n in sorted(pers))]
 
     def clear_session(self, session_id: str) -> int:
         if not session_id:
             return 0
         with self._lock:
-            bucket = self._session_entries.pop(session_id, None)
-            if not bucket:
+            if not (bucket := self._session_entries.pop(session_id, None)):
                 return 0
             for rec in bucket.values():
                 self._retire_locked(rec.name, rec.value)
@@ -733,28 +553,21 @@ class SecretStore:
             self._session_entries.clear()
 
     def redaction_refs(self, *, session_id: str | None = None, min_length: int = 1) -> tuple[SecretRef, ...]:
-        """Return ``SecretRef`` placeholders from memory (zero disk decrypt per output chunk)."""
         refs: list[SecretRef] = []
         floor = max(1, min_length)
         with self._lock:
             if self.entries_dir.is_dir():
-                need_refresh = not self._persistent_loaded
-                if not need_refresh:
+                need = not self._persistent_loaded
+                if not need:
                     try:
-                        need_refresh = os.lstat(self.entries_dir).st_mtime_ns != self._entries_dir_mtime_ns
+                        need = os.lstat(self.entries_dir).st_mtime_ns != self._entries_dir_mtime_ns
                     except OSError:
                         pass
-                if need_refresh:
+                if need:
                     self._refresh_persistent_cache_locked()
-            buckets = (
-                [self._session_entries.get(session_id, {})] if session_id else []
-            ) + [b for sid, b in self._session_entries.items() if sid != session_id]
-            for bucket in buckets:
-                for rec in bucket.values():
-                    if len(rec.value) >= floor:
-                        refs.append(SecretRef(name=rec.name, value=rec.value, raw=False))
-            for _stat_key, rec in self._persistent_cache.values():
-                if len(rec.value) >= floor:
-                    refs.append(SecretRef(name=rec.name, value=rec.value, raw=False))
+            buckets = ([self._session_entries.get(session_id, {})] if session_id else []) + [b for sid, b in self._session_entries.items() if sid != session_id]
+            for b in buckets:
+                refs.extend(SecretRef(r.name, r.value, raw=False) for r in b.values() if len(r.value) >= floor)
+            refs.extend(SecretRef(r.name, r.value, raw=False) for _, r in self._persistent_cache.values() if len(r.value) >= floor)
             refs.extend(r for r in self._retired_refs.values() if len(r.value) >= floor)
         return tuple(refs)

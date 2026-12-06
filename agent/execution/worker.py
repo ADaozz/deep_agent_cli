@@ -1,24 +1,4 @@
-"""Bubblewrap 沙箱的主进程：常驻命令 Worker。
-
-宿主只读挂载本文件，用 ``python3 -I -S`` 运行；因此只能用标准库，不能 import ``agent``。
-
-协议为按行分隔的 JSON。控制通道是继承来的 stdin/stdout 管道，不会暴露成
-文件路径或 socket。
-
-宿主 -> Worker: {"op": "run", "id": N, "command": str, "stdin_mode"?: "none"|"pipe"|"pty"}
-                | {"op": "write", "id": N, "write_id": str, "data": base64}
-                | {"op": "close_stdin", "id": N}
-                | {"op": "resize", "id": N, "rows": int, "cols": int}
-                | {"op": "interrupt", "id": N, "write_id": str}
-                | {"op": "kill", "id": N}
-Worker -> 宿主: {"op": "ready"} | {"op": "out", "id": N, "data": base64, "stream"?: str}
-                | {"op": "exit", "id": N, "code": int}
-                | {"op": "spawn_error", "id": N, "message": str}
-                | {"op": "write_status", "id": N, "write_id": str, "ok": bool, "error"?: str}
-
-stdin 读到 EOF 表示宿主已退出或要求关闭沙箱：Worker 退出，PID 命名空间会带走
-沙箱里剩下的全部进程。
-"""
+"""Bubblewrap PID-1 resident command worker (stdlib only, run with ``python3 -I -S``)."""
 from __future__ import annotations
 
 import base64
@@ -28,7 +8,6 @@ import json
 import os
 import selectors
 import signal
-import stat
 import subprocess
 import sys
 import threading
@@ -38,6 +17,7 @@ WORKDIR = os.getcwd()
 CHUNK_BYTES = 65536
 POST_EXIT_DRAIN_SECONDS = 0.1
 MAX_INPUT_BYTES = 1024 * 1024
+_STDIN_MODES = frozenset({"none", "pipe", "pty"})
 _RESERVED_CHILD_ENV = frozenset({
     "PATH", "HOME", "PWD", "TMPDIR", "USER", "LOGNAME", "SHELL", "TERM",
     "LANG", "LC_ALL", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT",
@@ -53,6 +33,14 @@ _RESERVED_CHILD_ENV = frozenset({
 })
 
 
+def _close_fd(fd: int | None) -> None:
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 def _build_child_env(owner, extra_env):
     """Build per-command child env without mutating the persistent Worker's os.environ."""
     if not owner and not extra_env:
@@ -60,14 +48,12 @@ def _build_child_env(owner, extra_env):
     merged = dict(os.environ)
     if isinstance(extra_env, dict):
         for key, val in extra_env.items():
-            if not isinstance(key, str) or not isinstance(val, str):
-                continue
-            if not key or key in _RESERVED_CHILD_ENV or key.startswith("LC_"):
-                continue
-            merged[key] = val
+            if isinstance(key, str) and isinstance(val, str) and key and key not in _RESERVED_CHILD_ENV and not key.startswith("LC_"):
+                merged[key] = val
     if owner:
         merged["DEEP_AGENT_EXECUTION_OWNER"] = owner
     return merged
+
 
 _send_lock = threading.Lock()
 _running_lock = threading.RLock()
@@ -76,14 +62,12 @@ _running_commands: dict[int, str] = {}
 _active_owners: dict[int, str] = {}
 _stdin_modes: dict[int, str] = {}
 _pty_masters: dict[int, int] = {}
-_inputs: dict[int, "_InputQueue"] = {}
+_inputs: dict[int, _InputQueue] = {}
 _killed_before_start: set[int] = set()
 _control_out = -1
 _baseline_pids: frozenset[int] = frozenset()
 _EXTRA_OPS: dict[str, object] = {}
 
-# Child-side helper: new process, single-threaded — safe for setsid + TIOCSCTTY.
-# argv: status_fd, slave_fd, command. Writes one status byte then execs.
 _PTY_CHILD = (
     "import fcntl, os, signal, sys, termios\n"
     "status, slave = int(sys.argv[1]), int(sys.argv[2])\n"
@@ -91,43 +75,25 @@ _PTY_CHILD = (
     "try:\n"
     "    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)\n"
     "except OSError as exc:\n"
-    "    try:\n"
-    "        os.write(status, b'E' + str(exc).encode('utf-8', 'replace')[:200])\n"
-    "    except OSError:\n"
-    "        pass\n"
+    "    try: os.write(status, b'E' + str(exc).encode('utf-8', 'replace')[:200])\n"
+    "    except OSError: pass\n"
     "    os._exit(71)\n"
-    "try:\n"
-    "    os.write(status, b'O')\n"
-    "except OSError:\n"
-    "    pass\n"
-    "try:\n"
-    "    os.close(status)\n"
-    "except OSError:\n"
-    "    pass\n"
-    "os.dup2(slave, 0)\n"
-    "os.dup2(slave, 1)\n"
-    "os.dup2(slave, 2)\n"
-    "if slave > 2:\n"
-    "    os.close(slave)\n"
-    "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
-    "signal.signal(signal.SIGQUIT, signal.SIG_DFL)\n"
-    "signal.signal(signal.SIGPIPE, signal.SIG_DFL)\n"
+    "for fn in (lambda: os.write(status, b'O'), lambda: os.close(status)):\n"
+    "    try: fn()\n"
+    "    except OSError: pass\n"
+    "for fd in (0, 1, 2): os.dup2(slave, fd)\n"
+    "if slave > 2: os.close(slave)\n"
+    "for sig in (signal.SIGINT, signal.SIGQUIT, signal.SIGPIPE): signal.signal(sig, signal.SIG_DFL)\n"
     "os.execvp('/bin/sh', ['/bin/sh', '-lc', sys.argv[3]])\n"
 )
 
 
 class _InputQueue:
-    """Per-command byte-bounded queue unifying pre-start, active, partial writes, interrupt and EOF.
-
-    Normal writes and EOF stay FIFO. Interrupt items are inserted at the front so
-    Ctrl+C is drained by the same single stdin writer ahead of pending normal data.
-    """
+    """Per-command byte-bounded queue unifying pre-start, active, partial writes, interrupt, and EOF."""
 
     def __init__(self, stdin_mode: str) -> None:
         self.stdin_mode = stdin_mode
-        # Elements: ("write"|"interrupt", write_id, remaining_bytes, written_bytes) | ("eof", None, b"", 0)
         self.items: deque[tuple[str, str | None, bytes, int]] = deque()
-        # Includes both queued items and remaining unwritten bytes of the active write.
         self.queued_bytes = 0
         self.eof_enqueued = False
         self.closed_for_new = False
@@ -137,59 +103,43 @@ class _InputQueue:
         self.wake_w: int | None = None
 
     def attach_wake(self, wake_r: int, wake_w: int) -> None:
-        self.wake_r = wake_r
-        self.wake_w = wake_w
+        self.wake_r, self.wake_w = wake_r, wake_w
 
     def wake(self) -> None:
-        fd = self.wake_w
-        if fd is not None:
+        if (fd := self.wake_w) is not None:
             try:
                 os.write(fd, b"\x01")
             except OSError:
                 pass
 
     def requeue_partial(self, item: tuple[str, str | None, bytes, int]) -> None:
-        """Re-queue an item after EAGAIN without displacing a pending interrupt.
-
-        Normal writes keep FIFO order after any interrupts already waiting at the
-        front; an interrupt that blocks mid-write stays at the front. Caller holds
-        ``_running_lock``; ``queued_bytes`` already includes this remainder.
-        """
         if item[0] == "interrupt":
             self.items.appendleft(item)
             return
-        index = 0
-        while index < len(self.items) and self.items[index][0] == "interrupt":
-            index += 1
-        self.items.insert(index, item)
+        idx = 0
+        while idx < len(self.items) and self.items[idx][0] == "interrupt":
+            idx += 1
+        self.items.insert(idx, item)
 
     def drain_wake(self) -> None:
-        fd = self.wake_r
-        if fd is None:
+        if (fd := self.wake_r) is None:
             return
         while True:
             try:
                 if not os.read(fd, 4096):
                     break
-            except BlockingIOError:
-                break
             except OSError:
                 break
 
     def close_wake(self) -> None:
         for attr in ("wake_w", "wake_r"):
             fd = getattr(self, attr)
-            if fd is not None:
-                setattr(self, attr, None)
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
+            setattr(self, attr, None)
+            _close_fd(fd)
 
 
 def _set_nonblocking(fd: int) -> None:
-    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
-    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
 
 
 def _send(message):
@@ -204,36 +154,28 @@ def _send(message):
 
 
 def _write_ack(request_id, write_id, *, ok, error="", written=0):
-    payload = {
-        "op": "write_status",
-        "id": request_id,
-        "write_id": "" if write_id is None else str(write_id),
-        "ok": bool(ok),
-        "error": error,
-    }
+    payload = {"op": "write_status", "id": request_id, "write_id": "" if write_id is None else str(write_id), "ok": bool(ok), "error": error}
     if written:
         payload["written"] = int(written)
     _send(payload)
 
 
 def _kill_group(pid):
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
+    for fn in (os.killpg, os.kill):
         try:
-            os.kill(pid, signal.SIGKILL)
+            fn(pid, signal.SIGKILL)
+            return
         except OSError:
             pass
 
 
 def _register_input_queue(request_id: int, stdin_mode: str) -> _InputQueue:
-    mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
+    mode = stdin_mode if stdin_mode in _STDIN_MODES else "none"
     with _running_lock:
         state = _InputQueue(mode)
         if request_id in _killed_before_start:
             _killed_before_start.discard(request_id)
-            state.killed = True
-            state.closed_for_new = True
+            state.killed = state.closed_for_new = True
             state.close_error = "process killed"
         _inputs[request_id] = state
         return state
@@ -241,131 +183,87 @@ def _register_input_queue(request_id: int, stdin_mode: str) -> _InputQueue:
 
 def _fail_queue_items(request_id: int, state: _InputQueue, error: str, *, remove: bool = False) -> None:
     with _running_lock:
-        state.closed_for_new = True
-        state.close_error = error
+        state.closed_for_new, state.close_error = True, error
         pending = list(state.items)
         state.items.clear()
         state.queued_bytes = 0
-        if remove:
-            if _inputs.get(request_id) is state:
-                _inputs.pop(request_id, None)
+        if remove and _inputs.get(request_id) is state:
+            _inputs.pop(request_id, None)
     for kind, write_id, _payload, written in pending:
         if kind in {"write", "interrupt"}:
             _write_ack(request_id, write_id, ok=False, error=error, written=written)
 
 
+def _spawn_pty(command: str, cwd: str, child_env: dict[str, str] | None) -> tuple[subprocess.Popen[bytes], int]:
+    import pty as _pty
+
+    master_fd, slave_fd = _pty.openpty()
+    status_r, status_w = os.pipe()
+    try:
+        try:
+            process = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _PTY_CHILD, str(status_w), str(slave_fd), command],
+                env=child_env, shell=False, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=False, close_fds=True, pass_fds=(slave_fd, status_w),
+            )
+        except Exception:
+            _close_fd(status_r)
+            _close_fd(status_w)
+            raise
+        _close_fd(slave_fd)
+        slave_fd = None
+        _close_fd(status_w)
+        try:
+            status = os.read(status_r, 256)
+        except OSError:
+            status = b""
+        finally:
+            _close_fd(status_r)
+        if not status.startswith(b"O"):
+            detail = status[1:].decode("utf-8", "replace") if status.startswith(b"E") else "controlling tty setup failed"
+            try:
+                process.kill()
+            except OSError:
+                pass
+            try:
+                process.wait(timeout=1)
+            except Exception:  # noqa: BLE001
+                pass
+            raise OSError(detail)
+        return process, master_fd
+    except Exception:
+        _close_fd(master_fd)
+        _close_fd(slave_fd)
+        raise
+
+
 def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=None):
-    if cwd is None:
-        cwd = WORKDIR
-    stdin_mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
+    cwd = WORKDIR if cwd is None else cwd
+    stdin_mode = stdin_mode if stdin_mode in _STDIN_MODES else "none"
     with _running_lock:
-        state = _inputs.get(request_id)
-        if state is None:
-            state = _register_input_queue(request_id, stdin_mode)
+        state = _inputs.get(request_id) or _register_input_queue(request_id, stdin_mode)
         killed_before_spawn = state.killed
     if killed_before_spawn:
         _fail_queue_items(request_id, state, "process killed before start", remove=True)
         _send({"op": "exit", "id": request_id, "code": 137})
         return
 
-    master_fd = None
-    slave_fd = None
+    master_fd: int | None = None
     try:
         child_env = _build_child_env(owner, env)
-        popen_kwargs = {
-            "env": child_env,
-            "shell": False,
-            "cwd": cwd,
-            "start_new_session": True,
-            "close_fds": True,
-        }
         if stdin_mode == "pty":
-            import pty as _pty
-            master_fd, slave_fd = _pty.openpty()
-            status_r, status_w = os.pipe()
-            try:
-                process = subprocess.Popen(
-                    [sys.executable, "-I", "-S", "-c", _PTY_CHILD, str(status_w), str(slave_fd), command],
-                    env=child_env,
-                    shell=False,
-                    cwd=cwd,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=False,
-                    close_fds=True,
-                    pass_fds=(slave_fd, status_w),
-                )
-            except Exception:
-                for fd_close in (status_r, status_w):
-                    try:
-                        os.close(fd_close)
-                    except OSError:
-                        pass
-                raise
-            os.close(slave_fd)
-            slave_fd = None
-            os.close(status_w)
-            try:
-                status = os.read(status_r, 256)
-            except OSError:
-                status = b""
-            finally:
-                os.close(status_r)
-            if not status.startswith(b"O"):
-                detail = status[1:].decode("utf-8", "replace") if status.startswith(b"E") else "controlling tty setup failed"
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-                try:
-                    process.wait(timeout=1)
-                except Exception:  # noqa: BLE001
-                    pass
-                if master_fd is not None:
-                    try:
-                        os.close(master_fd)
-                    except OSError:
-                        pass
-                    master_fd = None
-                raise OSError(detail)
-        elif stdin_mode == "pipe":
-            process = subprocess.Popen(
-                ["/bin/sh", "-lc", command],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **popen_kwargs,
-            )
-            if process.stdin is not None:
-                _set_nonblocking(process.stdin.fileno())
-            if process.stdout is not None:
-                _set_nonblocking(process.stdout.fileno())
-            if process.stderr is not None:
-                _set_nonblocking(process.stderr.fileno())
+            process, master_fd = _spawn_pty(command, cwd, child_env)
         else:
             process = subprocess.Popen(
-                ["/bin/sh", "-lc", command],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                **popen_kwargs,
+                ["/bin/sh", "-lc", command], env=child_env, shell=False, cwd=cwd,
+                stdin=subprocess.PIPE if stdin_mode == "pipe" else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, close_fds=True,
             )
-            if process.stdout is not None:
-                _set_nonblocking(process.stdout.fileno())
-            if process.stderr is not None:
-                _set_nonblocking(process.stderr.fileno())
+            for stream in (process.stdin if stdin_mode == "pipe" else None, process.stdout, process.stderr):
+                if stream is not None:
+                    _set_nonblocking(stream.fileno())
     except Exception as exc:  # noqa: BLE001
-        if master_fd is not None:
-            try:
-                os.close(master_fd)
-            except OSError:
-                pass
-        if slave_fd is not None:
-            try:
-                os.close(slave_fd)
-            except OSError:
-                pass
+        _close_fd(master_fd)
         _fail_queue_items(request_id, state, f"spawn failed: {type(exc).__name__}", remove=True)
         _send({"op": "spawn_error", "id": request_id, "message": f"{type(exc).__name__}: {exc}"})
         return
@@ -384,8 +282,7 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
             _pty_masters[request_id] = master_fd
             _set_nonblocking(master_fd)
         state.attach_wake(wake_r, wake_w)
-        killed_now = state.killed
-        if killed_now:
+        if (killed_now := state.killed):
             _kill_group(process.pid)
     if killed_now:
         _fail_queue_items(request_id, state, "process killed before start")
@@ -397,54 +294,45 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
         selector.register(master_fd, selectors.EVENT_READ, "pty")
         open_read_fds.add(master_fd)
     else:
-        selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-        selector.register(process.stderr, selectors.EVENT_READ, "stderr")
-        open_read_fds.add(process.stdout)
-        open_read_fds.add(process.stderr)
+        for stream, tag in ((process.stdout, "stdout"), (process.stderr, "stderr")):
+            selector.register(stream, selectors.EVENT_READ, tag)
+            open_read_fds.add(stream)
 
-    stdin_closed = False
-    stdin_broken_error: str | None = None
-    write_watched = False
+    stdin_closed, stdin_broken_error, write_watched = False, None, False
 
     def set_write_watch(want: bool) -> None:
         nonlocal write_watched
         if want == write_watched:
             return
-        if stdin_mode == "pty":
-            if master_fd is not None and master_fd in open_read_fds:
-                events = (selectors.EVENT_READ | selectors.EVENT_WRITE) if want else selectors.EVENT_READ
-                try:
-                    selector.modify(master_fd, events, "pty")
-                except (KeyError, ValueError, OSError):
-                    want = False
-            else:
+        if stdin_mode == "pty" and master_fd is not None and master_fd in open_read_fds:
+            events = (selectors.EVENT_READ | selectors.EVENT_WRITE) if want else selectors.EVENT_READ
+            try:
+                selector.modify(master_fd, events, "pty")
+            except (KeyError, ValueError, OSError):
                 want = False
-        elif stdin_mode == "pipe":
-            if process.stdin is not None and not stdin_closed:
-                try:
-                    if want:
-                        selector.register(process.stdin.fileno(), selectors.EVENT_WRITE, "stdin_write")
-                    else:
-                        selector.unregister(process.stdin.fileno())
-                except (KeyError, ValueError, OSError):
-                    want = False
-            else:
+        elif stdin_mode == "pipe" and process.stdin is not None and not stdin_closed:
+            try:
+                if want:
+                    selector.register(process.stdin.fileno(), selectors.EVENT_WRITE, "stdin_write")
+                else:
+                    selector.unregister(process.stdin.fileno())
+            except (KeyError, ValueError, OSError):
                 want = False
         else:
             want = False
         write_watched = want
 
+    def _reject_active(write_id: str | None, unwritten: int, error: str, written: int) -> None:
+        with _running_lock:
+            state.queued_bytes = max(0, state.queued_bytes - unwritten)
+        _write_ack(request_id, write_id, ok=False, error=error, written=written)
+
     def drain_input() -> bool:
-        """Single stdin writer for this command. Returns True while blocked on EVENT_WRITE."""
         nonlocal stdin_closed, stdin_broken_error
         while True:
             with _running_lock:
-                if state.killed:
-                    killed = True
-                    item = None
-                else:
-                    killed = False
-                    item = state.items.popleft() if state.items else None
+                killed = state.killed
+                item = None if killed else (state.items.popleft() if state.items else None)
             if killed:
                 set_write_watch(False)
                 _fail_queue_items(request_id, state, "process killed")
@@ -465,27 +353,19 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
                 continue
             active_unwritten = len(payload)
             if stdin_broken_error is not None:
-                with _running_lock:
-                    state.queued_bytes = max(0, state.queued_bytes - active_unwritten)
-                _write_ack(request_id, write_id, ok=False, error=stdin_broken_error, written=already_written)
+                _reject_active(write_id, active_unwritten, stdin_broken_error, already_written)
                 continue
             if stdin_closed:
-                with _running_lock:
-                    state.queued_bytes = max(0, state.queued_bytes - active_unwritten)
-                _write_ack(request_id, write_id, ok=False, error="stdin already closed", written=already_written)
+                _reject_active(write_id, active_unwritten, "stdin already closed", already_written)
                 continue
             if stdin_mode == "pty" and master_fd is not None:
                 target_fd = master_fd
             elif kind == "write" and stdin_mode == "pipe" and process.stdin is not None:
                 target_fd = process.stdin.fileno()
             else:
-                with _running_lock:
-                    state.queued_bytes = max(0, state.queued_bytes - active_unwritten)
-                error = "interrupt requires pty" if kind == "interrupt" else "stdin not available"
-                _write_ack(request_id, write_id, ok=False, error=error, written=already_written)
+                _reject_active(write_id, active_unwritten, "interrupt requires pty" if kind == "interrupt" else "stdin not available", already_written)
                 continue
-            view = memoryview(payload)
-            blocked = False
+            view, blocked = memoryview(payload), False
             try:
                 while view:
                     try:
@@ -493,17 +373,12 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
                     except BlockingIOError:
                         remainder = view.tobytes()
                         with _running_lock:
-                            if state.killed:
-                                killed_during_write = True
+                            if (killed_during := state.killed):
                                 state.queued_bytes = max(0, state.queued_bytes - active_unwritten)
                             else:
-                                killed_during_write = False
-                                # A blocked normal write must not overtake pending Ctrl+C.
                                 state.requeue_partial((kind, write_id, remainder, already_written))
-                        if killed_during_write:
-                            _write_ack(
-                                request_id, write_id, ok=False, error="process killed", written=already_written,
-                            )
+                        if killed_during:
+                            _write_ack(request_id, write_id, ok=False, error="process killed", written=already_written)
                             set_write_watch(False)
                             _fail_queue_items(request_id, state, "process killed")
                             return False
@@ -517,27 +392,20 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
                         state.queued_bytes = max(0, state.queued_bytes - written)
                     view = view[written:]
             except OSError as exc:
-                with _running_lock:
-                    state.queued_bytes = max(0, state.queued_bytes - active_unwritten)
-                err = str(exc.strerror or exc)
-                stdin_broken_error = err
-                _write_ack(request_id, write_id, ok=False, error=err, written=already_written)
+                stdin_broken_error = str(exc.strerror or exc)
+                _reject_active(write_id, active_unwritten, stdin_broken_error, already_written)
                 continue
             if blocked:
                 return True
             _write_ack(request_id, write_id, ok=True, written=already_written)
 
-    # 后台子进程可能持续写管道；shell 退出后只排空一次固定窗口。
     drain_deadline = None
     try:
         while open_read_fds or process.poll() is None:
             exited = process.poll() is not None
-            if state.killed:
+            if state.killed or exited:
                 set_write_watch(False)
-                _fail_queue_items(request_id, state, "process killed")
-            elif exited:
-                set_write_watch(False)
-                _fail_queue_items(request_id, state, "process exited")
+                _fail_queue_items(request_id, state, "process killed" if state.killed else "process exited")
             else:
                 set_write_watch(drain_input())
             if exited and drain_deadline is None:
@@ -545,19 +413,12 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
             if drain_deadline is not None and time.monotonic() >= drain_deadline:
                 break
             wait = 0.1 if drain_deadline is None else max(0.0, min(0.05, drain_deadline - time.monotonic()))
-            events = selector.select(timeout=wait)
-            for key, mask in events:
+            for key, mask in selector.select(timeout=wait):
                 if key.data == "wake":
                     state.drain_wake()
-                    continue
-                if key.data == "stdin_write":
-                    continue
-                if mask & selectors.EVENT_READ:
+                elif key.data != "stdin_write" and (mask & selectors.EVENT_READ):
                     try:
-                        if key.data == "pty":
-                            chunk = os.read(key.fileobj, CHUNK_BYTES)
-                        else:
-                            chunk = key.fileobj.read1(CHUNK_BYTES)
+                        chunk = os.read(key.fileobj, CHUNK_BYTES) if key.data == "pty" else key.fileobj.read1(CHUNK_BYTES)
                     except BlockingIOError:
                         continue
                     except Exception:  # noqa: BLE001
@@ -578,66 +439,52 @@ def _run(request_id, command, *, cwd=None, owner=None, stdin_mode="none", env=No
     finally:
         set_write_watch(False)
         selector.close()
-        final_error = "process killed" if state.killed else "process exited"
-        _fail_queue_items(request_id, state, final_error, remove=True)
+        _fail_queue_items(request_id, state, "process killed" if state.killed else "process exited", remove=True)
         with _running_lock:
             state.close_wake()
             if stdin_mode == "pty":
-                master = _pty_masters.pop(request_id, None)
-                if master is not None:
+                _close_fd(_pty_masters.pop(request_id, None))
+            for table in (_running, _running_commands, _active_owners, _stdin_modes, _pty_masters):
+                table.pop(request_id, None)
+        if stdin_mode != "pty":
+            for stream in (process.stdout, process.stderr, None if stdin_closed else process.stdin):
+                if stream is not None:
                     try:
-                        os.close(master)
+                        stream.close()
                     except OSError:
                         pass
-            _running.pop(request_id, None)
-            _running_commands.pop(request_id, None)
-            _active_owners.pop(request_id, None)
-            _stdin_modes.pop(request_id, None)
-            _pty_masters.pop(request_id, None)
-        if stdin_mode != "pty":
-            if process.stdout is not None:
-                process.stdout.close()
-            if process.stderr is not None:
-                process.stderr.close()
-            if process.stdin is not None and not stdin_closed:
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass
     _send({"op": "exit", "id": request_id, "code": 128 - code if code < 0 else code})
 
 
 def _write(request_id, write_id, data_b64):
-    """Control thread only: validate and enqueue into the command's byte-bounded FIFO."""
     wid = "" if write_id is None else str(write_id)
     try:
         payload = base64.b64decode(data_b64)
     except Exception:  # noqa: BLE001
         _write_ack(request_id, wid, ok=False, error="invalid base64")
         return
-    reject_error = None
+    reject = None
     with _running_lock:
         state = _inputs.get(request_id)
         if state is None:
-            reject_error = "process not running"
+            reject = "process not running"
         elif state.closed_for_new:
-            reject_error = state.close_error
+            reject = state.close_error
         elif state.stdin_mode == "none":
-            reject_error = "stdin not available"
+            reject = "stdin not available"
         elif state.eof_enqueued:
-            reject_error = "stdin already closed"
+            reject = "stdin already closed"
         elif state.queued_bytes + len(payload) > MAX_INPUT_BYTES:
-            reject_error = "stdin input buffer full"
+            reject = "stdin input buffer full"
         else:
             state.items.append(("write", wid, payload, 0))
             state.queued_bytes += len(payload)
             state.wake()
-    if reject_error is not None:
-        _write_ack(request_id, wid, ok=False, error=reject_error)
+    if reject is not None:
+        _write_ack(request_id, wid, ok=False, error=reject)
 
 
 def _close_stdin(request_id):
-    """Control thread only: enqueue EOF strictly behind all prior writes."""
     with _running_lock:
         state = _inputs.get(request_id)
         if state is None or state.closed_for_new or state.stdin_mode != "pipe" or state.eof_enqueued:
@@ -649,56 +496,44 @@ def _close_stdin(request_id):
 
 def _resize(request_id, rows, cols):
     try:
-        r = max(1, min(65535, int(rows)))
-        c = max(1, min(65535, int(cols)))
+        r, c = max(1, min(65535, int(rows))), max(1, min(65535, int(cols)))
     except (TypeError, ValueError):
         return
     import struct
     import termios
     with _running_lock:
         master = _pty_masters.get(request_id)
-        mode = _stdin_modes.get(request_id, "none")
-        if mode != "pty" or master is None:
-            return
-        try:
-            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
-        except OSError:
-            pass
+        if _stdin_modes.get(request_id, "none") == "pty" and master is not None:
+            try:
+                fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", r, c, 0, 0))
+            except OSError:
+                pass
 
 
 def _interrupt(request_id, write_id):
-    """Enqueue PTY VINTR ahead of normal writes for the single stdin writer.
-
-    Does not call os.write on the control thread (preserves single-writer). ACK
-    reports whether ``\\x03`` was actually delivered; EAGAIN is retried via the
-    existing EVENT_WRITE path rather than dropped. Does not SIGKILL.
-    """
     wid = "" if write_id is None else str(write_id)
-    reject_error = None
+    reject = None
     with _running_lock:
         state = _inputs.get(request_id)
         if state is None:
-            reject_error = "process not running"
+            reject = "process not running"
         elif state.closed_for_new:
-            reject_error = state.close_error
+            reject = state.close_error
         elif state.stdin_mode != "pty":
-            reject_error = "interrupt requires pty"
+            reject = "interrupt requires pty"
         else:
-            # Always admit the 1-byte interrupt even when the normal buffer is full.
             state.items.appendleft(("interrupt", wid, b"\x03", 0))
             state.queued_bytes += 1
             state.wake()
-    if reject_error is not None:
-        _write_ack(request_id, wid, ok=False, error=reject_error)
+    if reject is not None:
+        _write_ack(request_id, wid, ok=False, error=reject)
 
 
 def _kill(request_id):
     with _running_lock:
-        state = _inputs.get(request_id)
-        process = _running.get(request_id)
+        state, process = _inputs.get(request_id), _running.get(request_id)
         if state is not None:
-            state.killed = True
-            state.closed_for_new = True
+            state.killed = state.closed_for_new = True
             state.close_error = "process killed"
             state.wake()
         if process is None:
@@ -709,15 +544,13 @@ def _kill(request_id):
 
 
 def _check_idle(request_id):
-    """Verify no active commands and no surviving child/orphan PIDs exist in /proc."""
     with _running_lock:
         if _running or _inputs:
             _send({"op": "idle_status", "id": request_id, "idle": False, "other_pids": max(len(_running), len(_inputs))})
             return
-        # No managed Popen exists; safely reap any direct dead zombies.
         while True:
             try:
-                pid, _status = os.waitpid(-1, os.WNOHANG)
+                pid, _ = os.waitpid(-1, os.WNOHANG)
                 if pid <= 0:
                     break
             except (ChildProcessError, OSError):
@@ -726,15 +559,9 @@ def _check_idle(request_id):
         try:
             entries = os.listdir("/proc")
         except OSError:
-            # Fail closed: cannot verify PID namespace is clean.
             _send({"op": "idle_status", "id": request_id, "idle": False, "other_pids": -1})
             return
-        other = 0
-        for name in entries:
-            if not name.isdigit():
-                continue
-            if int(name) not in baseline:
-                other += 1
+        other = sum(1 for name in entries if name.isdigit() and int(name) not in baseline)
         _send({"op": "idle_status", "id": request_id, "idle": other == 0, "other_pids": other})
 
 
@@ -746,7 +573,6 @@ def _shutdown():
 
 
 def _harden():
-    # 同 UID 的沙箱进程不得通过 /proc/<pid>/fd 打开 Worker 的控制管道。
     if sys.platform != "linux":
         return
     import ctypes
@@ -754,17 +580,15 @@ def _harden():
     prctl = libc.prctl
     prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
     prctl.restype = ctypes.c_int
-    if prctl(4, 0, 0, 0, 0) != 0:  # PR_SET_DUMPABLE = 4
-        if os.getppid() == 1:
-            os._exit(71)
+    if prctl(4, 0, 0, 0, 0) != 0 and os.getppid() == 1:  # PR_SET_DUMPABLE = 4
+        os._exit(71)
 
 
 def main():
     global _control_out, _baseline_pids
     my_pid = os.getpid()
     _baseline_pids = frozenset({my_pid, 1} if os.getppid() == 1 else {my_pid})
-    control_in = os.dup(0)
-    _control_out = os.dup(1)
+    control_in, _control_out = os.dup(0), os.dup(1)
     null = os.open(os.devnull, os.O_RDWR)
     os.dup2(null, 0)
     os.dup2(null, 1)
@@ -772,8 +596,7 @@ def main():
     _harden()
     signal.signal(signal.SIGPIPE, signal.SIG_DFL)
     reader = os.fdopen(control_in, "rb", buffering=0)
-    buf = bytearray()
-    pos = 0
+    buf, pos = bytearray(), 0
     _send({"op": "ready"})
     while True:
         try:
@@ -787,52 +610,36 @@ def main():
             pos = 0
         prev_len = len(buf)
         buf.extend(data)
-        while True:
-            nl = buf.find(b"\n", max(pos, prev_len))
-            if nl == -1:
-                break
+        while (nl := buf.find(b"\n", max(pos, prev_len))) != -1:
             line = bytes(buf[pos:nl])
-            pos = nl + 1
-            prev_len = pos
+            pos = prev_len = nl + 1
             try:
-                message = json.loads(line)
-                op = message["op"]
-                request_id = int(message["id"])
+                msg = json.loads(line)
+                op, req_id = msg["op"], int(msg["id"])
             except Exception:  # noqa: BLE001
                 sys.stderr.write("sandbox worker: malformed control message\n")
                 _shutdown()
             if op == "run":
-                stdin_mode = message.get("stdin_mode", "none")
-                _register_input_queue(request_id, stdin_mode)
+                mode = msg.get("stdin_mode", "none")
+                _register_input_queue(req_id, mode)
                 threading.Thread(
-                    target=_run,
-                    args=(request_id, str(message["command"])),
-                    kwargs={
-                        "owner": message.get("owner"),
-                        "stdin_mode": stdin_mode,
-                        "env": message.get("env"),
-                    },
-                    daemon=True,
+                    target=_run, args=(req_id, str(msg["command"])),
+                    kwargs={"owner": msg.get("owner"), "stdin_mode": mode, "env": msg.get("env")}, daemon=True,
                 ).start()
             elif op == "write":
-                _write(request_id, message.get("write_id"), message.get("data", ""))
+                _write(req_id, msg.get("write_id"), msg.get("data", ""))
             elif op == "close_stdin":
-                _close_stdin(request_id)
+                _close_stdin(req_id)
             elif op == "resize":
-                _resize(request_id, message.get("rows", 24), message.get("cols", 80))
+                _resize(req_id, msg.get("rows", 24), msg.get("cols", 80))
             elif op == "interrupt":
-                _interrupt(request_id, message.get("write_id"))
+                _interrupt(req_id, msg.get("write_id"))
             elif op == "kill":
-                _kill(request_id)
+                _kill(req_id)
             elif op == "check_idle":
-                _check_idle(request_id)
+                _check_idle(req_id)
             elif op in _EXTRA_OPS:
-                handler = _EXTRA_OPS[op]
-                threading.Thread(
-                    target=handler,
-                    args=(request_id, message),
-                    daemon=True,
-                ).start()
+                threading.Thread(target=_EXTRA_OPS[op], args=(req_id, msg), daemon=True).start()
         if pos == len(buf):
             buf.clear()
             pos = 0

@@ -7,7 +7,6 @@ import base64
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 import logging
-import os
 from pathlib import Path
 import posixpath
 import threading
@@ -52,7 +51,6 @@ from agent.ssh.transport import (
     build_remote_worker_bootstrap,
 )
 
-
 LOG = logging.getLogger(__name__)
 
 
@@ -66,21 +64,16 @@ class RemoteTelemetrySnapshot:
 
 
 class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
-    """Remote SSH backend sharing Worker JSON IPC for execute, files, telemetry, and Lain."""
+    """Remote SSH backend sharing Worker JSON IPC for execute, files, telemetry, and Companion."""
+
+    _READONLY_FS_ACTIONS = frozenset({"ls", "read", "read_bytes", "glob", "grep", "stat"})
 
     def __init__(
-        self,
-        profile: SSHHostProfile,
-        connection: SSHConnection,
-        *,
-        local_workspace: Path,
-        protected_local_paths: Sequence[Path] = (),
-        local_skills_dir: Path | None = None,
-        timeout_seconds: int | None = 120,
-        max_output_bytes: int = 100_000,
-        reconnect_callback: Callable[[], SSHConnection | None] | None = None,
-        worker_pool_override: SandboxPool | None = None,
-        bootstrap_bytes: bytes | None = None,
+        self, profile: SSHHostProfile, connection: SSHConnection, *,
+        local_workspace: Path, protected_local_paths: Sequence[Path] = (),
+        local_skills_dir: Path | None = None, timeout_seconds: int | None = 120,
+        max_output_bytes: int = 100_000, reconnect_callback: Callable[[], SSHConnection | None] | None = None,
+        worker_pool_override: SandboxPool | None = None, bootstrap_bytes: bytes | None = None,
     ) -> None:
         self.profile = profile
         self.connection = connection
@@ -96,14 +89,14 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         self.scope: SSHScope = profile.scope
         self.workspace_root: str = profile.remote_dir
         self.remote_info: dict[str, Any] = {}
-        self.disconnected: bool = False
-        self.disconnect_reason: str = ""
+        self.disconnected = False
+        self.disconnect_reason = ""
         self._id = f"ssh-{profile.alias}"
         self._bootstrap = bootstrap_bytes if bootstrap_bytes is not None else build_remote_worker_bootstrap()
         self._reconnect_callback = reconnect_callback
         self._reconnect_lock = threading.Lock()
         self._reconnect_attempted = False
-        self._restore_forwards_on_activate: bool = False
+        self._restore_forwards_on_activate = False
         self._saved_forwards_for_restore: dict[int, int] = {}
         self._telemetry_in_flight = threading.Lock()
         self._redaction_provider: Callable[[], Iterable[SecretRef]] | None = None
@@ -112,10 +105,10 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         self.pool = worker_pool_override or self._make_pool()
 
     def _make_pool(self, conn: SSHConnection | None = None) -> SandboxPool:
-        target_conn = conn or self.connection
+        target = conn or self.connection
         return SandboxPool(
-            lambda _network: target_conn.worker_launch_args(len(self._bootstrap)),
-            bootstrap_provider=lambda _network: self._bootstrap,
+            lambda _: target.worker_launch_args(len(self._bootstrap)),
+            bootstrap_provider=lambda _: self._bootstrap,
             id_prefix=f"ssh-{self.profile.alias}",
             start_timeout=20.0,
         )
@@ -128,37 +121,19 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
     def target_key(self) -> str:
         return f"ssh:{self.profile.alias}"
 
-    def set_secret_provider(
-        self,
-        sandbox_env_provider=None,
-        redaction_provider=None,
-        redaction_hold_hooks=None,
-    ) -> None:
-        # Never forward local sandbox secrets blindly onto a remote SSH host;
-        # keep redaction active so host & SSH credentials are still scrubbed from remote output.
-        del sandbox_env_provider
+    def set_secret_provider(self, sandbox_env_provider=None, redaction_provider=None, redaction_hold_hooks=None) -> None:
+        del sandbox_env_provider  # Never forward local sandbox secrets onto a remote SSH host.
         self._redaction_provider = redaction_provider
         self._redaction_hold_hooks = redaction_hold_hooks
 
     def initialize(self) -> dict[str, Any]:
-        """Start the remote Worker, resolve remote_dir, and probe remote OS/runtime details."""
         if not self._custom_pool and not self.connection.is_alive():
             self.mark_disconnected(self.connection.last_error or "SSH connection is not alive")
             raise SSHDisconnectedError(self._disconnected_error_text())
-        owner_prefix = f"{OWNER_VARIABLE}={OWNER}:"
         try:
-            reply = self.pool.run(
-                True,
-                lambda worker: worker.rpc(
-                    "init_remote",
-                    {
-                        "remote_dir": self.profile.remote_dir,
-                        "scope": self.scope,
-                        "owner_prefix": owner_prefix,
-                    },
-                    timeout=15.0,
-                ),
-            )
+            reply = self.pool.run(True, lambda w: w.rpc(
+                "init_remote", {"remote_dir": self.profile.remote_dir, "scope": self.scope, "owner_prefix": f"{OWNER_VARIABLE}={OWNER}:"}, timeout=15.0,
+            ))
         except (SandboxLostError, SandboxStartError) as exc:
             self.mark_disconnected(str(exc))
             raise SSHDisconnectedError(self._disconnected_error_text()) from exc
@@ -167,13 +142,10 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             raise SSHError(f"Remote SSH worker initialization timed out for {self.profile.alias}: {exc}") from exc
         if not reply.get("ok"):
             raise SSHError(reply.get("error") or "Failed to initialize remote SSH worker")
-        info = dict(reply.get("result") or {})
-        self.remote_info = info
-        self.workspace_root = str(info.get("workspace") or self.profile.remote_dir)
-        self.disconnected = False
-        self.disconnect_reason = ""
-        self._reconnect_attempted = False
-        return info
+        self.remote_info = dict(reply.get("result") or {})
+        self.workspace_root = str(self.remote_info.get("workspace") or self.profile.remote_dir)
+        self.disconnected, self.disconnect_reason, self._reconnect_attempted = False, "", False
+        return self.remote_info
 
     def set_scope(self, scope: SSHScope) -> SSHScope:
         validated = validate_scope(scope)
@@ -194,8 +166,14 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             "Run /ssh reconnect or /ssh disconnect (local execution is never used automatically)."
         )
 
+    @staticmethod
+    def _quiet(fn: Callable[[], Any]) -> None:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
+
     def _attempt_silent_reconnect(self) -> bool:
-        """Attempt at most one bounded silent reconnect per disconnect event."""
         if self._custom_pool or self._reconnect_callback is None:
             return False
         with self._reconnect_lock:
@@ -212,53 +190,29 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
                 return False
             if new_conn is None or not new_conn.is_alive():
                 if new_conn is not None:
-                    try:
-                        new_conn.close()
-                    except Exception:  # noqa: BLE001
-                        pass
+                    self._quiet(new_conn.close)
                 self.mark_disconnected("reconnect unavailable")
                 return False
-            old_conn = self.connection
-            old_pool = self.pool
-            new_pool = self._make_pool(new_conn)
-            self.connection = new_conn
-            self.pool = new_pool
-            try:
-                old_pool.shutdown("ssh reconnecting")
-            except Exception:  # noqa: BLE001
-                pass
-            try:
-                old_conn.close()
-            except Exception:  # noqa: BLE001
-                pass
+            old_conn, old_pool, new_pool = self.connection, self.pool, self._make_pool(new_conn)
+            self.connection, self.pool = new_conn, new_pool
+            self._quiet(lambda: old_pool.shutdown("ssh reconnecting"))
+            self._quiet(old_conn.close)
             try:
                 self.initialize()
             except BaseException as exc:
-                try:
-                    new_pool.shutdown("ssh reconnect init failed")
-                except Exception:  # noqa: BLE001
-                    pass
-                try:
-                    new_conn.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                self._quiet(lambda: new_pool.shutdown("ssh reconnect init failed"))
+                self._quiet(new_conn.close)
                 if saved_forwards:
-                    self._saved_forwards_for_restore = dict(saved_forwards)
-                    self._restore_forwards_on_activate = True
+                    self._saved_forwards_for_restore, self._restore_forwards_on_activate = dict(saved_forwards), True
                 self.mark_disconnected(str(exc))
                 if isinstance(exc, Exception):
                     return False
                 raise
-            for local_port, remote_port in saved_forwards.items():
+            for lp, rp in saved_forwards.items():
                 try:
-                    self.connection.forward_port(local_port, remote_port)
+                    self.connection.forward_port(lp, rp)
                 except Exception as exc:  # noqa: BLE001
-                    LOG.warning(
-                        "Failed to restore SSH forward 127.0.0.1:%s->remote:%s after silent reconnect: %s",
-                        local_port,
-                        remote_port,
-                        exc,
-                    )
+                    LOG.warning("Failed to restore SSH forward 127.0.0.1:%s->remote:%s after silent reconnect: %s", lp, rp, exc)
             return True
 
     def _ensure_connected(self, *, allow_reconnect: bool = True) -> None:
@@ -274,82 +228,55 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         raise SSHDisconnectedError(self._disconnected_error_text())
 
     def _rpc(
-        self,
-        op: str,
-        payload: dict[str, Any] | None = None,
-        *,
-        timeout: float = 15.0,
-        allow_reconnect: bool = True,
-        idempotent: bool = False,
+        self, op: str, payload: dict[str, Any] | None = None, *,
+        timeout: float = 15.0, allow_reconnect: bool = True, idempotent: bool = False,
     ) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=allow_reconnect)
-        action_label = f"{op}:{payload.get('action')}" if isinstance(payload, dict) and payload.get("action") else op
+        label = f"{op}:{payload.get('action')}" if isinstance(payload, dict) and payload.get("action") else op
         try:
-            return self.pool.run(True, lambda worker: worker.rpc(op, payload, timeout=timeout))
+            return self.pool.run(True, lambda w: w.rpc(op, payload, timeout=timeout))
         except TimeoutError as exc:
             if not idempotent:
                 raise TimeoutError(
-                    f"Error: SSH request '{action_label}' to {self.profile.alias} timed out after {timeout:g}s "
-                    "(remote outcome unknown; side-effecting operation was NOT automatically replayed). "
-                    "Verify remote state before retrying."
+                    f"Error: SSH request '{label}' to {self.profile.alias} timed out after {timeout:g}s "
+                    "(remote outcome unknown; side-effecting operation was NOT automatically replayed). Verify remote state before retrying."
                 ) from exc
             raise
         except (SandboxLostError, SandboxStartError, SSHDisconnectedError) as exc:
             self.mark_disconnected(str(exc))
             if idempotent and allow_reconnect and self._attempt_silent_reconnect():
                 try:
-                    return self.pool.run(True, lambda worker: worker.rpc(op, payload, timeout=timeout))
+                    return self.pool.run(True, lambda w: w.rpc(op, payload, timeout=timeout))
                 except (SandboxLostError, SandboxStartError) as retry_exc:
                     self.mark_disconnected(str(retry_exc))
                     raise SSHDisconnectedError(self._disconnected_error_text()) from retry_exc
             if not idempotent:
                 raise SSHDisconnectedError(
-                    f"Error: SSH connection to {self.profile.alias} dropped after sending '{action_label}' "
+                    f"Error: SSH connection to {self.profile.alias} dropped after sending '{label}' "
                     "(remote outcome unknown; side-effecting operation was NOT automatically replayed). "
                     "Verify remote state and run /ssh reconnect or /ssh disconnect."
                 ) from exc
             raise SSHDisconnectedError(self._disconnected_error_text()) from exc
 
-    # ---- Execute & InteractiveExecutionBackend ----
-
     def execute(
-        self,
-        command: str,
-        *,
-        timeout: int | None = None,
-        yield_time: float | None = None,
-        stdin_mode: str = "none",
+        self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none",
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
-            return LocalExecuteResponse(
-                "Error: Command must be a non-empty string.", 1, False, termination_reason="spawn_error",
-            )
+            return LocalExecuteResponse("Error: Command must be a non-empty string.", 1, False, termination_reason="spawn_error")
         try:
             self._ensure_connected(allow_reconnect=True)
         except SSHDisconnectedError as exc:
             return LocalExecuteResponse(str(exc), 125, False, termination_reason="sandbox_lost")
-
-        effective_timeout = _effective_timeout(timeout, self.timeout_seconds)
-        pool = self.pool
+        effective_timeout, pool = _effective_timeout(timeout, self.timeout_seconds), self.pool
         try:
-            response = pool.run(True, lambda worker: _run_in_sandbox(
-                pool,
-                worker,
-                command,
-                timeout=effective_timeout,
-                max_output_bytes=self.max_output_bytes,
-                workspace=self.local_workspace,
-                yield_time=yield_time,
-                stdin_mode=stdin_mode,
-                network=True,
-                sandbox_mode="remote-ssh",
-                sandbox_env_provider=None,
-                redaction_provider=self._redaction_provider,
-                redaction_hold_hooks=self._redaction_hold_hooks,
+            response = pool.run(True, lambda w: _run_in_sandbox(
+                pool, w, command, timeout=effective_timeout, max_output_bytes=self.max_output_bytes,
+                workspace=self.local_workspace, yield_time=yield_time, stdin_mode=stdin_mode, network=True,
+                sandbox_mode="remote-ssh", sandbox_env_provider=None,
+                redaction_provider=self._redaction_provider, redaction_hold_hooks=self._redaction_hold_hooks,
             ))
-            if getattr(response, "termination_reason", None) == "sandbox_lost":
-                if not self._custom_pool and not self.connection.is_alive():
-                    self.mark_disconnected("SSH connection dropped during execution")
+            if getattr(response, "termination_reason", None) == "sandbox_lost" and not self._custom_pool and not self.connection.is_alive():
+                self.mark_disconnected("SSH connection dropped during execution")
             return response
         except (SandboxStartError, SSHDisconnectedError) as exc:
             self.mark_disconnected(str(exc))
@@ -357,49 +284,28 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         except ValueError as exc:
             return LocalExecuteResponse(f"Error: {exc}", 1, False, termination_reason="spawn_error")
 
-    # ---- BackendProtocol File Tools ----
-
-    _READONLY_FS_ACTIONS = frozenset({"ls", "read", "read_bytes", "glob", "grep", "stat"})
-
     def _fs_call(self, action: str, payload: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
         try:
-            reply = self._rpc(
-                "fs",
-                {"action": action, **payload},
-                timeout=timeout,
-                idempotent=action in self._READONLY_FS_ACTIONS,
-            )
+            reply = self._rpc("fs", {"action": action, **payload}, timeout=timeout, idempotent=action in self._READONLY_FS_ACTIONS)
         except (SSHDisconnectedError, TimeoutError, SSHError) as exc:
             return {"error": str(exc)}
-        if not reply.get("ok"):
-            return {"error": reply.get("error") or f"Remote {action} failed"}
-        return dict(reply.get("result") or {})
+        return dict(reply.get("result") or {}) if reply.get("ok") else {"error": reply.get("error") or f"Remote {action} failed"}
 
     @staticmethod
     def _is_within_dir(target: str, root: str) -> bool:
-        """Match remote_ext._is_within_dir semantics, including root == '/'."""
-        root_norm = posixpath.normpath(root).rstrip("/") or "/"
-        target_norm = posixpath.normpath(target).rstrip("/") or "/"
-        if root_norm == "/":
-            return target_norm.startswith("/")
-        return target_norm == root_norm or target_norm.startswith(root_norm + "/")
+        r = posixpath.normpath(root).rstrip("/") or "/"
+        t = posixpath.normpath(target).rstrip("/") or "/"
+        return t.startswith("/") if r == "/" else (t == r or t.startswith(r + "/"))
 
     def is_workspace_mutation(self, file_path: str | None) -> bool:
-        """Check whether a remote mutation path stays inside remote_dir."""
-        if not isinstance(file_path, str) or not file_path.strip():
-            return False
-        raw = file_path.strip()
-        if "\x00" in raw or ".." in raw.split("/"):
+        if not isinstance(file_path, str) or not (raw := file_path.strip()) or "\x00" in raw or ".." in raw.split("/"):
             return False
         if raw == "~" or raw.startswith("~/"):
             remote_home = str(self.remote_info.get("home") or "").strip()
             if not remote_home.startswith("/"):
                 return False
-            expanded = remote_home if raw == "~" else posixpath.join(remote_home, raw[2:])
-            return self._is_within_dir(expanded, self.workspace_root)
-        if not raw.startswith("/"):
-            return True
-        return self._is_within_dir(raw, self.workspace_root)
+            return self._is_within_dir(remote_home if raw == "~" else posixpath.join(remote_home, raw[2:]), self.workspace_root)
+        return True if not raw.startswith("/") else self._is_within_dir(raw, self.workspace_root)
 
     def _local_skill_subpath(self, path: str | None) -> str | None:
         if self._skills_backend is None or not isinstance(path, str):
@@ -411,26 +317,19 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         return suffix if suffix.startswith("/") else f"/{suffix}"
 
     def ls(self, path: str) -> LsResult:
-        skill_sub = self._local_skill_subpath(path)
-        if skill_sub is not None and self._skills_backend is not None:
+        if (skill_sub := self._local_skill_subpath(path)) is not None and self._skills_backend is not None:
             result = self._skills_backend.ls(skill_sub)
-            if result.entries is not None:
-                prefixed: list[FileInfo] = []
-                for entry in result.entries:
-                    item = dict(entry)
-                    raw_p = str(item.get("path") or "")
-                    item["path"] = f"{SKILLS_ROOT}/{raw_p.lstrip('/')}" if raw_p else SKILLS_ROOT
-                    prefixed.append(cast(FileInfo, item))
-                return LsResult(entries=prefixed)
-            return result
+            if result.entries is None:
+                return result
+            return LsResult(entries=[
+                cast(FileInfo, {**entry, "path": f"{SKILLS_ROOT}/{raw_p.lstrip('/')}" if (raw_p := str(entry.get("path") or "")) else SKILLS_ROOT})
+                for entry in result.entries
+            ])
         res = self._fs_call("ls", {"path": path})
-        if res.get("error"):
-            return LsResult(error=str(res["error"]), entries=None)
-        return LsResult(entries=cast(list[FileInfo], list(res.get("entries") or [])))
+        return LsResult(error=str(res["error"]), entries=None) if res.get("error") else LsResult(entries=cast(list[FileInfo], list(res.get("entries") or [])))
 
     def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        skill_sub = self._local_skill_subpath(file_path)
-        if skill_sub is not None and self._skills_backend is not None:
+        if (skill_sub := self._local_skill_subpath(file_path)) is not None and self._skills_backend is not None:
             return self._skills_backend.read(skill_sub, offset=offset, limit=limit)
         res = self._fs_call("read", {"path": file_path, "offset": offset, "limit": limit})
         if res.get("error"):
@@ -439,69 +338,33 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         if res.get("no_lines_requested"):
             return ReadResult(file_data=file_data, no_lines_requested=True)
         return ReadResult(
-            file_data=file_data,
-            total_lines=res.get("total_lines"),
-            start_line=res.get("start_line"),
-            end_line=res.get("end_line"),
-            next_offset=res.get("next_offset"),
+            file_data=file_data, total_lines=res.get("total_lines"), start_line=res.get("start_line"),
+            end_line=res.get("end_line"), next_offset=res.get("next_offset"),
         )
 
     def write(self, file_path: str, content: str) -> WriteResult:
         res = self._fs_call("write", {"path": file_path, "content": content})
-        if res.get("error"):
-            return WriteResult(error=str(res["error"]))
-        return WriteResult(path=str(res.get("path") or file_path))
+        return WriteResult(error=str(res["error"])) if res.get("error") else WriteResult(path=str(res.get("path") or file_path))
 
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        res = self._fs_call(
-            "edit",
-            {
-                "path": file_path,
-                "old_string": old_string,
-                "new_string": new_string,
-                "replace_all": replace_all,
-            },
-        )
+    def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        res = self._fs_call("edit", {"path": file_path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all})
         if res.get("error"):
             return EditResult(error=str(res["error"]))
         occurrences = int(res.get("occurrences") or 0)
-        start_lines = tuple(int(n) for n in (res.get("start_lines") or ()))
-        if start_lines:
+        if (start_lines := tuple(int(n) for n in (res.get("start_lines") or ()))):
             record_edit_position(start_lines=start_lines, occurrences=occurrences)
         return EditResult(path=str(res.get("path") or file_path), occurrences=occurrences)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
-        res = self._fs_call(
-            "edit_batch",
-            {
-                "path": file_path,
-                "ops": [
-                    {
-                        "old_string": op.old_string,
-                        "new_string": op.new_string,
-                        "replace_all": bool(op.replace_all),
-                    }
-                    for op in ops
-                ],
-            },
-        )
+        res = self._fs_call("edit_batch", {
+            "path": file_path,
+            "ops": [{"old_string": o.old_string, "new_string": o.new_string, "replace_all": bool(o.replace_all)} for o in ops],
+        })
         if res.get("error"):
-            return BatchEditResult(
-                error=str(res["error"]),
-                failed_index=res.get("failed_index"),
-            )
+            return BatchEditResult(error=str(res["error"]), failed_index=res.get("failed_index"))
         outcomes = tuple(
-            EditOpOutcome(
-                occurrences=int(item.get("occurrences") or 0),
-                start_lines=tuple(int(n) for n in (item.get("start_lines") or ())),
-            )
-            for item in (res.get("outcomes") or ())
+            EditOpOutcome(occurrences=int(i.get("occurrences") or 0), start_lines=tuple(int(n) for n in (i.get("start_lines") or ())))
+            for i in (res.get("outcomes") or ())
         )
         return BatchEditResult(path=str(res.get("path") or file_path), outcomes=outcomes)
 
@@ -510,103 +373,80 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
 
     def delete(self, file_path: str) -> DeleteResult:
         res = self._fs_call("delete", {"path": file_path})
-        if res.get("error"):
-            return DeleteResult(error=str(res["error"]))
-        return DeleteResult(path=str(res.get("path") or file_path))
+        return DeleteResult(error=str(res["error"])) if res.get("error") else DeleteResult(path=str(res.get("path") or file_path))
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
         res = self._fs_call("glob", {"pattern": pattern, "path": path}, timeout=20.0)
         if res.get("error"):
             return GlobResult(error=str(res["error"]), matches=None)
-        return GlobResult(
-            matches=cast(list[FileInfo], list(res.get("matches") or [])),
-            truncated=bool(res.get("truncated")),
-            truncation_reason=res.get("truncation_reason"),
-        )
+        return GlobResult(matches=cast(list[FileInfo], list(res.get("matches") or [])), truncated=bool(res.get("truncated")), truncation_reason=res.get("truncation_reason"))
 
-    def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,
-        *,
-        max_count: int | None = None,
-    ) -> GrepResult:
-        res = self._fs_call(
-            "grep",
-            {"pattern": pattern, "path": path, "glob": glob, "max_count": max_count},
-            timeout=20.0,
-        )
+    def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None) -> GrepResult:
+        res = self._fs_call("grep", {"pattern": pattern, "path": path, "glob": glob, "max_count": max_count}, timeout=20.0)
         if res.get("error"):
             return GrepResult(error=str(res["error"]), matches=None)
-        return GrepResult(
-            matches=cast(list[GrepMatch], list(res.get("matches") or [])),
-            truncated=bool(res.get("truncated")),
-        )
+        return GrepResult(matches=cast(list[GrepMatch], list(res.get("matches") or [])), truncated=bool(res.get("truncated")))
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
-        responses: list[FileUploadResponse] = []
+        out: list[FileUploadResponse] = []
         for path, content in files:
             try:
                 text = content.decode("utf-8")
             except UnicodeDecodeError:
-                responses.append(FileUploadResponse(path=path, error="binary content requires ssh_upload"))
+                out.append(FileUploadResponse(path=path, error="binary content requires ssh_upload"))
                 continue
-            res = self.write(path, text)
-            responses.append(FileUploadResponse(path=path, error=res.error))
-        return responses
+            out.append(FileUploadResponse(path=path, error=self.write(path, text).error))
+        return out
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
-        responses: list[FileDownloadResponse] = []
+        out: list[FileDownloadResponse] = []
         for path in paths:
             res = self._fs_call("read_bytes", {"path": path}, timeout=20.0)
             if res.get("error") or not isinstance(res.get("content_b64"), str):
-                responses.append(FileDownloadResponse(path=path, content=None, error=res.get("error") or "file_not_found"))
+                out.append(FileDownloadResponse(path=path, content=None, error=res.get("error") or "file_not_found"))
                 continue
             try:
-                raw_bytes = base64.b64decode(res["content_b64"].encode("ascii"))
+                raw = base64.b64decode(res["content_b64"].encode("ascii"))
             except (ValueError, UnicodeEncodeError):
-                responses.append(FileDownloadResponse(path=path, content=None, error="invalid binary payload"))
+                out.append(FileDownloadResponse(path=path, content=None, error="invalid binary payload"))
                 continue
-            responses.append(FileDownloadResponse(path=path, content=raw_bytes))
-        return responses
-
-    # ---- Controlled Local <-> Remote SFTP Transfer ----
+            out.append(FileDownloadResponse(path=path, content=raw))
+        return out
 
     def _validate_local_transfer_path(self, raw_local: str, *, for_write: bool) -> Path:
         text = str(raw_local or "").strip()
-        if not text or "\x00" in text or "\n" in text or "\r" in text:
+        if not text or any(c in text for c in ("\x00", "\n", "\r")):
             raise ValueError("Invalid local path")
-        candidate = Path(text).expanduser()
-        if not candidate.is_absolute():
-            candidate = self.local_workspace / candidate
-        resolved = candidate.resolve()
+        cand = Path(text).expanduser()
+        if not cand.is_absolute():
+            cand = self.local_workspace / cand
+        resolved = cand.resolve()
         for protected in self.protected_local_paths:
             if resolved == protected or resolved.is_relative_to(protected):
                 raise PermissionError(f"Permission denied: local path is protected ({protected})")
         if resolved != self.local_workspace and not resolved.is_relative_to(self.local_workspace):
             raise PermissionError(f"Permission denied: local transfer path must stay under {self.local_workspace}")
-        if for_write and candidate.is_symlink():
-            raise PermissionError(f"Refusing to overwrite local symlink: {candidate}")
+        if for_write and cand.is_symlink():
+            raise PermissionError(f"Refusing to overwrite local symlink: {cand}")
         return resolved
 
     @staticmethod
     def _validate_remote_path_syntax(raw_remote: str) -> str:
         text = str(raw_remote or "").strip()
-        if not text or "\x00" in text or "\n" in text or "\r" in text:
+        if not text or any(c in text for c in ("\x00", "\n", "\r")):
             raise ValueError("Invalid remote path")
         return text
 
     @staticmethod
     def _raise_remote_fs_error(error_text: str) -> None:
-        lower = error_text.lower()
-        if "permission denied" in lower or "refusing to" in lower or "escaped target" in lower:
+        low = error_text.lower()
+        if any(t in low for t in ("permission denied", "refusing to", "escaped target")):
             raise PermissionError(error_text)
-        if "is a directory" in lower:
+        if "is a directory" in low:
             raise IsADirectoryError(error_text)
-        if "not found" in lower:
+        if "not found" in low:
             raise FileNotFoundError(error_text)
-        if "disconnected" in lower or "dropped after sending" in lower:
+        if "disconnected" in low or "dropped after sending" in low:
             raise SSHDisconnectedError(error_text)
         raise SSHError(error_text)
 
@@ -617,8 +457,7 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         prep = self._fs_call("prepare_upload", {"path": raw_remote})
         if prep.get("error"):
             self._raise_remote_fs_error(str(prep["error"]))
-        target_remote = str(prep.get("path") or raw_remote)
-        temp_remote = str(prep.get("temp_path") or "")
+        target_remote, temp_remote = str(prep.get("path") or raw_remote), str(prep.get("temp_path") or "")
         if not temp_remote:
             raise SSHError("Remote worker failed to allocate staged upload path")
         try:
@@ -626,113 +465,69 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             commit = self._fs_call("commit_upload", {"path": target_remote, "temp_path": temp_remote})
             if commit.get("error"):
                 self._raise_remote_fs_error(str(commit["error"]))
-            final_remote = str(commit.get("path") or target_remote)
-            return {"local_path": str(resolved_local), "remote_path": final_remote, "bytes": size}
+            return {"local_path": str(resolved_local), "remote_path": str(commit.get("path") or target_remote), "bytes": size}
         except BaseException:
-            try:
-                if not self.disconnected:
-                    self._fs_call("abort_upload", {"temp_path": temp_remote}, timeout=5.0)
-            except Exception:  # noqa: BLE001
-                pass
+            if not self.disconnected:
+                self._quiet(lambda: self._fs_call("abort_upload", {"temp_path": temp_remote}, timeout=5.0))
             raise
 
     def download_remote_file(self, remote_path: str, local_path: str, *, max_bytes: int = MAX_TRANSFER_BYTES) -> dict[str, Any]:
         self._ensure_connected(allow_reconnect=True)
         raw_remote = self._validate_remote_path_syntax(remote_path)
         resolved_local = self._validate_local_transfer_path(local_path, for_write=True)
-        stat_res = self._fs_call("stat", {"path": raw_remote})
-        if stat_res.get("error"):
-            self._raise_remote_fs_error(str(stat_res["error"]))
-        canonical_remote = str(stat_res.get("path") or raw_remote)
-        if stat_res.get("is_dir"):
-            raise IsADirectoryError(f"Remote path is a directory: {canonical_remote}")
-        if int(stat_res.get("size") or 0) > max_bytes:
-            raise ValueError(f"Remote file exceeds transfer limit ({stat_res['size']} > {max_bytes} bytes)")
-        size = self.connection.download_file(canonical_remote, resolved_local, max_bytes=max_bytes)
-        return {"remote_path": canonical_remote, "local_path": str(resolved_local), "bytes": size}
-
-    # ---- Companion Telemetry, Git & Talk To Companion ----
+        st = self._fs_call("stat", {"path": raw_remote})
+        if st.get("error"):
+            self._raise_remote_fs_error(str(st["error"]))
+        canonical = str(st.get("path") or raw_remote)
+        if st.get("is_dir"):
+            raise IsADirectoryError(f"Remote path is a directory: {canonical}")
+        if int(st.get("size") or 0) > max_bytes:
+            raise ValueError(f"Remote file exceeds transfer limit ({st['size']} > {max_bytes} bytes)")
+        size = self.connection.download_file(canonical, resolved_local, max_bytes=max_bytes)
+        return {"remote_path": canonical, "local_path": str(resolved_local), "bytes": size}
 
     def _service_from_dict(self, row: dict[str, Any], forwards_by_remote: dict[int, tuple[int, ...]]) -> Service:
         ports = tuple(int(p) for p in (row.get("ports") or ()))
-        fwd_pairs: list[tuple[int, int]] = []
-        for rport in ports:
-            for lport in forwards_by_remote.get(rport, ()):
-                fwd_pairs.append((lport, rport))
-        host_pid = int(row.get("host_pid") or 0)
-        started = str(row.get("started") or "0")
-        root_pid = int(row.get("root_pid") or host_pid)
-        root_started = str(row.get("root_started") or started)
-        external = bool(row.get("external"))
-        key_prefix = f"{self.target_key}:ext" if external else self.target_key
+        fwds = tuple((lp, rp) for rp in ports for lp in forwards_by_remote.get(rp, ()))
+        hpid, started = int(row.get("host_pid") or 0), str(row.get("started") or "0")
+        rpid, rstarted, ext = int(row.get("root_pid") or hpid), str(row.get("root_started") or started), bool(row.get("external"))
+        opt = lambda k, fn: fn(row[k]) if row.get(k) is not None else None
         return Service(
-            host_pid=host_pid,
-            started=started,
-            pid=int(row.get("pid") or host_pid),
-            name=str(row.get("name") or "process"),
-            sandbox=False,
-            ports=ports,
-            target=self.target_key,
-            forwarded_ports=tuple(fwd_pairs),
-            proc_count=max(1, int(row.get("proc_count") or 1)),
-            cpu_pct=float(row["cpu_pct"]) if row.get("cpu_pct") is not None else None,
-            ram_bytes=int(row["ram_bytes"]) if row.get("ram_bytes") is not None else None,
-            ram_pct=float(row["ram_pct"]) if row.get("ram_pct") is not None else None,
-            gpu_pct=int(row["gpu_pct"]) if row.get("gpu_pct") is not None else None,
-            vram_bytes=int(row["vram_bytes"]) if row.get("vram_bytes") is not None else None,
-            vram_total_bytes=int(row["vram_total_bytes"]) if row.get("vram_total_bytes") is not None else None,
-            io_read_bps=float(row["io_read_bps"]) if row.get("io_read_bps") is not None else None,
-            io_write_bps=float(row["io_write_bps"]) if row.get("io_write_bps") is not None else None,
-            io_read_total=int(row["io_read_total"]) if row.get("io_read_total") is not None else None,
-            io_write_total=int(row["io_write_total"]) if row.get("io_write_total") is not None else None,
-            external=external,
-            watch_key=f"{key_prefix}:{root_pid}:{root_started}",
+            host_pid=hpid, started=started, pid=int(row.get("pid") or hpid), name=str(row.get("name") or "process"),
+            sandbox=False, ports=ports, target=self.target_key, forwarded_ports=fwds, proc_count=max(1, int(row.get("proc_count") or 1)),
+            cpu_pct=opt("cpu_pct", float), ram_bytes=opt("ram_bytes", int), ram_pct=opt("ram_pct", float),
+            gpu_pct=opt("gpu_pct", int), vram_bytes=opt("vram_bytes", int), vram_total_bytes=opt("vram_total_bytes", int),
+            io_read_bps=opt("io_read_bps", float), io_write_bps=opt("io_write_bps", float),
+            io_read_total=opt("io_read_total", int), io_write_total=opt("io_write_total", int),
+            external=ext, watch_key=f"{f'{self.target_key}:ext' if ext else self.target_key}:{rpid}:{rstarted}",
         )
 
     def _forwards_by_remote_port(self) -> dict[int, tuple[int, ...]]:
         mapping: dict[int, list[int]] = {}
-        for local_port, remote_port in self.connection.list_forwards().items():
-            mapping.setdefault(remote_port, []).append(local_port)
-        return {rport: tuple(sorted(lports)) for rport, lports in mapping.items()}
+        for lp, rp in self.connection.list_forwards().items():
+            mapping.setdefault(rp, []).append(lp)
+        return {rp: tuple(sorted(lps)) for rp, lps in mapping.items()}
 
-    def sample_telemetry(
-        self,
-        *,
-        watches: Sequence[str] = (),
-        timeout: float = 1.5,
-    ) -> RemoteTelemetrySnapshot:
-        """Non-blocking single-in-flight remote resource + service sample for Companion."""
+    def sample_telemetry(self, *, watches: Sequence[str] = (), timeout: float = 1.5) -> RemoteTelemetrySnapshot:
+        empty = (None, None, None, None)
         if self.disconnected or (not self._custom_pool and not self.connection.is_alive()):
             self.mark_disconnected(self.disconnect_reason or "connection lost")
-            return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=False)
+            return RemoteTelemetrySnapshot(empty, None, (), connected=False)
         if not self._telemetry_in_flight.acquire(blocking=False):
-            return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=True, busy=True)
+            return RemoteTelemetrySnapshot(empty, None, (), connected=True, busy=True)
         try:
-            payload = {"watches": list(watches)} if watches else {}
-            reply = self._rpc("telemetry", payload, timeout=timeout, allow_reconnect=False, idempotent=True)
+            reply = self._rpc("telemetry", {"watches": list(watches)} if watches else {}, timeout=timeout, allow_reconnect=False, idempotent=True)
             if not reply.get("ok"):
-                return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=not self.disconnected)
+                return RemoteTelemetrySnapshot(empty, None, (), connected=not self.disconnected)
             data = dict(reply.get("result") or {})
             if data.get("busy"):
-                return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=True, busy=True)
-            raw_metrics = list(data.get("metrics") or [None, None, None, None])
-            while len(raw_metrics) < 4:
-                raw_metrics.append(None)
-            metrics = (raw_metrics[0], raw_metrics[1], raw_metrics[2], raw_metrics[3])
+                return RemoteTelemetrySnapshot(empty, None, (), connected=True, busy=True)
+            raw_m = (list(data.get("metrics") or []) + [None, None, None, None])[:4]
             fwd_map = self._forwards_by_remote_port()
-            rows = tuple(
-                self._service_from_dict(item, fwd_map)
-                for item in (data.get("services") or ())
-                if isinstance(item, dict)
-            )
-            return RemoteTelemetrySnapshot(
-                metrics=metrics,
-                disk_bytes=data.get("disk_bytes"),
-                services=rows,
-                connected=True,
-            )
+            rows = tuple(self._service_from_dict(it, fwd_map) for it in (data.get("services") or ()) if isinstance(it, dict))
+            return RemoteTelemetrySnapshot((raw_m[0], raw_m[1], raw_m[2], raw_m[3]), data.get("disk_bytes"), rows, connected=True)
         except (SSHDisconnectedError, TimeoutError, SSHError):
-            return RemoteTelemetrySnapshot((None, None, None, None), None, (), connected=not self.disconnected)
+            return RemoteTelemetrySnapshot(empty, None, (), connected=not self.disconnected)
         finally:
             self._telemetry_in_flight.release()
 
@@ -761,105 +556,57 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         if not reply.get("ok"):
             return GitSummary(error="git error")
         data = dict(reply.get("result") or {})
-        code = int(data.get("returncode") or 0)
-        stdout = str(data.get("stdout") or "")
-        stderr = str(data.get("stderr") or "")
+        code, stdout, stderr = int(data.get("returncode") or 0), str(data.get("stdout") or ""), str(data.get("stderr") or "")
         if code == 0:
             return parse_status(stdout)
         if "not a git repository" in stderr.lower():
             return GitSummary()
-        if code == 124:
-            return GitSummary(error="git timeout")
-        if code == 127:
-            return GitSummary(error="git unavailable")
-        return GitSummary(error="git error")
+        return GitSummary(error="git timeout" if code == 124 else ("git unavailable" if code == 127 else "git error"))
+
+    def _repo_query(self, payload: dict[str, Any], *, fail_msg: str, default_text: str, secrets: Sequence[SecretRef], timeout: float) -> str:
+        try:
+            reply = self._rpc("repo_query", payload, timeout=timeout, allow_reconnect=False, idempotent=True)
+            if not reply.get("ok"):
+                return fail_msg
+            text = str((reply.get("result") or {}).get("text") or default_text)
+            return redact_diagnostic_text(text, secrets) if secrets else text
+        except (SSHDisconnectedError, TimeoutError, SSHError):
+            return "Remote SSH host unavailable."
 
     def remote_repository_read(
-        self,
-        path: str,
-        start: int = 1,
-        limit: int = 50,
-        *,
-        secrets: Sequence[SecretRef] = (),
-        timeout: float = 4.0,
+        self, path: str, start: int = 1, limit: int = 50, *, secrets: Sequence[SecretRef] = (), timeout: float = 4.0,
     ) -> str:
-        try:
-            reply = self._rpc(
-                "repo_query",
-                {"kind": "read", "path": path, "start": start, "limit": limit},
-                timeout=timeout,
-                allow_reconnect=False,
-                idempotent=True,
-            )
-            if not reply.get("ok"):
-                return "File unavailable."
-            text = str((reply.get("result") or {}).get("text") or "File unavailable.")
-            return redact_diagnostic_text(text, secrets) if secrets else text
-        except (SSHDisconnectedError, TimeoutError, SSHError):
-            return "Remote SSH host unavailable."
+        return self._repo_query(
+            {"kind": "read", "path": path, "start": start, "limit": limit},
+            fail_msg="File unavailable.", default_text="File unavailable.", secrets=secrets, timeout=timeout,
+        )
 
     def remote_repository_search(
-        self,
-        term: str,
-        *,
-        directory: str = "",
-        paths_only: bool = False,
-        secrets: Sequence[SecretRef] = (),
-        timeout: float = 4.0,
+        self, term: str, *, directory: str = "", paths_only: bool = False, secrets: Sequence[SecretRef] = (), timeout: float = 4.0,
     ) -> str:
-        try:
-            reply = self._rpc(
-                "repo_query",
-                {"kind": "search", "term": term, "directory": directory, "paths_only": paths_only},
-                timeout=timeout,
-                allow_reconnect=False,
-                idempotent=True,
-            )
-            if not reply.get("ok"):
-                return "Remote source search unavailable."
-            text = str((reply.get("result") or {}).get("text") or "No match in the inspected source.")
-            return redact_diagnostic_text(text, secrets) if secrets else text
-        except (SSHDisconnectedError, TimeoutError, SSHError):
-            return "Remote SSH host unavailable."
+        return self._repo_query(
+            {"kind": "search", "term": term, "directory": directory, "paths_only": paths_only},
+            fail_msg="Remote source search unavailable.", default_text="No match in the inspected source.", secrets=secrets, timeout=timeout,
+        )
 
     def target_header(self) -> tuple[str, str]:
-        """Return (runtime_label, distribution_label) for the Companion header."""
-        state = "DISCONNECTED" if self.disconnected else self.profile.alias
         distro = str(self.remote_info.get("distribution") or self.remote_info.get("os_name") or "").strip()
-        if self.disconnected:
-            return f"SSH·{self.profile.alias} [OFFLINE]", distro
-        return f"SSH·{state}", distro
+        return (f"SSH·{self.profile.alias} [OFFLINE]" if self.disconnected else f"SSH·{self.profile.alias}"), distro
 
     def environment_snapshot(self, permission: PermissionMode) -> EnvironmentSnapshot:
-        """Build an honest EnvironmentSnapshot for the remote SSH host (no bwrap)."""
         info = self.remote_info
-        forwards = self.connection.list_forwards()
-        fwd_summary = (
-            ",".join(f"127.0.0.1:{lp}->remote:{rp}" for lp, rp in forwards.items())
-            if forwards else "none"
-        )
+        fwds = self.connection.list_forwards()
+        fwd_summary = ",".join(f"127.0.0.1:{lp}->remote:{rp}" for lp, rp in fwds.items()) if fwds else "none"
         return EnvironmentSnapshot(
-            os_name=str(info.get("os_name") or "unknown"),
-            kernel=str(info.get("kernel") or "unknown"),
+            os_name=str(info.get("os_name") or "unknown"), kernel=str(info.get("kernel") or "unknown"),
             runtime=f"SSH ({self.profile.alias}, {self.profile.display_target()})",
-            architecture=str(info.get("arch") or "unknown"),
-            user=str(info.get("user") or self.profile.user or "unknown"),
-            uid=str(info.get("uid") or "unknown"),
-            gid=str(info.get("gid") or "unknown"),
-            root=str(info.get("root") or "unknown"),
-            workspace=self.workspace_root,
-            git_repository=str(info.get("git_repository") or "unknown"),
-            sandbox_mode=f"remote-ssh ({self.scope}, no local bwrap sandbox)",
-            home=str(info.get("home") or "unknown"),
-            home_storage="remote-host",
-            tmp=str(info.get("tmp") or "/tmp"),
-            fs_system="remote-host-permissions",
-            extra_mounts=f"forwards={fwd_summary}",
-            agent_config="local-host-only",
-            agent_install="",
-            shell=str(info.get("shell") or "/bin/sh"),
-            permission=permission.value,
-            network="remote-host-network",
+            architecture=str(info.get("arch") or "unknown"), user=str(info.get("user") or self.profile.user or "unknown"),
+            uid=str(info.get("uid") or "unknown"), gid=str(info.get("gid") or "unknown"), root=str(info.get("root") or "unknown"),
+            workspace=self.workspace_root, git_repository=str(info.get("git_repository") or "unknown"),
+            sandbox_mode=f"remote-ssh ({self.scope}, no local bwrap sandbox)", home=str(info.get("home") or "unknown"),
+            home_storage="remote-host", tmp=str(info.get("tmp") or "/tmp"), fs_system="remote-host-permissions",
+            extra_mounts=f"forwards={fwd_summary}", agent_config="local-host-only", agent_install="",
+            shell=str(info.get("shell") or "/bin/sh"), permission=permission.value, network="remote-host-network",
         )
 
     def close(self, *, stop_services: bool = False) -> dict[str, Any]:
@@ -868,12 +615,8 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             stopped = self.stop_remote_services()
             result["stopped_services"] = list(stopped.get("stopped") or [])
             result["remaining_services"] = list(stopped.get("remaining") or [])
-        try:
-            self.pool.shutdown("ssh disconnected")
-        except Exception:  # noqa: BLE001
-            pass
+        self._quiet(lambda: self.pool.shutdown("ssh disconnected"))
         if not self._custom_pool:
             self.connection.close()
-        self.disconnected = True
-        self.disconnect_reason = "disconnected"
+        self.disconnected, self.disconnect_reason = True, "disconnected"
         return result

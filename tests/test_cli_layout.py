@@ -1539,10 +1539,13 @@ def test_process_stdin_sync_and_async_share_result_handling(monkeypatch) -> None
     with create_pipe_input() as pipe:
         app = CliApplication(runner, input=pipe, output=DummyOutput())
         handled: list[tuple[str, str]] = []
-        monkeypatch.setattr(
-            app.process_stdin, "_handle_stdin_error",
-            lambda exec_id, exc: handled.append((exec_id, str(exc))) or False,
-        )
+        orig_finish = app.process_stdin._finish_send
+
+        def spy_finish(exec_id, mode, chars, action, error):
+            handled.append((exec_id, str(error)))
+            return orig_finish(exec_id, mode, chars, action, error)
+
+        monkeypatch.setattr(app.process_stdin, "_finish_send", spy_finish)
 
         def fail(*_args, **_kwargs):
             raise OSError("ack failed")

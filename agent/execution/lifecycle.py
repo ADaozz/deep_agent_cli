@@ -1,10 +1,4 @@
-"""Unified command lifecycle for sync execute and yielded write_stdin polls.
-
-Only the background pump consumes ``RemoteCommand`` events. Tools wait on
-session state and take unread snapshots. ``CommandSession`` is the single
-authority for terminal state; both ``ToolMessage`` and ``RunEvent`` derive from
-it.
-"""
+"""Unified command lifecycle for sync execute and yielded write_stdin polls."""
 
 from __future__ import annotations
 
@@ -13,8 +7,6 @@ import logging
 import threading
 import time
 from typing import Any, Callable, Literal
-
-LOG = logging.getLogger(__name__)
 
 from agent.execution.ownership import execution_thread_id
 from agent.execution.pool import RemoteCommand, SandboxPool
@@ -25,15 +17,10 @@ from agent.execution.process import (
     execution_metadata_dict,
     format_terminal_output,
 )
-from agent.runtime.cancellation import (
-    ToolCancelContext,
-    ToolOutputEmitter,
-    emit_output_with,
-)
+from agent.runtime.cancellation import ToolCancelContext, ToolOutputEmitter, emit_output_with
 
-
+LOG = logging.getLogger(__name__)
 StdinAction = Literal["write", "close", "cancel"]
-
 DEFAULT_MAX_TERMINAL_RECORDS = 64
 DEFAULT_TERMINAL_TTL_SECONDS = 300.0
 
@@ -112,11 +99,15 @@ class CommandSession:
     def owns(self, thread_id: str) -> bool:
         return self.thread_id == thread_id
 
-    def detach_cancel_context(self) -> None:
-        """Unbind the launching ToolCancelContext (e.g. after execute yields)."""
+    def _active_handle(self) -> RemoteCommand:
         with self._cv:
-            ctx = self.cancel_context
-            self.cancel_context = None
+            if self._done or self.handle is None:
+                raise ValueError("execution has already finished")
+            return self.handle
+
+    def detach_cancel_context(self) -> None:
+        with self._cv:
+            ctx, self.cancel_context = self.cancel_context, None
         if ctx is not None:
             ctx.clear_process(self)
 
@@ -125,9 +116,7 @@ class CommandSession:
             self._registry = registry
         if self._pump is not None:
             return
-        self._pump = threading.Thread(
-            target=self._pump_loop, name=f"exec-pump-{self.execution_id}", daemon=True,
-        )
+        self._pump = threading.Thread(target=self._pump_loop, name=f"exec-pump-{self.execution_id}", daemon=True)
         self._pump.start()
 
     def _pump_loop(self) -> None:
@@ -146,10 +135,8 @@ class CommandSession:
             if not confirmed:
                 self._terminate_unconfirmed_process()
         finally:
-            sandbox = None
             with self._cv:
-                if self.handle is not None:
-                    sandbox = self.handle.sandbox
+                sandbox = self.handle.sandbox if self.handle is not None else None
             try:
                 self._release_resources()
             finally:
@@ -168,11 +155,9 @@ class CommandSession:
             if self._hold_released:
                 return
             self._hold_released = True
-            callback = self.on_release_redaction_hold
-            self.on_release_redaction_hold = None
+            callback, self.on_release_redaction_hold = self.on_release_redaction_hold, None
             defer = bool(self.has_injected_secrets and sandbox is not None and callable(callback))
         if defer:
-            # Fail closed: never invoke callback() immediately on defer error while orphans may survive.
             try:
                 sandbox.defer_redaction_release(callback)
             except Exception:  # noqa: BLE001
@@ -190,7 +175,6 @@ class CommandSession:
                 pass
 
     def _terminate_unconfirmed_process(self) -> None:
-        """Kill and confirm termination before releasing handle when pump fails mid-run."""
         with self._cv:
             handle = self.handle
             if handle is None or self._terminal_confirmed:
@@ -202,56 +186,40 @@ class CommandSession:
             handle.kill()
         except Exception:  # noqa: BLE001
             pass
-        confirmed = False
-        lost_reason: str | None = None
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+        confirmed, lost_reason = False, None
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
                 event = handle.next_event(min(0.1, remaining))
             except Exception:  # noqa: BLE001
                 break
-            if event is None:
+            if event is None or event[0] in {"out", "err"}:
                 continue
-            kind, payload = event
-            if kind in {"out", "err"}:
-                continue
-            if kind in {"exit", "spawn_error"}:
+            if event[0] in {"exit", "spawn_error"}:
                 confirmed = True
-                break
-            lost_reason = str(payload or "sandbox worker lost after pump failure")
+            else:
+                lost_reason = str(event[1] or "sandbox worker lost after pump failure")
             break
         if confirmed:
             with self._cv:
                 self._terminal_confirmed = True
             return
-        reason = lost_reason or "sandbox worker did not confirm a command kill"
         try:
-            self.pool.discard(handle.sandbox, reason)
+            self.pool.discard(handle.sandbox, lost_reason or "sandbox worker did not confirm a command kill")
         finally:
             with self._cv:
                 self._terminal_confirmed = True
 
     def join_pump(self, timeout: float | None = 2.0) -> None:
-        pump = self._pump
-        if pump is not None and pump is not threading.current_thread():
+        if (pump := self._pump) is not None and pump is not threading.current_thread():
             pump.join(timeout=timeout)
 
     def _emit_output(self, content: str = "", *, stream: str, result: Any = None) -> None:
         emit_output_with(
-            self.emit,
-            self.tool_call_id,
-            content,
-            stream=stream,
-            result=result,
-            name="execute",
-            thread_id=self.thread_id,
-            execution_id=self.execution_id,
+            self.emit, self.tool_call_id, content, stream=stream, result=result,
+            name="execute", thread_id=self.thread_id, execution_id=self.execution_id,
         )
 
     def _compute_terminal_locked(self) -> dict[str, Any]:
-        """Single source of truth for exit_code, termination_reason, and log metadata."""
         if self._terminal is not None:
             return dict(self._terminal)
         if self._spawn_error is not None and not (self._cancelled or self._timed_out):
@@ -264,34 +232,23 @@ class CommandSession:
             reason, exit_code = "cancelled", 130
         else:
             reason, exit_code = None, int(self._exit_code if self._exit_code is not None else 0)
-        meta = self.collector.log_metadata()
-        payload = execution_metadata_dict(
-            execution_id=self.execution_id,
-            running=False,
-            exit_code=exit_code,
-            termination_reason=reason,
-            **meta,
+        self._terminal = execution_metadata_dict(
+            execution_id=self.execution_id, running=False, exit_code=exit_code,
+            termination_reason=reason, **self.collector.log_metadata(),
         )
-        self._terminal = payload
-        return dict(payload)
+        return dict(self._terminal)
 
     def _metadata_locked(self) -> dict[str, Any]:
-        """Single state derivation for running and terminal execution metadata."""
         if self._done:
             return self._compute_terminal_locked()
-        return execution_metadata_dict(
-            execution_id=self.execution_id,
-            running=True,
-            **self.collector.log_metadata(),
-        )
+        return execution_metadata_dict(execution_id=self.execution_id, running=True, **self.collector.log_metadata())
 
     def _finalize_terminal(self) -> None:
         now = self._registry.now() if self._registry is not None else time.monotonic()
         with self._cv:
             if not self._done:
                 self._compute_terminal_locked()
-                self._finished_at = now
-                self._done = True
+                self._finished_at, self._done = now, True
             self._cv.notify_all()
 
     def _emit_finished(self) -> None:
@@ -300,41 +257,32 @@ class CommandSession:
                 return
             self._finish_emitted = True
             result = self._compute_terminal_locked()
-        # Leave unread bytes in the collector for the agent final poll; TUI already
-        # received streamed deltas. Only publish structured terminal state here.
         self._emit_output("", stream="execution_finished", result=result)
 
     def _cancel_locked(self) -> RemoteCommand | None:
         if self._done:
             return None
         self._cancelled = True
-        kill_handle: RemoteCommand | None = None
+        kill_handle = None
         if self._kill_sent_at is None:
-            kill_handle = self.handle
-            self._kill_sent_at = time.monotonic()
+            kill_handle, self._kill_sent_at = self.handle, time.monotonic()
         self._cv.notify_all()
         return kill_handle
 
     def _drive(self, *, wait: float) -> bool:
-        """Pump-only: advance one wait slice. Returns True once a terminal event arrives."""
-        discard_sandbox = None
-        kill_handle: RemoteCommand | None = None
+        discard_sandbox, kill_handle = None, None
         with self._cv:
             if self._done:
                 return True
-            now = time.monotonic()
-            ctx = self.cancel_context
+            now, ctx = time.monotonic(), self.cancel_context
             if self._kill_sent_at is None:
                 if ctx is not None and ctx.cancelled:
                     kill_handle = self._cancel_locked()
                 elif self.deadline is not None and now >= self.deadline:
-                    self._timed_out = True
-                    kill_handle = self.handle
-                    self._kill_sent_at = now
+                    self._timed_out, kill_handle, self._kill_sent_at = True, self.handle, now
                     self._cv.notify_all()
             elif now - self._kill_sent_at >= KILL_CONFIRM_SECONDS:
-                self._failure = "Sandbox worker did not confirm a command kill"
-                self._exit_code = 125
+                self._failure, self._exit_code = "Sandbox worker did not confirm a command kill", 125
                 if self.handle is not None:
                     discard_sandbox = self.handle.sandbox
             handle = self.handle
@@ -352,8 +300,7 @@ class CommandSession:
                     self._terminal_confirmed = True
             return True
         assert handle is not None
-        event = handle.next_event(wait)
-        if event is None:
+        if (event := handle.next_event(wait)) is None:
             return False
         kind, payload = event
         if kind in {"out", "err"}:
@@ -363,22 +310,19 @@ class CommandSession:
             return False
         if kind == "exit":
             with self._cv:
-                self._exit_code = int(payload)
-                self._terminal_confirmed = True
+                self._exit_code, self._terminal_confirmed = int(payload), True
             self.collector.flush()
             return True
         if kind == "spawn_error":
             with self._cv:
-                self._spawn_error = str(payload)
-                self._terminal_confirmed = True
+                self._spawn_error, self._terminal_confirmed = str(payload), True
             return True
         with self._cv:
             self._failure = (
                 f"Sandbox worker stopped while this command was running ({payload}). "
                 "The command was not retried; the next execute starts a fresh sandbox."
             )
-            self._exit_code = 125
-            self._terminal_confirmed = True
+            self._exit_code, self._terminal_confirmed = 125, True
         try:
             self.collector.flush()
         finally:
@@ -390,8 +334,7 @@ class CommandSession:
             if self._resources_released:
                 return
             self._resources_released = True
-            handle = self.handle
-            self.handle = None
+            handle, self.handle = self.handle, None
         if handle is not None:
             try:
                 handle.release()
@@ -400,34 +343,26 @@ class CommandSession:
         self.collector.close()
 
     def wait_until(self, yield_deadline: float | None) -> LocalExecuteResponse:
-        """Wait for process end or yield_deadline. Never consumes RemoteCommand events."""
         self.start_pump(self._registry)
         ctx_to_detach: ToolCancelContext | None = None
         try:
             with self._cv:
                 while not self._done:
-                    kill_handle: RemoteCommand | None = None
                     if self.cancel_context is not None and self.cancel_context.cancelled:
-                        kill_handle = self._cancel_locked()
-                    if kill_handle is not None:
-                        self._cv.release()
-                        try:
-                            kill_handle.kill()
-                        finally:
-                            self._cv.acquire()
-                        continue
-                    # If the launching ToolCancelContext cancelled this sync/pre-yield wait,
-                    # wait for process termination rather than yielding a cancelled process.
+                        if (kill_handle := self._cancel_locked()) is not None:
+                            self._cv.release()
+                            try:
+                                kill_handle.kill()
+                            finally:
+                                self._cv.acquire()
+                            continue
                     cancelling_via_ctx = self.cancel_context is not None and self._cancelled
                     now = time.monotonic()
                     if yield_deadline is not None and not cancelling_via_ctx and now >= yield_deadline:
                         self._yielded = True
-                        ctx_to_detach = self.cancel_context
-                        self.cancel_context = None
+                        ctx_to_detach, self.cancel_context = self.cancel_context, None
                         return self._snapshot_locked(include_pending=True)
-                    timeout = 0.1
-                    if yield_deadline is not None and not cancelling_via_ctx:
-                        timeout = max(0.0, min(timeout, yield_deadline - now))
+                    timeout = 0.1 if (yield_deadline is None or cancelling_via_ctx) else max(0.0, min(0.1, yield_deadline - now))
                     self._cv.wait(timeout=timeout)
                 return self._snapshot_locked(include_pending=True)
         finally:
@@ -435,25 +370,13 @@ class CommandSession:
                 ctx_to_detach.clear_process(self)
 
     def write(self, data: str, *, timeout: float = 15.0) -> None:
-        with self._cv:
-            if self._done or self.handle is None:
-                raise ValueError("execution has already finished")
-            handle = self.handle
-        handle.write_stdin(data.encode("utf-8"), timeout=timeout)
+        self._active_handle().write_stdin(data.encode("utf-8"), timeout=timeout)
 
     def close_stdin(self) -> None:
-        with self._cv:
-            if self._done or self.handle is None:
-                raise ValueError("execution has already finished")
-            handle = self.handle
-        handle.close_stdin()
+        self._active_handle().close_stdin()
 
     def resize(self, rows: int, cols: int) -> None:
-        with self._cv:
-            if self._done or self.handle is None:
-                raise ValueError("execution has already finished")
-            handle = self.handle
-        handle.resize(rows, cols)
+        self._active_handle().resize(rows, cols)
 
     def cancel(self) -> None:
         with self._cv:
@@ -461,31 +384,20 @@ class CommandSession:
         if kill_handle is not None:
             kill_handle.kill()
 
-    # ToolCancelContext invokes cancel_execution() when cancelling a bound execution.
     cancel_execution = cancel
 
     def apply_stdin(self, *, chars: str, action: StdinAction, write_timeout: float = 15.0) -> None:
-        if action == "cancel":
+        if action in {"cancel", "close"}:
             if chars:
-                raise ValueError("cancel cannot include chars")
-            self.cancel()
-            return
-        if action == "close":
-            if chars:
-                raise ValueError("close cannot include chars")
-            self.close_stdin()
+                raise ValueError(f"{action} cannot include chars")
+            (self.cancel if action == "cancel" else self.close_stdin)()
             return
         if action != "write":
             raise ValueError(f"unsupported write_stdin action: {action}")
         if not chars:
             return
-        # PTY Ctrl+C must not wait for prior normal-input ACK (FIFO still applies to other writes).
         if chars == "\x03" and self.stdin_mode == "pty":
-            with self._cv:
-                if self._done or self.handle is None:
-                    raise ValueError("execution has already finished")
-                handle = self.handle
-            handle.interrupt(timeout=write_timeout)
+            self._active_handle().interrupt(timeout=write_timeout)
             return
         self.write(chars, timeout=write_timeout)
 
@@ -496,31 +408,21 @@ class CommandSession:
             self._registry.discard(self.execution_id)
 
     def execution_metadata(self) -> dict[str, Any]:
-        """Unified execution state metadata from CommandSession (running or terminal)."""
         with self._cv:
             return self._metadata_locked()
 
     def execution_info(self) -> dict[str, object]:
-        """Approval/policy view derived directly from CommandSession state."""
         with self._cv:
             meta = self._metadata_locked()
             return {
-                "execution_id": meta["execution_id"],
-                "running": meta["running"],
-                "network": bool(self.network),
-                "sandbox_mode": self.sandbox_mode,
-                "stdin_mode": self.stdin_mode,
+                "execution_id": meta["execution_id"], "running": meta["running"],
+                "network": bool(self.network), "sandbox_mode": self.sandbox_mode, "stdin_mode": self.stdin_mode,
             }
 
     def restore_snapshot(self) -> dict[str, Any]:
-        """Read-only state snapshot for TUI session restore (never consumes unread output)."""
         with self._cv:
             meta = self._metadata_locked()
-            return {
-                "running": meta["running"],
-                "artifact": meta,
-                "output": self.collector.tail_text(),
-            }
+            return {"running": meta["running"], "artifact": meta, "output": self.collector.tail_text()}
 
     def to_response(self, *, include_pending: bool = True) -> LocalExecuteResponse:
         with self._cv:
@@ -530,38 +432,23 @@ class CommandSession:
         meta = self._metadata_locked()
         if not meta["running"]:
             unread_only = self._yielded
-            body = (
-                (self.collector.take_pending() if include_pending else "")
-                if unread_only else self.collector.tail_text()
-            )
+            body = (self.collector.take_pending() if include_pending else "") if unread_only else self.collector.tail_text()
             output = format_terminal_output(
-                body,
-                exit_code=meta["exit_code"],
-                termination_reason=meta["termination_reason"],
-                timeout=self.timeout,
-                failure=self._failure,
-                spawn_error=self._spawn_error,
-                unread_only=unread_only,
-                truncation_detail=self.collector.truncation_detail(),
+                body, exit_code=meta["exit_code"], termination_reason=meta["termination_reason"],
+                timeout=self.timeout, failure=self._failure, spawn_error=self._spawn_error,
+                unread_only=unread_only, truncation_detail=self.collector.truncation_detail(),
             )
             return LocalExecuteResponse.from_metadata(output, meta, output_delta=body)
         pending = self.collector.take_pending() if include_pending else ""
-        return LocalExecuteResponse.from_metadata(
-            format_running_content(pending, self.execution_id),
-            meta,
-            output_delta=pending,
-        )
+        return LocalExecuteResponse.from_metadata(format_running_content(pending, self.execution_id), meta, output_delta=pending)
 
 
 class ExecutionRegistry:
     """Per-SandboxPool map of live and bounded retained terminal executions."""
 
     def __init__(
-        self,
-        *,
-        max_terminal: int = DEFAULT_MAX_TERMINAL_RECORDS,
-        terminal_ttl_seconds: float = DEFAULT_TERMINAL_TTL_SECONDS,
-        clock: Callable[[], float] = time.monotonic,
+        self, *, max_terminal: int = DEFAULT_MAX_TERMINAL_RECORDS,
+        terminal_ttl_seconds: float = DEFAULT_TERMINAL_TTL_SECONDS, clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._lock = threading.RLock()
         self._items: dict[str, CommandSession] = {}
@@ -573,31 +460,22 @@ class ExecutionRegistry:
         return self._clock()
 
     def _cleanup_locked(self) -> None:
-        """Lazily evict consumed, expired, or excess terminal records; never evict running ones."""
-        now = self._clock()
-        terminal: list[tuple[float, str]] = []
-        drop: list[str] = []
-        for execution_id, session in self._items.items():
+        now, terminal, drop = self._clock(), [], []
+        for eid, session in self._items.items():
             with session._cv:
-                done = session._done
-                consumed = session._result_consumed
-                finished_at = session._finished_at
+                done, consumed, finished_at = session._done, session._result_consumed, session._finished_at
             if not done:
                 continue
-            if consumed:
-                drop.append(execution_id)
-                continue
-            if finished_at is not None and (now - finished_at) >= self._terminal_ttl:
-                drop.append(execution_id)
-                continue
-            terminal.append((finished_at if finished_at is not None else 0.0, execution_id))
-        for execution_id in drop:
-            self._items.pop(execution_id, None)
+            if consumed or (finished_at is not None and (now - finished_at) >= self._terminal_ttl):
+                drop.append(eid)
+            else:
+                terminal.append((finished_at if finished_at is not None else 0.0, eid))
+        for eid in drop:
+            self._items.pop(eid, None)
         if len(terminal) > self._max_terminal:
             terminal.sort()
-            excess = len(terminal) - self._max_terminal
-            for _finished_at, execution_id in terminal[:excess]:
-                self._items.pop(execution_id, None)
+            for _, eid in terminal[: len(terminal) - self._max_terminal]:
+                self._items.pop(eid, None)
 
     def register(self, session: CommandSession) -> CommandSession:
         with self._lock:
@@ -618,39 +496,26 @@ class ExecutionRegistry:
     def list_for_thread(self, thread_id: str) -> list[CommandSession]:
         with self._lock:
             self._cleanup_locked()
-            return [session for session in self._items.values() if session.owns(thread_id)]
+            return [s for s in self._items.values() if s.owns(thread_id)]
 
     def active_interactive_for_thread(self, thread_id: str) -> list[CommandSession]:
-        """Return currently running interactive (pipe/pty) sessions owned by ``thread_id``."""
         with self._lock:
             self._cleanup_locked()
-            return [
-                session
-                for session in self._items.values()
-                if session.owns(thread_id) and not session.is_done and session.stdin_mode != "none"
-            ]
+            return [s for s in self._items.values() if s.owns(thread_id) and not s.is_done and s.stdin_mode != "none"]
 
-    def has_active_other_root_session(
-        self,
-        sandbox_id: str,
-        root_session_id: str,
-        *,
-        require_secrets: bool = False,
-    ) -> bool:
-        """True when another root session has a live process inside the same Worker sandbox."""
+    def has_active_other_root_session(self, sandbox_id: str, root_session_id: str, *, require_secrets: bool = False) -> bool:
         with self._lock:
             self._cleanup_locked()
-            for session in self._items.values():
-                with session._cv:
-                    if session._done:
+            for s in self._items.values():
+                with s._cv:
+                    if s._done:
                         continue
-                    handle = session.handle
+                    handle = s.handle
                 if handle is None or handle.sandbox.id != sandbox_id:
                     continue
-                if require_secrets and not session.has_injected_secrets:
+                if require_secrets and not s.has_injected_secrets:
                     continue
-                other_root = session.root_session_id or session.thread_id
-                if other_root != root_session_id:
+                if (s.root_session_id or s.thread_id) != root_session_id:
                     return True
         return False
 
@@ -671,41 +536,31 @@ class ExecutionRegistry:
         with self._lock:
             self._items.pop(execution_id, None)
 
+    def _cancel_and_join(self, sessions: list[CommandSession], *, timeout: float) -> None:
+        for s in sessions:
+            if not s.is_done:
+                s.cancel()
+        for s in sessions:
+            s.join_pump(timeout=timeout)
+
     def cleanup_owner(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
-        """Cancel running executions and drop all records owned by ``thread_id``."""
         with self._lock:
-            owned = [
-                (execution_id, session)
-                for execution_id, session in self._items.items()
-                if session.owns(thread_id)
-            ]
-            for execution_id, _session in owned:
-                self._items.pop(execution_id, None)
-        for _execution_id, session in owned:
-            if not session.is_done:
-                session.cancel()
-        for _execution_id, session in owned:
-            session.join_pump(timeout=join_timeout)
+            owned = [(eid, s) for eid, s in self._items.items() if s.owns(thread_id)]
+            for eid, _ in owned:
+                self._items.pop(eid, None)
+        self._cancel_and_join([s for _, s in owned], timeout=join_timeout)
         return len(owned)
 
     def shutdown(self) -> None:
         with self._lock:
             items = list(self._items.values())
             self._items.clear()
-        for item in items:
-            if not item.is_done:
-                item.cancel()
-        for item in items:
-            item.join_pump(timeout=2.0)
+        self._cancel_and_join(items, timeout=2.0)
 
 
 def interact(
-    session: CommandSession,
-    *,
-    chars: str = "",
-    yield_time: float = 1.0,
-    action: StdinAction = "write",
-    write_timeout: float = 15.0,
+    session: CommandSession, *, chars: str = "", yield_time: float = 1.0,
+    action: StdinAction = "write", write_timeout: float = 15.0,
 ) -> LocalExecuteResponse:
     session.apply_stdin(chars=chars, action=action, write_timeout=write_timeout)
     response = session.wait_until(time.monotonic() + max(0.0, yield_time))

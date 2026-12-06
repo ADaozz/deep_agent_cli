@@ -21,9 +21,7 @@ from typing import Literal
 
 from agent.ssh.config import SSHHostProfile
 
-
 KnownHostState = Literal["trusted", "unknown", "changed", "error"]
-
 _DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 _KEY_PREFERENCE = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
 
@@ -32,38 +30,24 @@ exec {python_quoted} -I -c '
 import os, socket, sys
 sock_path = os.environ.get("DEEP_AGENT_ASKPASS_SOCK", "")
 prompt = sys.argv[1] if len(sys.argv) > 1 else ""
-if not sock_path:
-    sys.exit(1)
+if not sock_path: sys.exit(1)
 client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
 try:
-    client.settimeout(120.0)
-    client.connect(sock_path)
-    client.sendall(prompt.encode("utf-8", "replace") + b"\\n")
-    client.shutdown(socket.SHUT_WR)
+    client.settimeout(120.0); client.connect(sock_path)
+    client.sendall(prompt.encode("utf-8", "replace") + b"\\n"); client.shutdown(socket.SHUT_WR)
     chunks = []
-    while True:
-        chunk = client.recv(4096)
-        if not chunk:
-            break
-        chunks.append(chunk)
+    while (c := client.recv(4096)): chunks.append(c)
     data = b"".join(chunks)
-    if not data or data[:1] != b"1":
-        sys.exit(1)
-    sys.stdout.buffer.write(data[1:])
-    sys.stdout.buffer.flush()
-    sys.exit(0)
-except Exception:
-    sys.exit(1)
-finally:
-    client.close()
+    if not data or data[:1] != b"1": sys.exit(1)
+    sys.stdout.buffer.write(data[1:]); sys.stdout.buffer.flush(); sys.exit(0)
+except Exception: sys.exit(1)
+finally: client.close()
 ' "$@"
 """
 
 
 @dataclass(frozen=True)
 class KnownHostStatus:
-    """Result of verifying a remote SSH host key against known_hosts."""
-
     status: KnownHostState
     host: str
     port: int
@@ -78,13 +62,7 @@ def format_known_hosts_host(host: str, port: int) -> str:
     return f"[{host}]:{port}" if port != 22 else host
 
 
-def resolve_ssh_effective_host_port(
-    profile: SSHHostProfile,
-    *,
-    ssh_bin: str = "ssh",
-    timeout: float = 5.0,
-) -> tuple[str, int, bool]:
-    """Resolve effective (hostname, port, uses_proxy) via local `ssh -G` (no network)."""
+def resolve_ssh_effective_host_port(profile: SSHHostProfile, *, ssh_bin: str = "ssh", timeout: float = 5.0) -> tuple[str, int, bool]:
     cmd = [ssh_bin, "-G"]
     if profile.port is not None:
         cmd += ["-p", str(profile.port)]
@@ -93,193 +71,97 @@ def resolve_ssh_effective_host_port(
     if profile.identity_file:
         cmd += ["-i", str(Path(profile.identity_file).expanduser())]
     cmd += ["--", profile.host]
-    host = profile.host
-    port = profile.port or 22
-    uses_proxy = False
+    host, port, uses_proxy = profile.host, profile.port or 22, False
     try:
-        completed = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
         return host, port, False
-    if completed.returncode != 0:
+    if proc.returncode != 0:
         return host, port, False
-    for line in completed.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
+    for line in proc.stdout.splitlines():
+        if len(parts := line.strip().split(None, 1)) != 2:
             continue
-        key, val = parts[0].lower(), parts[1].strip()
-        if key == "hostname" and val:
-            host = val
-        elif key == "port" and val.isdigit():
-            port = int(val)
-        elif key in {"proxyjump", "proxycommand"} and val.lower() not in {"", "none"}:
+        k, v = parts[0].lower(), parts[1].strip()
+        if k == "hostname" and v:
+            host = v
+        elif k == "port" and v.isdigit():
+            port = int(v)
+        elif k in {"proxyjump", "proxycommand"} and v.lower() not in {"", "none"}:
             uses_proxy = True
     return host, port, uses_proxy
 
 
 def _key_fingerprints(key_lines: list[str], *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
-    """Return list of (SHA256 fingerprint, key_type, normalized_line) in pure Python (no subprocess per key)."""
     del ssh_keygen
     entries: list[tuple[str, str, str]] = []
     for raw in key_lines:
-        line = raw.strip()
-        if not line or line.startswith("#"):
+        if not (line := raw.strip()) or line.startswith("#"):
             continue
         parts = line.split()
-        if parts[0].startswith("@"):
-            if len(parts) < 4:
-                continue
-            key_type, key_b64 = parts[2], parts[3]
-        else:
-            if len(parts) < 3:
-                continue
-            key_type, key_b64 = parts[1], parts[2]
+        idx = 2 if parts[0].startswith("@") else 1
+        if len(parts) < idx + 2:
+            continue
+        key_type, key_b64 = parts[idx], parts[idx + 1]
         try:
             blob = base64.b64decode(key_b64.encode("ascii"), validate=True)
         except (ValueError, UnicodeEncodeError):
             continue
-        if not blob:
-            continue
-        digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
-        entries.append((f"SHA256:{digest}", key_type, line))
+        if blob:
+            digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+            entries.append((f"SHA256:{digest}", key_type, line))
     return entries
 
 
 def _lookup_known_hosts(host: str, port: int, known_hosts: Path, *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
     if not known_hosts.is_file():
         return []
-    host_spec = format_known_hosts_host(host, port)
     try:
-        proc = subprocess.run(
-            [ssh_keygen, "-F", host_spec, "-f", str(known_hosts)],
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-            check=False,
-        )
+        proc = subprocess.run([ssh_keygen, "-F", format_known_hosts_host(host, port), "-f", str(known_hosts)], capture_output=True, text=True, timeout=5.0, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen)
+    return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen) if proc.returncode == 0 and proc.stdout.strip() else []
 
 
-def _scan_host_keys(
-    host: str,
-    port: int,
-    *,
-    ssh_keyscan: str = "ssh-keyscan",
-    ssh_keygen: str = "ssh-keygen",
-    timeout: float = 6.0,
-) -> list[tuple[str, str, str]]:
+def _scan_host_keys(host: str, port: int, *, ssh_keyscan: str = "ssh-keyscan", ssh_keygen: str = "ssh-keygen", timeout: float = 6.0) -> list[tuple[str, str, str]]:
     try:
-        proc = subprocess.run(
-            [ssh_keyscan, "-T", str(max(2, int(timeout - 1))), "-p", str(port), "--", host],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
+        proc = subprocess.run([ssh_keyscan, "-T", str(max(2, int(timeout - 1))), "-p", str(port), "--", host], capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return []
-    return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen)
+    return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen) if proc.returncode == 0 and proc.stdout.strip() else []
 
 
 def _pick_preferred_key(entries: list[tuple[str, str, str]]) -> tuple[str, str, str]:
-    def rank(item: tuple[str, str, str]) -> int:
-        try:
-            return _KEY_PREFERENCE.index(item[1])
-        except ValueError:
-            return len(_KEY_PREFERENCE)
-    return min(entries, key=rank)
+    return min(entries, key=lambda it: _KEY_PREFERENCE.index(it[1]) if it[1] in _KEY_PREFERENCE else len(_KEY_PREFERENCE))
 
 
-def check_known_host(
-    host: str,
-    port: int = 22,
-    *,
-    uses_proxy: bool = False,
-    known_hosts: Path | None = None,
-    timeout: float = 6.0,
-) -> KnownHostStatus:
-    """Verify remote host key against known_hosts. Changed keys are always hard-rejected."""
+def check_known_host(host: str, port: int = 22, *, uses_proxy: bool = False, known_hosts: Path | None = None, timeout: float = 6.0) -> KnownHostStatus:
     kh = (known_hosts or _DEFAULT_KNOWN_HOSTS).expanduser()
     known = _lookup_known_hosts(host, port, kh)
     known_fps = {fp for fp, _, _ in known}
-
-    # For proxied targets where host is unreachable directly from local network,
-    # rely on OpenSSH StrictHostKeyChecking=yes when known_hosts already trusts it.
     if uses_proxy and known:
-        fp, key_type, line = _pick_preferred_key(known)
-        return KnownHostStatus(
-            status="trusted", host=host, port=port,
-            fingerprint=fp, key_type=key_type, key_line=line,
-        )
-
-    scanned = _scan_host_keys(host, port, timeout=timeout)
-    if not scanned:
+        fp, kt, line = _pick_preferred_key(known)
+        return KnownHostStatus("trusted", host, port, fp, kt, line)
+    if not (scanned := _scan_host_keys(host, port, timeout=timeout)):
         if known:
-            fp, key_type, line = _pick_preferred_key(known)
-            return KnownHostStatus(
-                status="trusted", host=host, port=port,
-                fingerprint=fp, key_type=key_type, key_line=line,
-            )
-        hint = (
-            " (host uses ProxyJump/ProxyCommand; connect once in your terminal to record its host key)"
-            if uses_proxy else ""
-        )
-        return KnownHostStatus(
-            status="error",
-            host=host,
-            port=port,
-            error=f"Could not scan SSH host key for {host}:{port}{hint}",
-        )
-
-    scanned_fps = {fp for fp, _, _ in scanned}
+            fp, kt, line = _pick_preferred_key(known)
+            return KnownHostStatus("trusted", host, port, fp, kt, line)
+        hint = " (host uses ProxyJump/ProxyCommand; connect once in your terminal to record its host key)" if uses_proxy else ""
+        return KnownHostStatus("error", host, port, error=f"Could not scan SSH host key for {host}:{port}{hint}")
     if known:
-        matched = [item for item in scanned if item[0] in known_fps]
-        if matched:
-            fp, key_type, line = _pick_preferred_key(matched)
-            return KnownHostStatus(
-                status="trusted", host=host, port=port,
-                fingerprint=fp, key_type=key_type, key_line=line,
-            )
-        fp, key_type, line = _pick_preferred_key(scanned)
+        if (matched := [it for it in scanned if it[0] in known_fps]):
+            fp, kt, line = _pick_preferred_key(matched)
+            return KnownHostStatus("trusted", host, port, fp, kt, line)
+        fp, kt, line = _pick_preferred_key(scanned)
+        expected = tuple(sorted(known_fps))
         return KnownHostStatus(
-            status="changed",
-            host=host,
-            port=port,
-            fingerprint=fp,
-            key_type=key_type,
-            key_line=line,
-            expected_fingerprints=tuple(sorted(known_fps)),
-            error=(
-                f"HOST KEY CHANGED for {format_known_hosts_host(host, port)}! "
-                f"Presented {fp}, expected {', '.join(sorted(known_fps))}. "
-                "Refusing connection to prevent MITM."
-            ),
+            "changed", host, port, fp, kt, line, expected_fingerprints=expected,
+            error=f"HOST KEY CHANGED for {format_known_hosts_host(host, port)}! Presented {fp}, expected {', '.join(expected)}. Refusing connection to prevent MITM.",
         )
-
-    fp, key_type, line = _pick_preferred_key(scanned)
-    return KnownHostStatus(
-        status="unknown",
-        host=host,
-        port=port,
-        fingerprint=fp,
-        key_type=key_type,
-        key_line=line,
-    )
+    fp, kt, line = _pick_preferred_key(scanned)
+    return KnownHostStatus("unknown", host, port, fp, kt, line)
 
 
 def trust_known_host(key_line: str, *, known_hosts: Path | None = None) -> Path:
-    """Append a user-approved host key entry to ~/.ssh/known_hosts safely (0600, no symlinks)."""
     normalized = " ".join(key_line.strip().split())
     if not normalized or "\n" in key_line or "\r" in key_line or len(normalized.split()) < 3:
         raise ValueError("Invalid SSH known_hosts key entry")
@@ -292,27 +174,24 @@ def trust_known_host(key_line: str, *, known_hosts: Path | None = None) -> Path:
     if kh.exists() and kh.is_symlink():
         raise OSError(f"Refusing symlinked known_hosts: {kh}")
     fd = os.open(kh, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "r+", encoding="utf-8") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        os.fchmod(handle.fileno(), 0o600)
-        existing = handle.read()
+    with os.fdopen(fd, "r+", encoding="utf-8") as h:
+        fcntl.flock(h, fcntl.LOCK_EX)
+        os.fchmod(h.fileno(), 0o600)
+        existing = h.read()
         if normalized not in existing.splitlines():
             if existing and not existing.endswith("\n"):
-                handle.write("\n")
-            handle.write(normalized + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+                h.write("\n")
+            h.write(normalized + "\n")
+            h.flush()
+            os.fsync(h.fileno())
     return kh
 
 
 def _verify_peer_uid(conn: socket.socket) -> bool:
-    """Verify the connecting Unix socket peer belongs to the current UID (Linux SO_PEERCRED)."""
-    so_peercred = getattr(socket, "SO_PEERCRED", None)
-    if so_peercred is None:
+    if (so_peercred := getattr(socket, "SO_PEERCRED", None)) is None:
         return True
     try:
-        creds = conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i"))
-        _pid, uid, _gid = struct.unpack("3i", creds)
+        _, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i")))
         return uid == os.getuid()
     except OSError:
         return False
@@ -333,15 +212,11 @@ class AskPassSession:
         self.prompt_count = 0
         self.prompts_seen: list[str] = []
 
-    def __enter__(self) -> "AskPassSession":
-        # Always allocate under /tmp so AF_UNIX socket path stays well below the 104-byte limit.
+    def __enter__(self) -> AskPassSession:
         temp_dir = Path(tempfile.mkdtemp(prefix="da-ap-", dir="/tmp"))
         try:
             os.chmod(temp_dir, 0o700)
-            self._dir = temp_dir
-            self._sock_path = temp_dir / "s"
-            self._helper_path = temp_dir / "ask.sh"
-
+            self._dir, self._sock_path, self._helper_path = temp_dir, temp_dir / "s", temp_dir / "ask.sh"
             server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             try:
                 server.bind(str(self._sock_path))
@@ -352,7 +227,6 @@ class AskPassSession:
                 server.close()
                 raise
             self._server = server
-
             script = _ASKPASS_HELPER_TEMPLATE.format(python_quoted=shlex.quote(sys.executable))
             fd = os.open(self._helper_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o700)
             try:
@@ -362,7 +236,6 @@ class AskPassSession:
                 raise
             with handle:
                 handle.write(script)
-
             self._thread = threading.Thread(target=self._serve, name="deep-agent-askpass", daemon=True)
             self._thread.start()
             return self
@@ -384,22 +257,18 @@ class AskPassSession:
         if self._dir is not None:
             shutil.rmtree(self._dir, ignore_errors=True)
             self._dir = None
-        self._sock_path = None
-        self._helper_path = None
+        self._sock_path = self._helper_path = None
 
     def env_overlay(self) -> dict[str, str]:
         if self._helper_path is None or self._sock_path is None:
             raise RuntimeError("AskPassSession must be entered before requesting env_overlay")
         return {
-            "SSH_ASKPASS": str(self._helper_path),
-            "SSH_ASKPASS_REQUIRE": "force",
-            "DISPLAY": "deep-agent:0",
-            "DEEP_AGENT_ASKPASS_SOCK": str(self._sock_path),
+            "SSH_ASKPASS": str(self._helper_path), "SSH_ASKPASS_REQUIRE": "force",
+            "DISPLAY": "deep-agent:0", "DEEP_AGENT_ASKPASS_SOCK": str(self._sock_path),
         }
 
     def _serve(self) -> None:
-        server = self._server
-        if server is None:
+        if (server := self._server) is None:
             return
         while not self._stop.is_set():
             try:
@@ -418,22 +287,13 @@ class AskPassSession:
                 try:
                     conn.settimeout(5.0)
                     raw = b""
-                    while b"\n" not in raw and len(raw) < 4096:
-                        chunk = conn.recv(1024)
-                        if not chunk:
-                            break
+                    while b"\n" not in raw and len(raw) < 4096 and (chunk := conn.recv(1024)):
                         raw += chunk
                     prompt = raw.split(b"\n", 1)[0].decode("utf-8", "replace").strip()
                     self.prompts_seen.append(prompt)
                     self.prompt_count += 1
-                    if self.prompt_count > self._max_prompts:
-                        secret = None
-                    else:
-                        secret = self._handler(prompt)
-                    if secret is None:
-                        conn.sendall(b"0")
-                    else:
-                        conn.sendall(b"1" + secret.encode("utf-8"))
+                    secret = None if self.prompt_count > self._max_prompts else self._handler(prompt)
+                    conn.sendall(b"0" if secret is None else (b"1" + secret.encode("utf-8")))
                 except Exception:  # noqa: BLE001
                     try:
                         conn.sendall(b"0")

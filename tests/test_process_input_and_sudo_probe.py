@@ -57,7 +57,7 @@ def test_direct_process_input_pipe_detach_eof_and_no_fabricated_messages(tmp_pat
                 # 1) /stdin with one active process attaches directly and renders distinct banner with execution_id
                 app.handle_stdin_command("")
                 assert app.attached_execution_id == exec_id
-                banner = "".join(text for _style, text in app._process_input_banner_text())
+                banner = "".join(text for _style, text in app.process_stdin.banner_text())
                 assert exec_id in banner
                 assert "pipe" in banner
                 assert "Process stdin" in banner

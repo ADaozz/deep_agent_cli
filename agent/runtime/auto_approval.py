@@ -9,6 +9,7 @@ from hashlib import sha256
 import json
 import sqlite3
 from threading import Lock
+from typing import Any
 
 from langchain.agents.middleware import HumanInTheLoopMiddleware
 from langchain_core.messages import AIMessage, ToolMessage
@@ -29,29 +30,39 @@ from agent.runtime.approval_policy import (
     user_texts,
 )
 
+_MIN_SECRET_LEN = 8
+_BATCH_TIMEOUT = 18
+_MAX_CONCURRENT_REVIEWS = 4
+_MAX_CONSECUTIVE_BLOCKS = 3
+_MAX_SESSION_BLOCKS = 20
+_SYNC_REVIEW_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-approval")
+
+delegating_user_request = ContextVar("delegating_user_request", default="")
+_STALE = "审批环境已变化，请在当前权限下重新发起。"
+_REPLAY = "此调用已处理或执行结果未知，已阻止重复执行。"
+_REVOKED = "放行条件已改变（工具信任、文件路径或沙箱模式），请重新发起调用。"
+_BLOCKED_HINT = "不要改写命令绕过此拦截；请换一种方式完成任务，或向用户说明需要其明确授权。"
+
 
 async def classify(api_key, trust_env, evidence, cancelled, *, _client=None):
-    """Send one DeepSeek Flash review request and cancel it with the run."""
     import httpx
 
     async def _post(client):
-        response = await client.post("https://api.deepseek.com/v1/chat/completions", json={
+        resp = await client.post("https://api.deepseek.com/v1/chat/completions", json={
             "model": "deepseek-flash", "stream": False, "reasoning_effort": "none", "max_tokens": 256,
             "response_format": {"type": "json_object"},
             "messages": [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": evidence}],
         })
-        response.raise_for_status()
-        return parse_verdict(json.loads(response.json()["choices"][0]["message"]["content"]))
+        resp.raise_for_status()
+        return parse_verdict(json.loads(resp.json()["choices"][0]["message"]["content"]))
 
-    async def review():
+    async def _review():
         if _client is not None:
             return await _post(_client)
-        async with httpx.AsyncClient(
-            trust_env=trust_env, timeout=8, headers={"Authorization": f"Bearer {api_key}"},
-        ) as client:
+        async with httpx.AsyncClient(trust_env=trust_env, timeout=8, headers={"Authorization": f"Bearer {api_key}"}) as client:
             return await _post(client)
 
-    task = asyncio.create_task(review())
+    task = asyncio.create_task(_review())
     try:
         while not task.done():
             if cancelled():
@@ -66,51 +77,33 @@ async def classify(api_key, trust_env, evidence, cancelled, *, _client=None):
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
-# Shorter values would blank out unrelated review text when replaced.
-_MIN_SECRET_LEN = 8
-_BATCH_TIMEOUT = 18
-_MAX_CONCURRENT_REVIEWS = 4
-# Repeated blocks mean the agent and the reviewer disagree; the block that reaches a limit goes to the human.
-_MAX_CONSECUTIVE_BLOCKS = 3
-_MAX_SESSION_BLOCKS = 20
-
-delegating_user_request = ContextVar("delegating_user_request", default="")
-_STALE = "审批环境已变化，请在当前权限下重新发起。"
-_REPLAY = "此调用已处理或执行结果未知，已阻止重复执行。"
-_REVOKED = "放行条件已改变（工具信任、文件路径或沙箱模式），请重新发起调用。"
-_BLOCKED_HINT = "不要改写命令绕过此拦截；请换一种方式完成任务，或向用户说明需要其明确授权。"
-
 
 async def _classify_batch(evidence_by_id, api_key, trust_env, cancelled):
-    """Batch wrapper keeps timeout constants patchable on this module."""
     slots = asyncio.Semaphore(_MAX_CONCURRENT_REVIEWS)
 
-    async def review(evidence):
+    async def _review(ev):
         async with slots:
             if cancelled():
                 raise ModelStreamCancelled("Auto approval cancelled")
-            return await classify(api_key, trust_env, evidence, cancelled)
+            return await classify(api_key, trust_env, ev, cancelled)
 
-    tasks = {call_id: asyncio.create_task(review(evidence)) for call_id, evidence in evidence_by_id.items()}
+    tasks = {cid: asyncio.create_task(_review(ev)) for cid, ev in evidence_by_id.items()}
     try:
         done, _ = await asyncio.wait(tasks.values(), timeout=_BATCH_TIMEOUT, return_when=asyncio.FIRST_EXCEPTION)
         if cancelled():
             raise ModelStreamCancelled("Auto approval cancelled")
-        return {call_id: task.result() if task in done else MANUAL for call_id, task in tasks.items()}
+        return {cid: t.result() if t in done else MANUAL for cid, t in tasks.items()}
     finally:
-        for task in tasks.values():
-            task.cancel()
+        for t in tasks.values():
+            t.cancel()
         await asyncio.gather(*tasks.values(), return_exceptions=True)
 
 
 class ApprovalJournal:
-    """Use the session saver's connection and transaction lock, or a private memory DB."""
     @staticmethod
-    def has_thread(saver, thread):
-        """Whether this thread ever recorded an Auto decision, so Ask must guard its replays."""
-        journal = getattr(saver, "_auto_approval_journal", None)
-        if journal is not None:
-            conn, lock = journal.conn, journal.lock
+    def has_thread(saver, thread) -> bool:
+        if (j := getattr(saver, "_auto_approval_journal", None)) is not None:
+            conn, lock = j.conn, j.lock
         elif isinstance(saver, SqliteSaver):
             conn, lock = saver.conn, saver.lock
         else:
@@ -119,18 +112,16 @@ class ApprovalJournal:
         with lock:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_approval'").fetchone() is None:
                 return False
-            # The fixed hash length keeps a thread named "a" from matching keys of thread "a:b".
             return conn.execute(
                 "SELECT 1 FROM auto_approval WHERE call_key >= ? AND call_key < ? AND length(call_key) = ? LIMIT 1",
                 (prefix, f"{thread};", len(prefix) + 64),
             ).fetchone() is not None
 
-    def __init__(self, saver):
+    def __init__(self, saver) -> None:
         if isinstance(saver, SqliteSaver):
             self.conn, self.lock = saver.conn, saver.lock
         else:
-            self.conn = sqlite3.connect(":memory:", check_same_thread=False)
-            self.lock = Lock()
+            self.conn, self.lock = sqlite3.connect(":memory:", check_same_thread=False), Lock()
         self._blocks: dict[str, tuple[int, int]] = {}
         with self.lock, self.conn:
             if not self.conn.in_transaction:
@@ -146,14 +137,10 @@ class ApprovalJournal:
 
     def record(self, key, result, fingerprint):
         with self.lock, self.conn:
-            self.conn.execute(
-                "INSERT OR IGNORE INTO auto_approval(call_key,decision,reason,policy_fingerprint) VALUES(?,?,?,?)",
-                (key, result.decision, result.reason, fingerprint),
-            )
+            self.conn.execute("INSERT OR IGNORE INTO auto_approval(call_key,decision,reason,policy_fingerprint) VALUES(?,?,?,?)", (key, result.decision, result.reason, fingerprint))
         return self.lookup(key)
 
-    def count_review(self, thread, decision):
-        """Track classifier blocks per thread, in memory only. True when this block reached a limit."""
+    def count_review(self, thread, decision) -> bool:
         with self.lock:
             streak, total = self._blocks.get(thread, (0, 0))
             if decision.decision == "allow":
@@ -164,67 +151,43 @@ class ApprovalJournal:
             self._blocks[thread] = (0, 0) if reached else (streak, total)
             return reached
 
-    def transition(self, key, before, after):
+    def transition(self, key, before, after) -> bool:
         with self.lock, self.conn:
-            return self.conn.execute("UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=?",
-                                     (after, key, before)).rowcount == 1
+            return self.conn.execute("UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=?", (after, key, before)).rowcount == 1
 
     def can_claim(self, key, before, fingerprint) -> bool:
         with self.lock:
-            row = self.conn.execute(
-                "SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?",
-                (key,),
-            ).fetchone()
+            row = self.conn.execute("SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?", (key,)).fetchone()
         return bool(row and row[0] == before and row[1] == fingerprint)
 
-    def claim(self, key, before, fingerprint, *, interactive=False):
-        # Input prompts interrupt inside the tool and must be enterable again on resume.
+    def claim(self, key, before, fingerprint, *, interactive: bool = False):
         after = before if interactive else "started"
         with self.lock, self.conn:
-            changed = self.conn.execute(
-                "UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=? AND policy_fingerprint=?",
-                (after, key, before, fingerprint),
-            )
-            if changed.rowcount:
+            if self.conn.execute("UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=? AND policy_fingerprint=?", (after, key, before, fingerprint)).rowcount:
                 return None
             row = self.conn.execute("SELECT execution FROM auto_approval WHERE call_key=?", (key,)).fetchone()
-            if row and row[0] == before:
-                return _STALE
-            return _REPLAY
+            return _STALE if (row and row[0] == before) else _REPLAY
 
     def claim_batch(self, items: list[tuple[str, str]], fingerprint: str) -> dict[str, str]:
-        """Atomically claim all ``(key, before)`` items, or claim none and return failure reasons."""
         if not items:
             return {}
         with self.lock, self.conn:
             errors: dict[str, str] = {}
             for key, before in items:
-                row = self.conn.execute(
-                    "SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?",
-                    (key,),
-                ).fetchone()
+                row = self.conn.execute("SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?", (key,)).fetchone()
                 if row and row[0] == before and row[1] == fingerprint:
                     continue
-                if row and row[0] == before:
-                    errors[key] = _STALE
-                else:
-                    errors[key] = _REPLAY
+                errors[key] = _STALE if (row and row[0] == before) else _REPLAY
             if errors:
                 return errors
             for key, before in items:
-                self.conn.execute(
-                    "UPDATE auto_approval SET execution='started' WHERE call_key=? AND execution=? AND policy_fingerprint=?",
-                    (key, before, fingerprint),
-                )
+                self.conn.execute("UPDATE auto_approval SET execution='started' WHERE call_key=? AND execution=? AND policy_fingerprint=?", (key, before, fingerprint))
             return {}
 
 
-def _call_key(thread, role, message, call):
-    fields = [thread, role, message.id, call["id"], call["name"], call["args"]]
-    return f"{thread}:{sha256(json.dumps(fields, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()}"
-
-
-_SYNC_REVIEW_POOL = ThreadPoolExecutor(max_workers=2, thread_name_prefix="auto-approval")
+def _call_key(thread, role, message, call) -> str:
+    payload = [thread, role, message.id, call["id"], call["name"], call["args"]]
+    return f"{thread}:{sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()}"
 
 
 class _BatchReview(HumanInTheLoopMiddleware):
@@ -235,22 +198,14 @@ class _BatchReview(HumanInTheLoopMiddleware):
 
 
 class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
-    """Classify before HITL; the synchronous predicate only consults this batch."""
     @property
-    def name(self):
+    def name(self) -> str:
         return "HumanInTheLoopMiddleware"
 
-    def __init__(self, *, spec, backend, controller, journal, gated, trusted=(), ask_only=False):
-        """``gated`` is the Ask-mode ``interrupt_on``. ``ask_only`` applies it as is and only guards replays."""
+    def __init__(self, *, spec, backend, controller, journal, gated, trusted=(), ask_only: bool = False) -> None:
         super().__init__(interrupt_on=gated if ask_only else {})
-        self.gated = frozenset(gated)
-        self.ask_only = ask_only
-        self.spec = spec
-        self.backend = backend
-        self.controller = controller
-        self.journal = journal
-        self.trusted = frozenset(trusted)
-        self.custom = {tool.name for tool in spec.tools}
+        self.gated, self.ask_only, self.spec, self.backend, self.controller, self.journal = frozenset(gated), ask_only, spec, backend, controller, journal
+        self.trusted, self.custom = frozenset(trusted), {t.name for t in spec.tools}
         self._edit_coordinator = None
         self._batch_lock = Lock()
         self._preclaimed: dict[str, tuple[str | None, ToolMessage | None]] = {}
@@ -262,105 +217,60 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
         return getattr(getattr(self.backend, "executor", None), "config", None) or self.spec.sandbox
 
     def rule(self, call, *, thread_id: str | None = None):
-        return static_rule(
-            call,
-            gated=self.gated,
-            backend=self.backend,
-            sandbox_mode=getattr(self._sandbox_config(), "mode", None),
-            trusted=self.trusted,
-            custom=self.custom,
-            thread_id=thread_id,
-        )
+        return static_rule(call, gated=self.gated, backend=self.backend, sandbox_mode=getattr(self._sandbox_config(), "mode", None), trusted=self.trusted, custom=self.custom, thread_id=thread_id)
 
     def _policy(self):
-        config = self._sandbox_config()
-        return build_policy(
-            backend=self.backend,
-            sandbox_config=config,
-            ask_only=self.ask_only,
-            trust_env=bool(getattr(self.spec, "trust_env", False)),
-        )
+        return build_policy(backend=self.backend, sandbox_config=self._sandbox_config(), ask_only=self.ask_only, trust_env=bool(getattr(self.spec, "trust_env", False)))
 
     def evidence(self, state, call, environment):
-        """Review input with configured & managed credentials replaced, or None when the call cannot be judged."""
-        parent = None
-        if self.spec.role == "subagent":
-            parent = getattr(self.controller, "approval_user_request", None) or ""
-        refs = list(known_secret_refs(
-            getattr(self.spec, "settings", None), self.spec.deepseek_api_key,
-            min_length=_MIN_SECRET_LEN,
-        ))
-        provider = getattr(self.controller, "secret_refs_provider", None)
-        if callable(provider):
-            for item in provider():
-                if getattr(item, "value", "") and len(item.value) >= _MIN_SECRET_LEN:
-                    refs.append(item)
+        parent = (getattr(self.controller, "approval_user_request", None) or "") if self.spec.role == "subagent" else None
+        refs = list(known_secret_refs(getattr(self.spec, "settings", None), self.spec.deepseek_api_key, min_length=_MIN_SECRET_LEN))
+        if callable(provider := getattr(self.controller, "secret_refs_provider", None)):
+            refs.extend(i for i in provider() if getattr(i, "value", "") and len(i.value) >= _MIN_SECRET_LEN)
         return build_evidence(state["messages"], call, environment, parent_request=parent, secrets=tuple(refs))
 
     async def aafter_model(self, state, runtime):
-        message = state["messages"][-1]
-        if not isinstance(message, AIMessage) or not message.tool_calls:
+        msg = state["messages"][-1]
+        if not isinstance(msg, AIMessage) or not msg.tool_calls:
             return None
         thread = get_config()["configurable"]["thread_id"]
-        if self.ask_only and not any(
-            self.journal.lookup(_call_key(thread, self.spec.role, message, call)) for call in message.tool_calls
-        ):
+        if self.ask_only and not any(self.journal.lookup(_call_key(thread, self.spec.role, msg, c)) for c in msg.tool_calls):
             return super().after_model(state, runtime)
-        environment, fingerprint = self._policy()
-        decisions = {}
-        keys = {}
-        new_decisions = {}
-        remote = {}
-        for call in message.tool_calls:
+        env, fingerprint = self._policy()
+        decisions, keys, new_decisions, remote = {}, {}, {}, {}
+        for call in msg.tool_calls:
             if self.controller.cancel_requested:
                 raise ModelStreamCancelled("Auto approval cancelled")
-            call_id = call["id"]
-            key = keys[call_id] = _call_key(thread, self.spec.role, message, call)
-            cached = self.journal.lookup(key)
-            if cached is not None:
-                decisions[call_id] = cached
+            cid = call["id"]
+            key = keys[cid] = _call_key(thread, self.spec.role, msg, call)
+            if (cached := self.journal.lookup(key)) is not None:
+                decisions[cid] = cached
                 continue
             decision = MANUAL if self.ask_only else self.rule(call, thread_id=thread)
             if decision is None:
-                evidence = self.evidence(state, call, environment)
-                if evidence:
-                    remote[call_id] = evidence
+                if ev := self.evidence(state, call, env):
+                    remote[cid] = ev
                     continue
                 decision = MANUAL
-            new_decisions[call_id] = decision
-        reviewed = await _classify_batch(
-            remote, self.spec.deepseek_api_key, self.spec.trust_env, lambda: self.controller.cancel_requested,
-        ) if remote else {}
+            new_decisions[cid] = decision
+        reviewed = await _classify_batch(remote, self.spec.deepseek_api_key, self.spec.trust_env, lambda: self.controller.cancel_requested) if remote else {}
         if self.controller.cancel_requested:
             raise ModelStreamCancelled("Auto approval cancelled")
-        for call_id, decision in reviewed.items():
-            if self.journal.count_review(thread, decision):
-                decision = Decision("ask", decision.reason)
-            new_decisions[call_id] = decision
-        for call_id, decision in new_decisions.items():
-            decisions[call_id] = self.journal.record(keys[call_id], decision, fingerprint)
+        for cid, dec in reviewed.items():
+            new_decisions[cid] = Decision("ask", dec.reason) if self.journal.count_review(thread, dec) else dec
+        for cid, dec in new_decisions.items():
+            decisions[cid] = self.journal.record(keys[cid], dec, fingerprint)
         if self.spec.role == "subagent":
             return None
-        configs = {call["name"]: {
-            "allowed_decisions": ["approve", "reject"],
-            "when": lambda request: decisions[request.tool_call["id"]].decision == "ask",
-        } for call in message.tool_calls}
+        configs = {c["name"]: {"allowed_decisions": ["approve", "reject"], "when": lambda req: decisions[req.tool_call["id"]].decision == "ask"} for c in msg.tool_calls}
         update = _BatchReview(configs).after_model(state, runtime)
         if update:
-            # HITL keeps only human-approved calls on the updated AIMessage; removed calls were rejected.
-            updated_ai = next(
-                (msg for msg in (update.get("messages") or ()) if isinstance(msg, AIMessage)),
-                None,
-            )
-            surviving_ids = {
-                str(c.get("id") or "")
-                for c in (updated_ai.tool_calls if updated_ai is not None else ())
-            }
-            for call in message.tool_calls:
+            updated_ai = next((m for m in (update.get("messages") or ()) if isinstance(m, AIMessage)), None)
+            surviving = {str(c.get("id") or "") for c in (updated_ai.tool_calls if updated_ai is not None else ())}
+            for call in msg.tool_calls:
                 cid = str(call["id"])
                 if decisions[cid].decision == "ask":
-                    target_exec = "approved" if cid in surviving_ids else "rejected"
-                    self.journal.transition(keys[cid], "pending", target_exec)
+                    self.journal.transition(keys[cid], "pending", "approved" if cid in surviving else "rejected")
         return update
 
     def after_model(self, state, runtime):
@@ -371,32 +281,25 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
         return _SYNC_REVIEW_POOL.submit(copy_context().run, asyncio.run, self.aafter_model(state, runtime)).result()
 
     def _check_call_decision(self, thread, message, call):
-        """Evaluate journal decision & revocable static rules without mutating journal state."""
         key = _call_key(thread, self.spec.role, message, call)
-        decision = self.journal.lookup(key)
-        if decision is None and self.ask_only:
+        dec = self.journal.lookup(key)
+        if dec is None and self.ask_only:
             return None, None, None
-        if decision is None:
+        if dec is None:
             reason = "缺少审批记录，操作已阻止。"
-        elif decision.decision == "deny":
-            reason = f"{decision.reason}{_BLOCKED_HINT}"
-        elif decision.decision == "ask" and self.spec.role == "subagent":
-            return None, None, ToolMessage(
-                content=f"此操作需要人工审批，请由父 Agent 重新发起。{decision.reason}",
-                name=call["name"], tool_call_id=call["id"], status="error",
-                artifact={"auto_approval": "requires_parent_approval"},
-            )
-        elif self.ask_only and decision.decision == "allow":
+        elif dec.decision == "deny":
+            reason = f"{dec.reason}{_BLOCKED_HINT}"
+        elif dec.decision == "ask" and self.spec.role == "subagent":
+            return None, None, ToolMessage(content=f"此操作需要人工审批，请由父 Agent 重新发起。{dec.reason}", name=call["name"], tool_call_id=call["id"], status="error", artifact={"auto_approval": "requires_parent_approval"})
+        elif self.ask_only and dec.decision == "allow":
             reason = "已退回 Ask；请在当前权限模式下重新发起操作。"
-        elif decision in REVOCABLE and self.rule(call, thread_id=thread) != decision:
+        elif dec in REVOCABLE and self.rule(call, thread_id=thread) != dec:
             reason = _REVOKED
         else:
-            before = "approved" if decision.decision == "ask" else "pending"
-            return key, before, None
+            return key, ("approved" if dec.decision == "ask" else "pending"), None
         return None, None, ToolMessage(content=reason, name=call["name"], tool_call_id=call["id"], status="error")
 
     def is_call_approved_for_batch(self, message: AIMessage, call: dict[str, Any]) -> bool:
-        """Read-only check mirroring `_before_tool` (including REVOCABLE, fingerprint, and claim state)."""
         if self.controller.cancel_requested:
             return False
         try:
@@ -406,106 +309,74 @@ class AutoApprovalMiddleware(HumanInTheLoopMiddleware):
         key, before, blocked = self._check_call_decision(thread, message, call)
         if blocked is not None:
             return False
-        if key is None:
-            return True
-        _, fingerprint = self._policy()
-        return self.journal.can_claim(key, before, fingerprint)
+        return True if key is None else self.journal.can_claim(key, before, self._policy()[1])
 
     def _before_tool_single(self, request, thread, message):
         call = request.tool_call
         if self.controller.cancel_requested:
-            return None, ToolMessage(
-                content="Cancelled by user.", name=call["name"], tool_call_id=call["id"], status="error",
-            )
+            return None, ToolMessage(content="Cancelled by user.", name=call["name"], tool_call_id=call["id"], status="error")
         key, before, blocked = self._check_call_decision(thread, message, call)
-        if blocked is not None:
+        if blocked is not None or key is None:
             return None, blocked
-        if key is None:
-            return None, None
         interactive = call["name"] == "request_human_input" and call["name"] not in self.custom
-        _, fingerprint = self._policy()
-        reason = self.journal.claim(key, before, fingerprint, interactive=interactive)
-        if reason is None:
-            return (None if interactive else key), None
-        return None, ToolMessage(content=reason, name=call["name"], tool_call_id=call["id"], status="error")
+        reason = self.journal.claim(key, before, self._policy()[1], interactive=interactive)
+        return ((None if interactive else key), None) if reason is None else (None, ToolMessage(content=reason, name=call["name"], tool_call_id=call["id"], status="error"))
 
     def _before_tool(self, request):
-        call = request.tool_call
-        thread = request.runtime.config["configurable"]["thread_id"]
-        message = next((m for m in reversed(request.state["messages"]) if isinstance(m, AIMessage)), None)
-        if message is None:
-            return None, ToolMessage(
-                content="缺少审批上下文，操作已阻止。", name=call["name"], tool_call_id=call["id"], status="error",
-            )
-        call_id = str(call.get("id") or "")
-        coordinator = self._edit_coordinator
-        if coordinator is not None and call_id:
+        call, thread = request.tool_call, request.runtime.config["configurable"]["thread_id"]
+        msg = next((m for m in reversed(request.state["messages"]) if isinstance(m, AIMessage)), None)
+        if msg is None:
+            return None, ToolMessage(content="缺少审批上下文，操作已阻止。", name=call["name"], tool_call_id=call["id"], status="error")
+        cid = str(call.get("id") or "")
+        if (coord := self._edit_coordinator) is not None and cid:
             with self._batch_lock:
-                # Prune any orphaned preclaims whose plan is no longer registered.
-                for stale_id in [cid for cid in self._preclaimed if coordinator.plan_for(cid) is None]:
-                    self._preclaimed.pop(stale_id, None)
-                if call_id in self._preclaimed:
-                    return self._preclaimed.pop(call_id)
-                plan = coordinator.plan_for(call_id)
+                for stale in [k for k in self._preclaimed if coord.plan_for(k) is None]:
+                    self._preclaimed.pop(stale, None)
+                if cid in self._preclaimed:
+                    return self._preclaimed.pop(cid)
+                plan = coord.plan_for(cid)
                 if plan is not None and len(plan.call_ids) >= 2:
-                    if self.controller.cancel_requested and not coordinator.has_committed(call_id):
-                        coordinator.invalidate_plan(plan)
-                        return None, ToolMessage(
-                            content="Cancelled by user.", name=call["name"], tool_call_id=call_id, status="error",
-                        )
-                    calls_by_id = {
-                        str(item.get("id") or ""): item
-                        for item in (message.tool_calls or ())
-                        if isinstance(item, dict) and item.get("id")
-                    }
+                    if self.controller.cancel_requested and not coord.has_committed(cid):
+                        coord.invalidate_plan(plan)
+                        return None, ToolMessage(content="Cancelled by user.", name=call["name"], tool_call_id=cid, status="error")
+                    by_id = {str(i.get("id") or ""): i for i in (msg.tool_calls or ()) if isinstance(i, dict) and i.get("id")}
                     checked: list[tuple[str, str | None, str | None]] = []
                     all_ok = True
-                    for cid in plan.call_ids:
-                        peer = calls_by_id.get(cid)
-                        if peer is None:
+                    for peer_id in plan.call_ids:
+                        if (peer := by_id.get(peer_id)) is None:
                             all_ok = False
                             break
-                        pkey, pbefore, pblocked = self._check_call_decision(thread, message, peer)
-                        if pblocked is not None:
+                        pk, pb, pblk = self._check_call_decision(thread, msg, peer)
+                        if pblk is not None:
                             all_ok = False
                             break
-                        checked.append((cid, pkey, pbefore))
-                    if all_ok:
-                        _, fingerprint = self._policy()
-                        to_claim = [
-                            (pkey, pbefore)
-                            for _, pkey, pbefore in checked
-                            if pkey is not None and pbefore is not None
-                        ]
-                        if not self.journal.claim_batch(to_claim, fingerprint):
-                            caller_key: str | None = None
-                            for cid, pkey, _ in checked:
-                                if cid == call_id:
-                                    caller_key = pkey
-                                else:
-                                    self._preclaimed[cid] = (pkey, None)
-                            return caller_key, None
-                    coordinator.invalidate_plan(plan)
-        return self._before_tool_single(request, thread, message)
+                        checked.append((peer_id, pk, pb))
+                    if all_ok and not self.journal.claim_batch([(pk, pb) for _, pk, pb in checked if pk and pb], self._policy()[1]):
+                        caller_key: str | None = None
+                        for peer_id, pk, _ in checked:
+                            if peer_id == cid:
+                                caller_key = pk
+                            else:
+                                self._preclaimed[peer_id] = (pk, None)
+                        return caller_key, None
+                    coord.invalidate_plan(plan)
+        return self._before_tool_single(request, thread, msg)
 
     @contextmanager
     def delegation_context(self, request):
         if request.tool_call["name"] != "start_task":
             yield
             return
-        # Root harvests the real user turn. Nested agents must forward the Root
-        # authorization already stored on their controller — never replace it
-        # with the model-written task description in this thread.
         if getattr(self.spec, "role", "main") == "subagent" or getattr(self.spec, "depth", 0) > 0:
-            root_user = (getattr(self.controller, "approval_user_request", None) or "").strip()
-            token = delegating_user_request.set(root_user)
+            val = (getattr(self.controller, "approval_user_request", None) or "").strip()
         else:
             texts = user_texts(request.state["messages"])
-            token = delegating_user_request.set(texts[-1] if texts else "")
+            val = texts[-1] if texts else ""
+        tok = delegating_user_request.set(val)
         try:
             yield
         finally:
-            delegating_user_request.reset(token)
+            delegating_user_request.reset(tok)
 
     def wrap_tool_call(self, request, handler):
         key, blocked = self._before_tool(request)

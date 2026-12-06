@@ -15,16 +15,21 @@ from agent.runtime.permissions import PermissionMode
 _USAGE = "Usage: /mcp, /mcp enable, /mcp disable, /mcp add, /mcp remove <name>, /mcp test <name>, /mcp tools <name>"
 _DISABLED_HINT = "MCP is disabled. Run /mcp enable first."
 _MCP_OPERATION_RUNNING = "MCP operation running"
+_SWITCH_STATUS_PREFIXES = ("MCP:", "MCP enable", "MCP disable", "MCP update failed", "MCP tool update")
+_REPLACEABLE_STATUSES = frozenset({
+    _MCP_OPERATION_RUNNING, "MCP enable queued", "MCP disable queued",
+    "MCP change queued until the current run reaches a safe point",
+    "MCP update failed", "MCP tool update failed; retry at the next safe point", "MCP config error",
+})
 
 
 class MCPController:
     """Owns MCP background operation generation, busy state, and publish coalescing."""
 
     def __init__(self) -> None:
-        self.busy = False
+        self.busy = self.quiet_settled = False
         self.operation_id = 0
         self.operation: asyncio.Task[object] | None = None
-        self.quiet_settled = False
         self.publish_revision: int | None = None
         self.publish_outcome: str | None = None
         self._switch_lock: asyncio.Lock | None = None
@@ -36,11 +41,16 @@ class MCPController:
             self._switch_lock = asyncio.Lock()
         return self._switch_lock
 
+    @property
+    def publish_lock(self) -> asyncio.Lock:
+        if self._publish_lock is None:
+            self._publish_lock = asyncio.Lock()
+        return self._publish_lock
+
     def try_begin(self, *, force: bool = False) -> int | None:
         if self.busy and not force:
             return None
-        self.busy = True
-        self.quiet_settled = False
+        self.busy, self.quiet_settled = True, False
         self.operation_id += 1
         return self.operation_id
 
@@ -51,34 +61,23 @@ class MCPController:
     def owns(self, operation_id: int) -> bool:
         return self.operation_id == operation_id
 
-    @property
-    def publish_lock(self) -> asyncio.Lock:
-        if self._publish_lock is None:
-            self._publish_lock = asyncio.Lock()
-        return self._publish_lock
-
     def cached_publish(self, revision: int, *, dirty: bool) -> str | None:
         if self.publish_revision != revision:
             return None
-        if self.publish_outcome == "failed":
-            return "failed"
-        if self.publish_outcome == "applied" and not dirty:
-            return "applied"
+        if self.publish_outcome == "failed" or (self.publish_outcome == "applied" and not dirty):
+            return self.publish_outcome
         return None
 
     def remember_publish(self, revision: int, outcome: str, *, current_revision: int) -> None:
         if current_revision == revision:
-            self.publish_revision = revision
-            self.publish_outcome = outcome
+            self.publish_revision, self.publish_outcome = revision, outcome
 
 
 async def handle_mcp_command(app: Any, arg: str) -> None:
-    manager = getattr(app.runner, "mcp", None)
-    if manager is None:
+    if (manager := getattr(app.runner, "mcp", None)) is None:
         app.state.add_system("MCP is not available in this session.", error=True)
         return
-    text = arg.strip()
-    if not text:
+    if not (text := arg.strip()):
         _show_mcp_status(app, manager, panel=True)
         return
     command, _, rest = text.partition(" ")
@@ -86,8 +85,8 @@ async def handle_mcp_command(app: Any, arg: str) -> None:
     if command in {"enable", "disable"}:
         if rest:
             app.state.add_system(f"Usage: /mcp {command}", error=True)
-            return
-        await _set_mcp_enabled(app, command == "enable")
+        else:
+            await _set_mcp_enabled(app, command == "enable")
         return
     if manager.config_error:
         app.state.add_system(manager.describe(), error=True)
@@ -103,20 +102,15 @@ async def handle_mcp_command(app: Any, arg: str) -> None:
         else:
             _begin_add(app)
         return
-    if command == "remove":
-        if not rest or " " in rest:
-            app.state.add_system("Usage: /mcp remove <name>", error=True)
-            return
-        await _wait_operation(app, _start_operation(app, partial(manager.remove, rest)))
-        return
-    if command in {"test", "tools"}:
+    if command in {"remove", "test", "tools"}:
         if not rest or " " in rest:
             app.state.add_system(f"Usage: /mcp {command} <name>", error=True)
             return
         if command == "tools":
             _show_tools(app, manager, rest)
         else:
-            await _wait_operation(app, _start_operation(app, partial(manager.test, rest)))
+            fn = manager.remove if command == "remove" else manager.test
+            await _wait_operation(app, _start_operation(app, partial(fn, rest)))
         return
     app.state.add_system(_USAGE, error=True)
 
@@ -131,16 +125,9 @@ def _begin_add(app: Any) -> None:
         return
 
     def _after_name(_ctrl: Any, res: ModalResult[str]) -> None:
-        if not res.submitted:
-            _cancel_add(app)
-            return
-        _step_transport(app, {"name": res.value or ""})
+        _step_transport(app, {"name": res.value or ""}) if res.submitted else _cancel_add(app)
 
-    app.dialogs.show_prompt(
-        "Add MCP server",
-        kind="mcp_name", field_id="name", label="Name",
-        question="Unique server name.", on_finish=_after_name,
-    )
+    app.dialogs.show_prompt("Add MCP server", kind="mcp_name", field_id="name", label="Name", question="Unique server name.", on_finish=_after_name)
 
 
 def _step_transport(app: Any, draft: dict[str, str]) -> None:
@@ -150,35 +137,24 @@ def _step_transport(app: Any, draft: dict[str, str]) -> None:
             return
         transport = str(res.value or "")
         next_draft = {**draft, "transport": transport}
-        if transport == "stdio":
-            question, label = "Host command, outside the sandbox. Example: python server.py", "Host command"
-        else:
-            question, label = "URL, for example https://mcp.example.com/mcp", "URL"
+        q, lbl = (
+            ("Host command, outside the sandbox. Example: python server.py", "Host command")
+            if transport == "stdio" else ("URL, for example https://mcp.example.com/mcp", "URL")
+        )
 
-        def _after_target(_c: Any, target_res: ModalResult[str]) -> None:
-            if not target_res.submitted:
+        def _after_target(_c: Any, tres: ModalResult[str]) -> None:
+            if not tres.submitted:
                 _cancel_add(app)
                 return
-            with_target = {**next_draft, "target": target_res.value or ""}
-            if transport == "stdio":
-                _ask_confirm(app, with_target)
-            else:
-                _step_auth(app, with_target)
+            wt = {**next_draft, "target": tres.value or ""}
+            (_ask_confirm if transport == "stdio" else _step_auth)(app, wt)
 
-        app.dialogs.show_prompt(
-            "Add MCP server",
-            kind="mcp_target", field_id="target", label=label,
-            question=question, on_finish=_after_target,
-        )
+        app.dialogs.show_prompt("Add MCP server", kind="mcp_target", field_id="target", label=lbl, question=q, on_finish=_after_target)
 
     app.dialogs.show_select(
         "Add MCP server",
-        [
-            {"value": "streamable_http", "label": "Streamable HTTP", "description": "Remote URL"},
-            {"value": "stdio", "label": "stdio", "description": "Command on this host"},
-        ],
-        kind="mcp_transport", field_id="transport", label="Transport",
-        question=f"How should {draft['name']} connect?", on_finish=_after_transport,
+        [{"value": "streamable_http", "label": "Streamable HTTP", "description": "Remote URL"}, {"value": "stdio", "label": "stdio", "description": "Command on this host"}],
+        kind="mcp_transport", field_id="transport", label="Transport", question=f"How should {draft['name']} connect?", on_finish=_after_transport,
     )
 
 
@@ -192,17 +168,10 @@ def _step_auth(app: Any, draft: dict[str, str]) -> None:
         if auth != "bearer":
             _ask_confirm(app, next_draft)
             return
-
-        def _after_token(_c: Any, tok_res: ModalResult[str]) -> None:
-            if not tok_res.submitted:
-                _cancel_add(app)
-                return
-            _ask_confirm(app, {**next_draft, "token_env": tok_res.value or ""})
-
         app.dialogs.show_prompt(
-            "Add MCP server",
-            kind="mcp_token", field_id="token_env", label="Environment variable",
-            question="Environment variable name. Do not paste the token.", on_finish=_after_token,
+            "Add MCP server", kind="mcp_token", field_id="token_env", label="Environment variable",
+            question="Environment variable name. Do not paste the token.",
+            on_finish=lambda _c, tr: _ask_confirm(app, {**next_draft, "token_env": tr.value or ""}) if tr.submitted else _cancel_add(app),
         )
 
     app.dialogs.show_select(
@@ -212,8 +181,7 @@ def _step_auth(app: Any, draft: dict[str, str]) -> None:
             {"value": "bearer", "label": "Bearer token", "description": "Read from an environment variable"},
             {"value": "oauth", "label": "OAuth", "description": "FastMCP opens a browser"},
         ],
-        kind="mcp_auth", field_id="auth", label="Auth",
-        question="Bearer uses an environment variable. OAuth opens a browser.", on_finish=_after_auth,
+        kind="mcp_auth", field_id="auth", label="Auth", question="Bearer uses an environment variable. OAuth opens a browser.", on_finish=_after_auth,
     )
 
 
@@ -221,19 +189,11 @@ def _ask_confirm(app: Any, draft: dict[str, str]) -> None:
     if app.runner.permission_mode() is PermissionMode.ALLOW:
         _commit_add(app, draft)
         return
-
-    def _after_confirm(_ctrl: Any, res: ModalResult[bool]) -> None:
-        if not res.submitted or not res.value:
-            _cancel_add(app)
-            return
-        _commit_add(app, draft)
-
     app.dialogs.show_confirm(
-        "Add this MCP server?", _summary(draft),
-        kind="mcp_confirm", label="Save",
-        confirm_label="Add server", cancel_label="Cancel",
-        confirm_description="Save and connect", cancel_description="No change",
-        confirm_value="add", cancel_value="cancel", on_finish=_after_confirm,
+        "Add this MCP server?", _summary(draft), kind="mcp_confirm", label="Save",
+        confirm_label="Add server", cancel_label="Cancel", confirm_description="Save and connect", cancel_description="No change",
+        confirm_value="add", cancel_value="cancel",
+        on_finish=lambda _c, res: _commit_add(app, draft) if (res.submitted and res.value) else _cancel_add(app),
     )
 
 
@@ -254,28 +214,22 @@ def _summary(draft: dict[str, str]) -> str:
 def _commit_add(app: Any, draft: dict[str, str]) -> None:
     transport = draft.get("transport") or ""
     fields: dict[str, Any] = {
-        "name": draft.get("name") or "",
-        "transport": transport,
-        "auth_type": draft.get("auth") or "none",
-        "token_env": draft.get("token_env") or "",
+        "name": draft.get("name") or "", "transport": transport,
+        "auth_type": draft.get("auth") or "none", "token_env": draft.get("token_env") or "",
         ("command" if transport == "stdio" else "url"): draft.get("target") or "",
     }
     _start_operation(app, partial(app.runner.mcp.add_from_fields, authorize_secrets=True, **fields))
 
 
 def _cli_exiting(app: Any) -> bool:
-    lifecycle = getattr(app, "lifecycle", None)
-    return lifecycle is not None and lifecycle.exiting
+    return bool((lc := getattr(app, "lifecycle", None)) is not None and lc.exiting)
 
 
-def _start_operation(
-    app: Any, operation: Any, *, quiet_success: bool = False, force: bool = False,
-) -> asyncio.Task | None:
+def _start_operation(app: Any, operation: Any, *, quiet_success: bool = False, force: bool = False) -> asyncio.Task | None:
     if _cli_exiting(app):
         return None
-    controller: MCPController = app.mcp_controller
-    op_id = controller.try_begin(force=force)
-    if op_id is None:
+    ctrl: MCPController = app.mcp_controller
+    if (op_id := ctrl.try_begin(force=force)) is None:
         app.set_status("MCP operation still running")
         return None
     app.set_status(_MCP_OPERATION_RUNNING, transient=False)
@@ -310,17 +264,13 @@ def _start_operation(
             app.state.add_system(f"MCP operation failed: {str(exc)[:400]}", error=True)
             app.set_status("MCP operation failed; you can retry", transient=False)
         finally:
-            controller.finish(op_id)
+            ctrl.finish(op_id)
             if not _cli_exiting(app):
                 app.application.invalidate()
 
-    lifecycle = getattr(app, "lifecycle", None)
-    controller.operation = (
-        asyncio.create_task(run())
-        if lifecycle is None
-        else lifecycle.spawn(run(), stop=TaskStop.OBSERVE, name="mcp-operation")
-    )
-    return controller.operation
+    lc = getattr(app, "lifecycle", None)
+    ctrl.operation = asyncio.create_task(run()) if lc is None else lc.spawn(run(), stop=TaskStop.OBSERVE, name="mcp-operation")
+    return ctrl.operation
 
 
 async def _wait_operation(app: Any, task: asyncio.Task | None) -> None:
@@ -341,7 +291,7 @@ def _apply_when_idle_worker(runner: Any) -> list[Any] | None:
 def disabled_status_text(manager: Any) -> str:
     count = len(manager.list_servers()) + len(manager.invalid_servers())
     summary = "No MCP servers are configured." if count == 0 else ("1 server configured." if count == 1 else f"{count} servers configured.")
-    return "\n".join(["MCP: Disabled", "", summary, "Connections and tools are inactive."])
+    return f"MCP: Disabled\n\n{summary}\nConnections and tools are inactive."
 
 
 def _queued_switch_text(enabled: bool, *, approval: bool) -> str:
@@ -354,10 +304,9 @@ def _queued_switch_text(enabled: bool, *, approval: bool) -> str:
 def _switch_block_reason(app: Any) -> str | None:
     if getattr(app.state, "running", False):
         return "running"
-    current = app.runner.current_interrupt()
-    if current is None:
+    if (cur := app.runner.current_interrupt()) is None:
         return None
-    return "approval" if current.kind is InterruptKind.WAITING_CONFIRMATION else "busy"
+    return "approval" if cur.kind is InterruptKind.WAITING_CONFIRMATION else "busy"
 
 
 async def _set_mcp_enabled(app: Any, enabled: bool) -> None:
@@ -403,39 +352,31 @@ def _finish_quiet_success(app: Any, op_id: int, epoch: int) -> None:
 
 
 def _switch_status_visible(app: Any) -> bool:
-    texts = [getattr(app, "status", "") or "", getattr(getattr(app, "state", None), "status", "") or ""]
-    return any(
-        t.startswith(("MCP:", "MCP enable", "MCP disable", "MCP update failed", "MCP tool update"))
-        for t in texts
-    )
+    return any(t.startswith(_SWITCH_STATUS_PREFIXES) for t in (getattr(app, "status", "") or "", getattr(getattr(app, "state", None), "status", "") or ""))
 
 
 def _announce_published_switch(app: Any) -> None:
-    manager = app.runner.mcp
-    if manager.consume_switch_notice() is not None:
-        _show_mcp_status(app, manager)
+    if app.runner.mcp.consume_switch_notice() is not None:
+        _show_mcp_status(app, app.runner.mcp)
 
 
 async def _coalesced_publish(app: Any) -> str:
     async with app.mcp_controller.publish_lock:
         manager = app.runner.mcp
-        revision = manager.toolset_revision
-        if (cached := app.mcp_controller.cached_publish(revision, dirty=manager.toolset_dirty())) is not None:
+        rev = manager.toolset_revision
+        if (cached := app.mcp_controller.cached_publish(rev, dirty=manager.toolset_dirty())) is not None:
             return cached
         outcome = await _publish_mcp_toolset(app)
-        app.mcp_controller.remember_publish(revision, outcome, current_revision=manager.toolset_revision)
+        app.mcp_controller.remember_publish(rev, outcome, current_revision=manager.toolset_revision)
         return outcome
 
 
 async def _publish_mcp_toolset(app: Any) -> str:
-    if _switch_block_reason(app) is not None:
-        return "queued"
-    events = await app._run_blocking(_apply_when_idle_worker, app.runner)
-    if events is None:
+    if _switch_block_reason(app) is not None or (events := await app._run_blocking(_apply_when_idle_worker, app.runner)) is None:
         return "queued"
     for event in events:
         app.run_events._apply_event(event, announce=False)
-    if any(getattr(event, "type", "") == "runtime_config_failed" for event in events):
+    if any(getattr(e, "type", "") == "runtime_config_failed" for e in events):
         return "failed"
     return "queued" if app.runner.mcp.toolset_dirty() else "applied"
 
@@ -457,13 +398,9 @@ async def _report_switch(app: Any, enabled: bool, epoch: int) -> None:
 
 
 def _show_mcp_switch_notice(app: Any, text: str) -> None:
-    if _shown_status(app) in {
-        _MCP_OPERATION_RUNNING, "MCP enable queued", "MCP disable queued",
-        "MCP change queued until the current run reaches a safe point",
-        "MCP update failed", "MCP tool update failed; retry at the next safe point", "MCP config error",
-    }:
-        previous = "Working…  Esc to cancel" if app.state.running else ("Waiting for input" if app.dialogs.current is not None else "Ready")
-        app.set_status(previous, transient=False)
+    if _shown_status(app) in _REPLACEABLE_STATUSES:
+        prev = "Working…  Esc to cancel" if app.state.running else ("Waiting for input" if app.dialogs.current is not None else "Ready")
+        app.set_status(prev, transient=False)
     app.set_status(text)
 
 
@@ -490,15 +427,12 @@ def _enabled_listing(manager: Any) -> tuple[str, tuple[tuple[int, int, str], ...
     rows = [
         (s.config.name, "failed" if s.status is ServerStatus.ERROR else s.status.value, s.tool_count if s.status is ServerStatus.CONNECTED else 0)
         for s in manager.list_servers()
-    ]
-    rows.extend((name, "failed", 0) for name in manager.invalid_servers())
-    lines = ["MCP: Enabled", "", "Servers:"]
-    spans: list[tuple[int, int, str]] = []
+    ] + [(name, "failed", 0) for name in manager.invalid_servers()]
+    lines, spans = ["MCP: Enabled", "", "Servers:"], []
     if not rows:
         lines.append("  (none)")
     else:
-        name_w = max(len(n) for n, _, _ in rows)
-        status_w = max(len(st) for _, st, _ in rows)
+        name_w, status_w = max(len(n) for n, _, _ in rows), max(len(st) for _, st, _ in rows)
         offset = len("\n".join(lines)) + 1
         for name, status, count in rows:
             prefix = f"  {name:<{name_w}}  "
@@ -510,19 +444,17 @@ def _enabled_listing(manager: Any) -> tuple[str, tuple[tuple[int, int, str], ...
 
 
 def _show_tools(app: Any, manager: Any, name: str) -> None:
-    state = manager.get(name)
-    if state is None:
+    if (state := manager.get(name)) is None:
         app.state.add_system(manager.invalid_message(name) or f"No MCP server named {name}.", error=True)
         return
     if not state.tools:
-        app.state.add_command_panel(f"/mcp tools {name}", "\n".join([
-            f"{name} is {state.status.value}. {state.error}".strip(),
-            *(f"Warning: {note}" for note in state.warnings),
-        ]))
+        app.state.add_command_panel(f"/mcp tools {name}", "\n".join([f"{name} is {state.status.value}. {state.error}".strip(), *(f"Warning: {n}" for n in state.warnings)]))
         return
-    lines = [f"{name} · {state.status.value} · {len(state.tools)} tools"]
-    lines.extend(f"- {t.name}: {' '.join((t.description or '').split())[:180]}" for t in state.tools)
-    lines.extend(f"Warning: {note}" for note in state.warnings)
+    lines = [
+        f"{name} · {state.status.value} · {len(state.tools)} tools",
+        *(f"- {t.name}: {' '.join((t.description or '').split())[:180]}" for t in state.tools),
+        *(f"Warning: {n}" for n in state.warnings),
+    ]
     app.state.add_command_panel(f"/mcp tools {name}", "\n".join(lines))
 
 
@@ -534,7 +466,7 @@ async def _apply_when_idle(app: Any, *, announce_status: bool = True) -> bool:
         return False
     for event in events:
         app.run_events._apply_event(event, announce=False)
-    if any(getattr(event, "type", "") == "runtime_config_failed" for event in events):
+    if any(getattr(e, "type", "") == "runtime_config_failed" for e in events):
         if announce_status and not _switch_status_visible(app):
             app.set_status("MCP tool update failed; retry at the next safe point", transient=False)
         return False

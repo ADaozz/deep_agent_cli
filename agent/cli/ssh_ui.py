@@ -24,42 +24,28 @@ _USAGE = (
 
 
 def _ssh_busy(app: Any) -> bool:
-    task = getattr(app, "_ssh_task", None)
-    return task is not None and not task.done()
+    return (task := getattr(app, "_ssh_task", None)) is not None and not task.done()
 
 
 def _format_status(app: Any) -> str:
-    runner = app.runner
-    status = runner.ssh_status()
-    profiles, errors = runner.ssh.list_profiles()
+    status = app.runner.ssh_status()
+    profiles, errors = app.runner.ssh.list_profiles()
     lines: list[str] = []
     if status.get("active"):
         state = "connected" if status.get("connected") else f"DISCONNECTED ({status.get('disconnect_reason') or 'lost'})"
+        forwards = status.get("forwards") or {}
         lines.extend([
             f"Active target: {status['alias']} ({status['target']}) · {state}",
             f"Remote dir:    {status['remote_dir']} · scope={status['scope']} (no local bwrap sandbox)",
             f"Remote host:   {status.get('os_name', 'unknown')} · user={status.get('user', 'unknown')}",
+            "Port forwards: " + (", ".join(f"127.0.0.1:{lp}→remote:{rp}" for lp, rp in sorted(forwards.items())) if forwards else "none"),
         ])
-        forwards = status.get("forwards") or {}
-        lines.append(
-            "Port forwards: " + (
-                ", ".join(f"127.0.0.1:{lp}→remote:{rp}" for lp, rp in sorted(forwards.items()))
-                if forwards else "none"
-            )
-        )
-        remote_svcs = [s for s in (getattr(app.companion, "services", ()) or ()) if str(getattr(s, "target", "")).startswith("ssh:")]
-        if remote_svcs:
-            lines.append("Remote services: " + ", ".join(
-                f"{s.name}(PID {s.pid}{''.join(f' :{p}' for p in s.ports)})" for s in remote_svcs[:6]
-            ))
+        if (remote_svcs := [s for s in (getattr(app.companion, "services", ()) or ()) if str(getattr(s, "target", "")).startswith("ssh:")]):
+            lines.append("Remote services: " + ", ".join(f"{s.name}(PID {s.pid}{''.join(f' :{p}' for p in s.ports)})" for s in remote_svcs[:6]))
     else:
         lines.append("Active target: local workspace (not connected to SSH)")
     if profiles:
-        lines.extend(["", "Available hosts:"])
-        lines.extend(
-            f"  {p.alias}  {p.display_target()}  dir={p.remote_dir}  [{p.source}{' · cred' if p.credential_ref else ''}]"
-            for p in profiles
-        )
+        lines.extend(["", "Available hosts:", *(f"  {p.alias}  {p.display_target()}  dir={p.remote_dir}  [{p.source}{' · cred' if p.credential_ref else ''}]" for p in profiles)])
     lines.extend(f"Config error ({alias}): {err}" for alias, err in errors.items())
     return "\n".join(lines)
 
@@ -72,19 +58,19 @@ def _open_menu(app: Any) -> None:
         alias = status["alias"]
         if not status.get("connected"):
             options.append({"value": "reconnect", "label": f"Reconnect · {alias}", "description": f"Reconnect to {status['target']}"})
-        options.append({"value": "disconnect", "label": f"Disconnect · {alias}", "description": "Return to local workspace execution"})
-        options.append({"value": "status", "label": "Show SSH status & forwards", "description": f"{status['remote_dir']} · scope={status['scope']}"})
+        options.extend([
+            {"value": "disconnect", "label": f"Disconnect · {alias}", "description": "Return to local workspace execution"},
+            {"value": "status", "label": "Show SSH status & forwards", "description": f"{status['remote_dir']} · scope={status['scope']}"},
+        ])
     for p in profiles:
-        marker = " · active" if status.get("active") and status.get("alias") == p.alias else ""
-        options.append({"value": f"connect:{p.alias}", "label": f"Connect · {p.alias}{marker}", "description": f"{p.display_target()} ({p.remote_dir}) [{p.source}]"})
+        mark = " · active" if status.get("active") and status.get("alias") == p.alias else ""
+        options.append({"value": f"connect:{p.alias}", "label": f"Connect · {p.alias}{mark}", "description": f"{p.display_target()} ({p.remote_dir}) [{p.source}]"})
     options.append({"value": "add", "label": "Add SSH host profile", "description": "Save non-sensitive host metadata to ~/.deep-agent/ssh.json"})
     if any(p.source == "saved" for p in profiles):
         options.append({"value": "remove", "label": "Remove saved SSH host", "description": "Delete a saved host from ~/.deep-agent/ssh.json"})
-
     title = f"SSH ({status['alias']})" if status.get("active") else "SSH remote hosts"
     question = (
-        f"Connected to {status['alias']} ({status['target']})."
-        if status.get("active") and status.get("connected")
+        f"Connected to {status['alias']} ({status['target']})." if status.get("active") and status.get("connected")
         else (f"Disconnected from {status['alias']}. Reconnect or return to local." if status.get("active")
               else "Connect to a remote SSH host or manage saved profiles.")
     )
@@ -93,30 +79,24 @@ def _open_menu(app: Any) -> None:
         if not res.submitted:
             app.set_status("SSH action cancelled")
             return
-        action = str(res.value or "")
-        if action == "disconnect":
+        act = str(res.value or "")
+        if act == "disconnect":
             app.lifecycle.spawn(_begin_disconnect(app, force=False, keep_bg=False, stop_services=False), stop=TaskStop.CANCEL, name="ssh-disconnect")
-        elif action == "reconnect":
-            if (profile := app.runner.ssh.active_profile) is not None:
-                _spawn_connect(app, profile, is_reconnect=True)
-        elif action == "status":
+        elif act == "reconnect" and (prof := app.runner.ssh.active_profile) is not None:
+            _spawn_connect(app, prof, is_reconnect=True)
+        elif act == "status":
             app.state.add_command_panel("/ssh status", _format_status(app))
-        elif action == "add":
+        elif act == "add":
             _begin_add_wizard(app)
-        elif action == "remove":
+        elif act == "remove":
             _begin_remove_picker(app)
-        elif action.startswith("connect:"):
+        elif act.startswith("connect:"):
             try:
-                profile = app.runner.ssh.resolve_spec(action.removeprefix("connect:"))
+                _spawn_connect(app, app.runner.ssh.resolve_spec(act.removeprefix("connect:")))
             except SSHConfigError as exc:
                 app.state.add_system(str(exc), error=True)
-            else:
-                _spawn_connect(app, profile)
 
-    app.dialogs.show_select(
-        title, options, kind="ssh_menu", field_id="action", label="Action",
-        question=question, on_finish=_on_action, status="Select an SSH action", panel_hint=True,
-    )
+    app.dialogs.show_select(title, options, kind="ssh_menu", field_id="action", label="Action", question=question, on_finish=_on_action, status="Select an SSH action", panel_hint=True)
 
 
 def _parse_port_forward(spec: str) -> tuple[int, int]:
@@ -131,12 +111,8 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
     if app.sessions.waiting:
         app.set_status(app.sessions.wait_status(), transient=False)
         return
-    text = arg.strip()
-    if not text:
-        if app.dialogs.current is not None:
-            app.set_status("Finish the current interaction before opening /ssh")
-        else:
-            _open_menu(app)
+    if not (text := arg.strip()):
+        app.set_status("Finish the current interaction before opening /ssh") if app.dialogs.current is not None else _open_menu(app)
         return
     try:
         tokens = shlex.split(text)
@@ -147,7 +123,6 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         _open_menu(app)
         return
     cmd, rest = tokens[0].lower(), tokens[1:]
-
     if cmd == "status":
         app.state.add_command_panel("/ssh status", _format_status(app))
         return
@@ -155,8 +130,8 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         force, keep_bg, stop_services = "--force" in rest, "--keep-bg" in rest, "--stop-services" in rest
         if any(t not in {"--force", "--keep-bg", "--stop-services"} for t in rest) or (keep_bg and stop_services):
             app.state.add_system("Usage: /ssh disconnect [--force] [--keep-bg|--stop-services]", error=True)
-            return
-        await _begin_disconnect(app, force=force, keep_bg=keep_bg, stop_services=stop_services)
+        else:
+            await _begin_disconnect(app, force=force, keep_bg=keep_bg, stop_services=stop_services)
         return
     if cmd == "reconnect":
         if rest:
@@ -167,25 +142,16 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
             _spawn_connect(app, active.profile, is_reconnect=True)
         return
     if cmd == "add":
-        if app.dialogs.current is not None:
-            app.set_status("Finish the current interaction before adding an SSH host")
-        else:
-            _begin_add_wizard(app)
+        app.set_status("Finish the current interaction before adding an SSH host") if app.dialogs.current is not None else _begin_add_wizard(app)
         return
     if cmd in {"remove", "rm"}:
         if not rest:
-            if app.dialogs.current is not None:
-                app.set_status("Finish the current interaction before removing an SSH host")
-            else:
-                _begin_remove_picker(app)
-            return
-        if len(rest) != 1:
+            app.set_status("Finish the current interaction before removing an SSH host") if app.dialogs.current is not None else _begin_remove_picker(app)
+        elif len(rest) != 1:
             app.state.add_system("Usage: /ssh remove <alias>", error=True)
-            return
-        if app.runner.ssh.remove_profile(rest[0]):
-            app.state.add_system(f"Removed saved SSH host '{rest[0]}'.")
         else:
-            app.state.add_system(f"No saved SSH host named '{rest[0]}'.", error=True)
+            ok = app.runner.ssh.remove_profile(rest[0])
+            app.state.add_system(f"Removed saved SSH host '{rest[0]}'." if ok else f"No saved SSH host named '{rest[0]}'.", error=not ok)
         return
     if cmd == "scope":
         if len(rest) != 1:
@@ -233,8 +199,7 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         except Exception as exc:  # noqa: BLE001
             app.state.add_system(f"SSH port unforward failed: {exc}", error=True)
             return
-        msg = f"Cancelled SSH port forward on local port {lp}." if removed else f"No active SSH port forward on local port {lp}."
-        app.state.add_system(msg, error=not removed)
+        app.state.add_system(f"Cancelled SSH port forward on local port {lp}." if removed else f"No active SSH port forward on local port {lp}.", error=not removed)
         return
     if cmd == "connect":
         if len(rest) != 1:
@@ -246,19 +211,15 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
     else:
         app.state.add_system(_USAGE, error=True)
         return
-
     if app.dialogs.current is not None:
         app.set_status("Finish the current interaction before connecting to SSH")
-        return
-    if _ssh_busy(app):
+    elif _ssh_busy(app):
         app.set_status("An SSH operation is already running")
-        return
-    try:
-        profile = app.runner.ssh.resolve_spec(spec)
-    except SSHConfigError as exc:
-        app.state.add_system(str(exc), error=True)
-        return
-    _spawn_connect(app, profile)
+    else:
+        try:
+            _spawn_connect(app, app.runner.ssh.resolve_spec(spec))
+        except SSHConfigError as exc:
+            app.state.add_system(str(exc), error=True)
 
 
 async def _run_transfer(app: Any, direction: str, src: str, dst: str) -> None:
@@ -279,22 +240,14 @@ async def _run_transfer(app: Any, direction: str, src: str, dst: str) -> None:
 
 
 async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_services: bool) -> None:
-    active_backend = app.runner.active_ssh_backend()
-    if active_backend is None:
+    if (active := app.runner.active_ssh_backend()) is None:
         app.state.add_system("Not connected to any SSH host.")
         return
     if (app.state.running or app.runner.executions.list_active()) and not force:
-        app.state.add_system(
-            "An agent run or interactive remote command is still active. Wait/cancel it first, or run /ssh disconnect --force.",
-            error=True,
-        )
+        app.state.add_system("An agent run or interactive remote command is still active. Wait/cancel it first, or run /ssh disconnect --force.", error=True)
         return
-    if keep_bg or stop_services:
+    if keep_bg or stop_services or not (services := await app._run_blocking(active.list_remote_services)):
         await _execute_disconnect(app, stop_services=stop_services, force=force)
-        return
-    services = await app._run_blocking(active_backend.list_remote_services)
-    if not services:
-        await _execute_disconnect(app, stop_services=False, force=force)
         return
     listing = "\n".join(f"  • {s.name} (PID {s.pid}{''.join(f' :{p}' for p in s.ports)})" for s in services[:8])
     extra = f"\n  … and {len(services) - 8} more" if len(services) > 8 else ""
@@ -304,13 +257,10 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
         if choice == "cancel":
             app.set_status("SSH disconnect cancelled" if res.submitted else "SSH action cancelled")
             return
-        app.lifecycle.spawn(
-            _execute_disconnect(app, stop_services=(choice == "stop"), force=force),
-            stop=TaskStop.CANCEL, name="ssh-disconnect",
-        )
+        app.lifecycle.spawn(_execute_disconnect(app, stop_services=(choice == "stop"), force=force), stop=TaskStop.CANCEL, name="ssh-disconnect")
 
     app.dialogs.show_select(
-        f"Disconnect SSH ({active_backend.profile.alias})",
+        f"Disconnect SSH ({active.profile.alias})",
         [
             {"value": "keep", "label": "Keep remote background services running and disconnect (Recommended)", "description": ""},
             {"value": "stop", "label": "Stop all CLI-started remote services and disconnect", "description": ""},
@@ -323,25 +273,21 @@ async def _begin_disconnect(app: Any, *, force: bool, keep_bg: bool, stop_servic
 
 
 async def _execute_disconnect(app: Any, *, stop_services: bool, force: bool = False) -> None:
-    active_backend = app.runner.active_ssh_backend()
-    alias = (
-        active_backend.profile.alias if active_backend is not None
-        else (app.runner.ssh.active_profile.alias if app.runner.ssh.active_profile else "remote")
-    )
+    active = app.runner.active_ssh_backend()
+    alias = active.profile.alias if active is not None else (app.runner.ssh.active_profile.alias if app.runner.ssh.active_profile else "remote")
     app.detach_process_input(announce=False, drop_pending=True)
     if force:
         if app.state.running:
             app.runner.request_cancel()
-        if active_backend is not None:
-            await app._run_blocking(active_backend.cleanup_executions, app.runner.thread_id)
+        if active is not None:
+            await app._run_blocking(active.cleanup_executions, app.runner.thread_id)
     app.runner.request_ssh_deactivate(stop_services=stop_services)
     events: list[Any] = []
     applied = await app._run_blocking(app.runner.apply_pending_config_if_idle, events.append, lock_timeout=1.0)
     for event in events:
         app.run_events._apply_event(event, announce=False)
     if applied:
-        suffix = " (stopped CLI-started remote services)" if stop_services else ""
-        app.state.add_system(f"Disconnected SSH [{alias}]{suffix}. Returned to local workspace.")
+        app.state.add_system(f"Disconnected SSH [{alias}]{' (stopped CLI-started remote services)' if stop_services else ''}. Returned to local workspace.")
         app.set_status("SSH disconnected · local mode")
         _trigger_git_refresh(app)
     else:
@@ -356,18 +302,13 @@ def _trigger_git_refresh(app: Any) -> None:
         app.companion.git_changed(summary)
         app._git_summary = summary
         app.application.invalidate()
+
     app.lifecycle.spawn(_refresh(), stop=TaskStop.CANCEL, name="ssh-git-refresh")
 
 
 def _spawn_connect(
-    app: Any,
-    profile: SSHHostProfile,
-    *,
-    secret: str | None = None,
-    save_storage: ManagedStorage | None = None,
-    verified_fingerprint: str = "",
-    skip_host_check: bool = False,
-    is_reconnect: bool = False,
+    app: Any, profile: SSHHostProfile, *, secret: str | None = None, save_storage: ManagedStorage | None = None,
+    verified_fingerprint: str = "", skip_host_check: bool = False, is_reconnect: bool = False,
 ) -> None:
     async def _run() -> None:
         app.set_status(f"Connecting to SSH {profile.alias} ({profile.display_target()})…", transient=False)
@@ -381,7 +322,7 @@ def _spawn_connect(
                 app.application.invalidate()
                 return
             if status.status == "unknown":
-                def _on_tofu(_ctrl: Any, res: ModalResult[bool]) -> None:
+                def _on_tofu(_c: Any, res: ModalResult[bool]) -> None:
                     if not res.submitted or not res.value:
                         app.set_status("SSH connection cancelled" if res.submitted else "SSH action cancelled")
                         return
@@ -394,54 +335,36 @@ def _spawn_connect(
 
                 app.dialogs.show_confirm(
                     "Verify SSH host key (TOFU)",
-                    f"Host {status.host}:{status.port} is not in ~/.ssh/known_hosts.\n"
-                    f"Key type: {status.key_type}\nFingerprint: {status.fingerprint}\nVerify this fingerprint before trusting.",
-                    kind="ssh_tofu", label="Host key",
-                    confirm_label="Trust key, save to ~/.ssh/known_hosts, and connect",
+                    f"Host {status.host}:{status.port} is not in ~/.ssh/known_hosts.\nKey type: {status.key_type}\nFingerprint: {status.fingerprint}\nVerify this fingerprint before trusting.",
+                    kind="ssh_tofu", label="Host key", confirm_label="Trust key, save to ~/.ssh/known_hosts, and connect",
                     cancel_label="Cancel connection", confirm_value="trust", cancel_value="cancel",
                     on_finish=_on_tofu, status="Confirm SSH host key fingerprint",
                 )
                 return
             fp = status.fingerprint
-
         try:
             if is_reconnect:
-                backend = await app._run_blocking(
-                    app.runner.ssh.prepare_reconnect, session_id=app.runner.thread_id,
-                    secret=secret, save_storage=save_storage,
-                )
+                backend = await app._run_blocking(app.runner.ssh.prepare_reconnect, session_id=app.runner.thread_id, secret=secret, save_storage=save_storage)
             else:
-                backend = await app._run_blocking(
-                    app.runner.ssh.prepare_connection, profile, session_id=app.runner.thread_id,
-                    secret=secret, save_storage=save_storage, verified_fingerprint=fp,
-                )
+                backend = await app._run_blocking(app.runner.ssh.prepare_connection, profile, session_id=app.runner.thread_id, secret=secret, save_storage=save_storage, verified_fingerprint=fp)
         except (SSHAuthRequiredError, SecretAccessError) as exc:
-            if isinstance(exc, SecretAccessError):
-                reason = f"Saved credential was rejected ({exc}). Enter password or key passphrase."
-            elif secret is not None:
-                reason = f"Authentication failed for {profile.display_target()}. Enter password or key passphrase again (Esc to cancel)."
-            else:
-                reason = f"Authentication required for {profile.display_target()}. Enter password or key passphrase."
+            reason = (
+                f"Saved credential was rejected ({exc}). Enter password or key passphrase." if isinstance(exc, SecretAccessError)
+                else (f"Authentication failed for {profile.display_target()}. Enter password or key passphrase again (Esc to cancel)." if secret is not None
+                      else f"Authentication required for {profile.display_target()}. Enter password or key passphrase.")
+            )
 
             def _on_secret(ctrl: InteractionController, res: ModalResult[Any]) -> None:
                 sub = ctrl.secret_submissions().get("secret") if res.submitted else None
                 if sub is None or not sub.value:
                     app.set_status("SSH authentication cancelled" if res.submitted else "SSH action cancelled")
                     return
-                _spawn_connect(
-                    app, profile, secret=sub.value, save_storage=sub.storage,
-                    verified_fingerprint=fp, skip_host_check=True, is_reconnect=is_reconnect,
-                )
+                _spawn_connect(app, profile, secret=sub.value, save_storage=sub.storage, verified_fingerprint=fp, skip_host_check=True, is_reconnect=is_reconnect)
 
             app.dialogs.show_secret(
                 f"SSH authentication ({profile.alias})",
-                [{
-                    "id": "secret", "type": "secret", "required": True,
-                    "label": f"SSH credential ({profile.default_credential_ref()})",
-                    "secret_name": profile.default_credential_ref(), "secret_scope": "host", "options": [],
-                }],
-                kind="ssh_auth_secret", source="ssh_auth", question=reason,
-                on_finish=_on_secret, status="Enter SSH password or passphrase",
+                [{"id": "secret", "type": "secret", "required": True, "label": f"SSH credential ({profile.default_credential_ref()})", "secret_name": profile.default_credential_ref(), "secret_scope": "host", "options": []}],
+                kind="ssh_auth_secret", source="ssh_auth", question=reason, on_finish=_on_secret, status="Enter SSH password or passphrase",
             )
             return
         except (SSHError, SSHDisconnectedError, ValueError, OSError) as exc:
@@ -449,7 +372,6 @@ def _spawn_connect(
             app.set_status("SSH connection failed")
             app.application.invalidate()
             return
-
         try:
             app.runner.request_ssh_activate(backend)
         except BaseException:
@@ -457,16 +379,13 @@ def _spawn_connect(
             raise
         events: list[Any] = []
         applied = await app._run_blocking(app.runner.apply_pending_config_if_idle, events.append, lock_timeout=1.0)
-        for event in events:
-            app.run_events._apply_event(event, announce=False)
+        for ev in events:
+            app.run_events._apply_event(ev, announce=False)
         notices = [n for ev in events if ev.type == "runtime_config_applied" and isinstance(ev.result, dict) for n in (ev.result.get("ssh_notices") or ())]
         ssh_changed = any(ev.type == "runtime_config_applied" and isinstance(ev.result, dict) and ev.result.get("ssh_changed") for ev in events)
         failures = [str(ev.content or "Failed to activate SSH backend") for ev in events if ev.type == "runtime_config_failed"]
         if applied and ssh_changed:
-            app.state.add_system(
-                f"Connected to SSH [{backend.profile.alias}] ({backend.profile.display_target()}) "
-                f"at {backend.workspace_root} (scope={backend.scope}, no local bwrap sandbox)."
-            )
+            app.state.add_system(f"Connected to SSH [{backend.profile.alias}] ({backend.profile.display_target()}) at {backend.workspace_root} (scope={backend.scope}, no local bwrap sandbox).")
             for note in notices:
                 app.state.add_system(note)
             app.set_status(f"SSH connected: {backend.profile.alias}")
@@ -490,17 +409,11 @@ def _begin_add_wizard(app: Any) -> None:
         except SSHConfigError as exc:
             return str(exc)
 
-    def _after_alias(_ctrl: Any, res: ModalResult[str]) -> None:
-        if not res.submitted:
-            app.set_status("SSH action cancelled")
-            return
-        alias = validate_alias(res.value or "")
-        _step_target(app, alias)
-
     app.dialogs.show_prompt(
         "Add SSH host", kind="ssh_add_alias", field_id="alias", label="Alias",
-        question="Enter a short alias (e.g. gpu-box, prod).",
-        validator=_val_alias, on_finish=_after_alias, status="Add SSH host",
+        question="Enter a short alias (e.g. gpu-box, prod).", validator=_val_alias,
+        on_finish=lambda _c, res: _step_target(app, validate_alias(res.value or "")) if res.submitted else app.set_status("SSH action cancelled"),
+        status="Add SSH host",
     )
 
 
@@ -509,8 +422,7 @@ def _step_target(app: Any, alias: str) -> None:
 
     def _val_target(ctrl: InteractionController) -> str | None:
         try:
-            parsed = app.runner.ssh.resolve_spec(str(ctrl.values.get("target") or "").strip())
-            resolved_holder[:] = [replace(parsed, alias=alias, source="saved")]
+            resolved_holder[:] = [replace(app.runner.ssh.resolve_spec(str(ctrl.values.get("target") or "").strip()), alias=alias, source="saved")]
             return None
         except SSHConfigError as exc:
             return str(exc)
@@ -519,43 +431,33 @@ def _step_target(app: Any, alias: str) -> None:
         if not res.submitted or not resolved_holder:
             app.set_status("SSH action cancelled")
             return
-        candidate = resolved_holder[0]
+        cand = resolved_holder[0]
 
-        def _after_options(c: InteractionController, opt_res: ModalResult[Any]) -> None:
+        def _after_opts(c: InteractionController, opt_res: ModalResult[Any]) -> None:
             if not opt_res.submitted:
                 app.set_status("SSH action cancelled")
                 return
             ident = str(c.values.get("identity_file") or "").strip() or None
             scope = validate_scope(c.values.get("scope") or "restricted")
             try:
-                saved = app.runner.ssh.add_profile(replace(candidate, identity_file=ident, scope=scope, source="saved"))
+                saved = app.runner.ssh.add_profile(replace(cand, identity_file=ident, scope=scope, source="saved"))
             except Exception as exc:  # noqa: BLE001
                 app.state.add_system(f"Failed to save SSH host: {exc}", error=True)
             else:
-                app.state.add_system(
-                    f"Saved SSH host '{saved.alias}' ({saved.display_target()}, dir={saved.remote_dir}, scope={saved.scope}). "
-                    f"Run /ssh {saved.alias} to connect."
-                )
+                app.state.add_system(f"Saved SSH host '{saved.alias}' ({saved.display_target()}, dir={saved.remote_dir}, scope={saved.scope}). Run /ssh {saved.alias} to connect.")
                 app.set_status(f"Saved SSH host: {saved.alias}")
 
-        app.dialogs.show(
-            InteractionController(
-                kind="ssh_add_options",
-                title=f"Add SSH host ({alias})",
-                question="Optional identity file path (leave empty to use ssh-agent / ~/.ssh/config) and default remote scope.",
-                fields=[
-                    {"id": "identity_file", "type": "text", "label": "Identity file (optional)", "required": False, "options": []},
-                    {
-                        "id": "scope", "type": "single_select", "label": "Default remote scope", "required": True,
-                        "options": [
-                            {"value": "restricted", "label": "restricted · confine file tools to remote_dir (Recommended)", "description": ""},
-                            {"value": "full-access", "label": "full-access · allow file tools across the remote host", "description": ""},
-                        ],
-                    },
-                ],
-            ),
-            on_finish=_after_options,
-        )
+        app.dialogs.show(InteractionController(
+            kind="ssh_add_options", title=f"Add SSH host ({alias})",
+            question="Optional identity file path (leave empty to use ssh-agent / ~/.ssh/config) and default remote scope.",
+            fields=[
+                {"id": "identity_file", "type": "text", "label": "Identity file (optional)", "required": False, "options": []},
+                {"id": "scope", "type": "single_select", "label": "Default remote scope", "required": True, "options": [
+                    {"value": "restricted", "label": "restricted · confine file tools to remote_dir (Recommended)", "description": ""},
+                    {"value": "full-access", "label": "full-access · allow file tools across the remote host", "description": ""},
+                ]},
+            ],
+        ), on_finish=_after_opts)
 
     app.dialogs.show_prompt(
         f"Add SSH host ({alias})", kind="ssh_add_target", field_id="target", label="Target",
@@ -565,8 +467,7 @@ def _step_target(app: Any, alias: str) -> None:
 
 
 def _begin_remove_picker(app: Any) -> None:
-    profiles, _ = app.runner.ssh.list_profiles()
-    saved = [p for p in profiles if p.source == "saved"]
+    saved = [p for p in app.runner.ssh.list_profiles()[0] if p.source == "saved"]
     if not saved:
         app.state.add_system("No saved SSH hosts to remove.")
         return
@@ -575,8 +476,7 @@ def _begin_remove_picker(app: Any) -> None:
         if not res.submitted:
             app.set_status("SSH action cancelled")
             return
-        alias = str(res.value or "").strip()
-        if alias and app.runner.ssh.remove_profile(alias):
+        if (alias := str(res.value or "").strip()) and app.runner.ssh.remove_profile(alias):
             app.state.add_system(f"Removed saved SSH host '{alias}'.")
             app.set_status(f"Removed SSH host: {alias}")
 

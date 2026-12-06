@@ -9,7 +9,8 @@ from agent.bootstrap.config import Settings
 from tests.host_command import HostCommandBackend
 from tests.example_tools import build_example_tools
 from agent.runtime.permissions import ask_interrupt_on
-from agent.runtime.runner import AgentRunner, _tool_decisions, classify_interrupt, is_valid_hitl_interrupt
+from agent.runtime.events import classify_interrupt, is_valid_hitl_interrupt
+from agent.runtime.runner import AgentRunner, _tool_decisions
 from agent.runtime.contracts import InterruptKind, UnknownInterruptError
 from tests.conftest import graph_tool_names, scripted_model
 

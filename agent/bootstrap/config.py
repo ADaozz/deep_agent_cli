@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
 import yaml
 
 from agent.cli.display import DEFAULT_UI_TIMEZONE, UiDisplayLimits
@@ -25,7 +26,6 @@ from agent.models.profile import (
 )
 from agent.subagents.configuration import SubAgentConfig
 
-
 _DEFAULT_CONFIG_NAME = "config.yaml"
 DEFAULT_COMPACTION_THRESHOLD = 0.85
 _INPUT_KINDS = frozenset({"text", "image"})
@@ -33,10 +33,7 @@ _REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", 
 _REASONING_EFFORT_RANK = {name: i for i, name in enumerate(_REASONING_EFFORT_ORDER)}
 _ENV_REFERENCE = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 _REMOVED_SANDBOX_FIELDS = {
-    "protected_workspace_paths": (
-        "sandbox.protected_workspace_paths was removed; move skills to "
-        "~/.deep-agent/skills and use explicit read-only mounts for other resources"
-    ),
+    "protected_workspace_paths": "sandbox.protected_workspace_paths was removed; move skills to ~/.deep-agent/skills and use explicit read-only mounts for other resources",
     "allow_unsandboxed": "sandbox.allow_unsandboxed was removed; Bubblewrap is required",
     "dev": "sandbox.dev was removed; use extra_read_write_mounts with dev_bind: true for host device nodes",
 }
@@ -86,12 +83,10 @@ class Settings:
             raise ValueError("http_proxy_mode must be inherit or auto")
         profile = self.active_profile
         if self.subagents.model is not None:
-            profile = next((p for p in self.llm_profiles if p.id == self.subagents.model), None)
-            if profile is None:
+            if (profile := next((p for p in self.llm_profiles if p.id == self.subagents.model), None)) is None:
                 raise ValueError(f"Unknown subagents.model: {self.subagents.model}")
-        effort = self.subagents.reasoning_effort
-        if effort != "default" and effort not in profile.reasoning_efforts:
-            raise ValueError(f"Unsupported subagents.reasoning_effort for {profile.id}: {effort}")
+        if self.subagents.reasoning_effort != "default" and self.subagents.reasoning_effort not in profile.reasoning_efforts:
+            raise ValueError(f"Unsupported subagents.reasoning_effort for {profile.id}: {self.subagents.reasoning_effort}")
         object.__setattr__(self, "sandbox", replace(self.sandbox, trust_env=self.trust_env))
         object.__setattr__(self, "request_timeout", _model_request_timeout(self.request_timeout, field_name="llm.timeout"))
 
@@ -122,11 +117,8 @@ class Settings:
         return self.llm_profiles
 
     @classmethod
-    def load(
-        cls, path: str | Path | None = None, *, base_dir: Path | None = None, workspace: Path | None = None,
-    ) -> "Settings":
-        resolved = resolve_config_path(path, base_dir=base_dir)
-        if resolved is None:
+    def load(cls, path: str | Path | None = None, *, base_dir: Path | None = None, workspace: Path | None = None) -> Settings:
+        if (resolved := resolve_config_path(path, base_dir=base_dir)) is None:
             return cls.from_mapping({}, workspace=workspace) if workspace is not None else cls()
         try:
             data = _read_yaml(resolved)
@@ -144,61 +136,50 @@ class Settings:
 
     @classmethod
     def from_mapping(
-        cls,
-        data: Mapping[str, Any] | None,
-        *,
-        base_dir: Path | None = None,
-        source_path: Path | None = None,
-        workspace: Path | None = None,
-    ) -> "Settings":
+        cls, data: Mapping[str, Any] | None, *, base_dir: Path | None = None,
+        source_path: Path | None = None, workspace: Path | None = None,
+    ) -> Settings:
         raw = dict(data or {})
-        trust_env = raw.get("trust_env", False)
-        if not isinstance(trust_env, bool):
+        if not isinstance(trust_env := raw.get("trust_env", False), bool):
             raise ValueError("trust_env must be a boolean")
         root = (base_dir or Path.cwd()).expanduser().resolve()
-        llm, agent, tools = _section(raw, "llm"), _section(raw, "agent"), _section(raw, "tools")
-        ui, paths = _section(raw, "ui"), _section(raw, "paths")
+        llm, agent, tools, ui, paths = (_section(raw, k) for k in ("llm", "agent", "tools", "ui", "paths"))
         sandbox_raw = dict(_section(raw, "sandbox"))
         if workspace is not None:
             sandbox_raw["workspace"] = workspace.expanduser().resolve()
-        for removed_key, message in _REMOVED_SANDBOX_FIELDS.items():
-            if removed_key in sandbox_raw:
-                raise ValueError(message)
+        for removed, msg in _REMOVED_SANDBOX_FIELDS.items():
+            if removed in sandbox_raw:
+                raise ValueError(msg)
         if _section(raw, "web_tools").get("api_key") not in (None, ""):
             raise ConfigError("web_tools.api_key was removed; use llm.models.deepseek.api_key")
-        hidden_tools = tools.get("hidden", [])
-        if not isinstance(hidden_tools, list) or any(not isinstance(n, str) or not n.strip() for n in hidden_tools):
+        hidden = tools.get("hidden", [])
+        if not isinstance(hidden, list) or any(not isinstance(n, str) or not n.strip() for n in hidden):
             raise ValueError("tools.hidden must be a list of non-empty tool names")
         profiles, default_id = _llm_profiles_from_mapping(llm) if "llm" in raw else (_default_profiles(), "default")
-        instructions = agent.get("instructions")
-        if instructions is not None and not isinstance(instructions, str):
+        if (instructions := agent.get("instructions")) is not None and not isinstance(instructions, str):
             raise ValueError("agent.instructions must be a string or null")
-        raw_theme = ui.get("theme")
-        if raw_theme is not None and (not isinstance(raw_theme, str) or not raw_theme.strip()):
+        if (raw_theme := ui.get("theme")) is not None and (not isinstance(raw_theme, str) or not raw_theme.strip()):
             raise ValueError("ui.theme must be a non-empty theme name or null")
-        timezone_name = ui.get("timezone", DEFAULT_UI_TIMEZONE)
-        if not isinstance(timezone_name, str) or not timezone_name.strip():
+        tz = ui.get("timezone", DEFAULT_UI_TIMEZONE)
+        if not isinstance(tz, str) or not tz.strip():
             raise ValueError("ui.timezone must be a valid IANA time zone name")
         try:
-            ZoneInfo(timezone_name)
+            ZoneInfo(tz)
         except (ZoneInfoNotFoundError, ValueError) as exc:
-            raise ValueError(f"ui.timezone is invalid: {timezone_name}") from exc
+            raise ValueError(f"ui.timezone is invalid: {tz}") from exc
 
         result = cls(
-            trust_env=trust_env,
-            http_proxy_mode=raw.get("http_proxy_mode", "inherit"),
-            hidden_tools=tuple(dict.fromkeys(n.strip() for n in hidden_tools)),
+            trust_env=trust_env, http_proxy_mode=raw.get("http_proxy_mode", "inherit"),
+            hidden_tools=tuple(dict.fromkeys(n.strip() for n in hidden)),
             subagents=SubAgentConfig.from_mapping(_section(raw, "subagents")),
-            llm_profiles=profiles,
-            llm_default=default_id,
+            llm_profiles=profiles, llm_default=default_id,
             sandbox=_sandbox_from_mapping(sandbox_raw, base_dir=root),
             state_path=_optional_path(paths.get("state_path"), base_dir=root),
             config_dir=_optional_path(paths.get("config_dir"), base_dir=root),
             source_path=source_path.resolve() if source_path is not None else None,
             agent_instructions=instructions,
             compaction_threshold=agent.get("compaction_threshold", DEFAULT_COMPACTION_THRESHOLD),
-            ui_timezone=timezone_name,
-            ui_display_limits=UiDisplayLimits.from_mapping(ui),
+            ui_timezone=tz, ui_display_limits=UiDisplayLimits.from_mapping(ui),
             ui_theme=raw_theme.strip() if isinstance(raw_theme, str) else None,
             companion=_companion_from_mapping(_section(raw, "companion"), base_dir=root),
             resolved_deepseek_api_key=next((p.api_key or None for p in profiles if p.source == "deepseek"), None),
@@ -211,8 +192,7 @@ class Settings:
             require_keybindings_outside_workspace(result.config_dir, result.sandbox.workspace)
         config_dir = (result.config_dir or (Path.home() / ".deep-agent")).expanduser().resolve()
         protected = tuple(
-            p.expanduser().resolve()
-            for p in (result.source_path, result.state_path)
+            p.expanduser().resolve() for p in (result.source_path, result.state_path)
             if p is not None and not p.expanduser().resolve().is_relative_to(config_dir)
         )
         return replace(result, sandbox=replace(result.sandbox, protected_config_dir=config_dir, protected_files=protected))
@@ -220,27 +200,22 @@ class Settings:
 
 def resolve_config_path(path: str | Path | None = None, *, base_dir: Path | None = None) -> Path | None:
     if path is not None:
-        candidate = Path(path).expanduser()
-        if not candidate.is_file():
-            raise FileNotFoundError(f"config file not found: {candidate}")
-        return candidate.resolve()
-    env = os.environ.get("DEEP_AGENT_CONFIG")
-    if env:
-        candidate = Path(env).expanduser()
-        if not candidate.is_file():
-            raise FileNotFoundError(f"DEEP_AGENT_CONFIG not found: {candidate}")
-        return candidate.resolve()
+        if not (cand := Path(path).expanduser()).is_file():
+            raise FileNotFoundError(f"config file not found: {cand}")
+        return cand.resolve()
+    if (env := os.environ.get("DEEP_AGENT_CONFIG")):
+        if not (cand := Path(env).expanduser()).is_file():
+            raise FileNotFoundError(f"DEEP_AGENT_CONFIG not found: {cand}")
+        return cand.resolve()
     root = base_dir.expanduser().resolve() if base_dir is not None else Path.home() / ".deep-agent"
-    candidate = root / _DEFAULT_CONFIG_NAME
-    return candidate.resolve() if candidate.is_file() else None
+    return cand.resolve() if (cand := root / _DEFAULT_CONFIG_NAME).is_file() else None
 
 
 def require_outside_workspace(path: Path, workspace: Path, *, label: str) -> None:
     if path.expanduser().resolve().is_relative_to(workspace.expanduser().resolve()):
         raise ConfigError(
             f"{label} must be outside workspace: {path}\n"
-            "Launch deep-agent from a project directory that does not contain this path "
-            "(for example, cd ~/projects/my-app)."
+            "Launch deep-agent from a project directory that does not contain this path (for example, cd ~/projects/my-app)."
         )
 
 
@@ -259,8 +234,7 @@ def _read_yaml(path: Path) -> dict[str, Any]:
 
 
 def _section(data: Mapping[str, Any], name: str) -> dict[str, Any]:
-    value = data.get(name)
-    if value is None:
+    if (value := data.get(name)) is None:
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"config.{name} must be a mapping")
@@ -270,8 +244,8 @@ def _section(data: Mapping[str, Any], name: str) -> dict[str, Any]:
 def _optional_path(value: Any, *, base_dir: Path) -> Path | None:
     if value is None or value == "":
         return None
-    path = Path(str(value)).expanduser()
-    return (path if path.is_absolute() else base_dir / path).resolve()
+    p = Path(str(value)).expanduser()
+    return (p if p.is_absolute() else base_dir / p).resolve()
 
 
 def _companion_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> CompanionConfig:
@@ -280,14 +254,14 @@ def _companion_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> Compa
             raise ValueError(f"companion.{name} must be a non-empty path or null")
         return _optional_path(val, base_dir=base_dir)
 
-    defaults = CompanionConfig()
+    d = CompanionConfig()
     return CompanionConfig(
-        persona_prompt=_path(data.get("persona_prompt"), "persona_prompt") or defaults.persona_prompt,
-        chat_prompt=_path(data.get("chat_prompt"), "chat_prompt") or defaults.chat_prompt,
-        rpc_timeout_seconds=data.get("rpc_timeout_seconds", defaults.rpc_timeout_seconds),
-        question_timeout_seconds=data.get("question_timeout_seconds", defaults.question_timeout_seconds),
-        source_read_lines=data.get("source_read_lines", defaults.source_read_lines),
-        follow_theme=_as_bool(data.get("follow_theme", defaults.follow_theme), field_name="companion.follow_theme"),
+        persona_prompt=_path(data.get("persona_prompt"), "persona_prompt") or d.persona_prompt,
+        chat_prompt=_path(data.get("chat_prompt"), "chat_prompt") or d.chat_prompt,
+        rpc_timeout_seconds=data.get("rpc_timeout_seconds", d.rpc_timeout_seconds),
+        question_timeout_seconds=data.get("question_timeout_seconds", d.question_timeout_seconds),
+        source_read_lines=data.get("source_read_lines", d.source_read_lines),
+        follow_theme=_as_bool(data.get("follow_theme", d.follow_theme), field_name="companion.follow_theme"),
     )
 
 
@@ -303,8 +277,7 @@ def _as_bool(value: Any, *, field_name: str) -> bool:
     if isinstance(value, (int, float)) and value in {0, 1}:
         return bool(value)
     if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in {"1", "true", "yes", "on"}:
+        if (norm := value.strip().lower()) in {"1", "true", "yes", "on"}:
             return True
         if norm in {"0", "false", "no", "off"}:
             return False
@@ -317,12 +290,12 @@ def _as_positive_int(value: Any, *, field_name: str, default: int) -> int:
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be an integer, got {value!r}")
     try:
-        number = int(value)
+        n = int(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{field_name} must be an integer, got {value!r}") from exc
-    if number <= 0:
-        raise ValueError(f"{field_name} must be positive, got {number}")
-    return number
+    if n <= 0:
+        raise ValueError(f"{field_name} must be positive, got {n}")
+    return n
 
 
 def _as_str_tuple(value: Any, *, field_name: str) -> tuple[str, ...]:
@@ -344,21 +317,18 @@ def _as_str_dict(value: Any, *, field_name: str) -> dict[str, str]:
 
 
 def _redaction_replacements_from_mapping(data: Mapping[str, Any]) -> tuple[tuple[str, str], ...]:
-    unknown = set(data) - {"replacements"}
-    if unknown:
+    if (unknown := set(data) - {"replacements"}):
         raise ValueError(f"redaction has unsupported fields: {', '.join(sorted(unknown))}")
-    raw = data.get("replacements")
-    if raw is None:
+    if (raw := data.get("replacements")) is None:
         return ()
     if not isinstance(raw, Mapping):
         raise ValueError("redaction.replacements must be a mapping of literal to display name")
-    pairs: list[tuple[str, str]] = []
+    pairs = []
     for k, v in raw.items():
-        literal = str(k).strip() if k is not None else ""
-        name = str(v).strip() if v is not None else ""
-        if not literal or not name:
+        lit, name = (str(k).strip() if k is not None else ""), (str(v).strip() if v is not None else "")
+        if not lit or not name:
             raise ValueError("redaction.replacements entries must have non-empty literal keys and display names")
-        pairs.append((literal, name))
+        pairs.append((lit, name))
     return tuple(pairs)
 
 
@@ -385,30 +355,24 @@ def _as_mounts(value: Any, *, field_name: str, base_dir: Path) -> tuple[BindMoun
     for i, item in enumerate(value):
         if not isinstance(item, Mapping):
             raise ValueError(f"{field_name}[{i}] must be a mapping")
-        source, dest = item.get("source"), item.get("destination")
-        if source is None or dest is None:
+        if (source := item.get("source")) is None or (dest := item.get("destination")) is None:
             raise ValueError(f"{field_name}[{i}] requires source and destination")
-        src_path = Path(str(source)).expanduser()
-        src_path = src_path.resolve() if src_path.is_absolute() else (base_dir / src_path).resolve()
-        optional = _as_bool(item.get("optional", False), field_name=f"{field_name}[{i}].optional")
-        dev_bind = _as_bool(item.get("dev_bind", False), field_name=f"{field_name}[{i}].dev_bind")
+        sp = Path(str(source)).expanduser()
+        sp = sp.resolve() if sp.is_absolute() else (base_dir / sp).resolve()
+        opt = _as_bool(item.get("optional", False), field_name=f"{field_name}[{i}].optional")
+        dev = _as_bool(item.get("dev_bind", False), field_name=f"{field_name}[{i}].dev_bind")
         modes = _mount_modes(item.get("modes"), field_name=f"{field_name}[{i}].modes")
-        if dev_bind and field_name == "sandbox.extra_read_only_mounts":
+        if dev and field_name == "sandbox.extra_read_only_mounts":
             raise ValueError(f"{field_name}[{i}].dev_bind cannot be true; device binds must be extra_read_write_mounts")
-        if optional and not src_path.exists():
-            continue
-        mounts.append(BindMount(source=src_path, destination=str(dest), optional=optional, dev_bind=dev_bind, modes=modes))
+        if not (opt and not sp.exists()):
+            mounts.append(BindMount(source=sp, destination=str(dest), optional=opt, dev_bind=dev, modes=modes))
     return tuple(mounts)
 
 
 def _llm_profiles_from_mapping(llm: Mapping[str, Any]) -> tuple[tuple[ModelProfile, ...], str]:
     _reject_removed_protocol_fields(llm, field_name="llm")
-    source_fields = {
-        "model", "api_key", "base_url", "input", "api", "context_window", "source",
-        "reasoning_efforts", "max_retries", "stream_chunk_timeout", "headers",
-    }
-    unsupported = source_fields.intersection(llm)
-    if unsupported:
+    source_fields = {"model", "api_key", "base_url", "input", "api", "context_window", "source", "reasoning_efforts", "max_retries", "stream_chunk_timeout", "headers"}
+    if (unsupported := source_fields.intersection(llm)):
         raise ValueError(f"llm.{sorted(unsupported)[0]} is unsupported; configure it under llm.models.<source>")
     groups = llm.get("models")
     if not isinstance(groups, Mapping) or not groups:
@@ -417,39 +381,33 @@ def _llm_profiles_from_mapping(llm: Mapping[str, Any]) -> tuple[tuple[ModelProfi
     for source_key, group in groups.items():
         if not isinstance(source_key, str) or not source_key.strip() or "/" in source_key:
             raise ValueError("llm.models source keys must be non-empty strings containing no slash")
-        source = source_key.strip()
+        src = source_key.strip()
         if not isinstance(group, Mapping) or not isinstance(group.get("models"), Mapping) or not group["models"]:
-            raise ValueError(f"llm.models.{source}.models must be a non-empty mapping")
-        group_api = _model_api(group, field_name=f"llm.models.{source}")
-        _model_max_retries(group.get("max_retries"), field_name=f"llm.models.{source}.max_retries")
-        _model_stream_chunk_timeout(group.get("stream_chunk_timeout"), field_name=f"llm.models.{source}.stream_chunk_timeout")
+            raise ValueError(f"llm.models.{src}.models must be a non-empty mapping")
+        group_api = _model_api(group, field_name=f"llm.models.{src}")
+        _model_max_retries(group.get("max_retries"), field_name=f"llm.models.{src}.max_retries")
+        _model_stream_chunk_timeout(group.get("stream_chunk_timeout"), field_name=f"llm.models.{src}.stream_chunk_timeout")
         if "timeout" in group:
-            raise ValueError(f"llm.models.{source}.timeout is not per model; set llm.timeout once for every model")
-        _model_reasoning_efforts(group.get("reasoning_efforts"), field_name=f"llm.models.{source}.reasoning_efforts")
-        _model_headers(group.get("headers"), field_name=f"llm.models.{source}.headers")
-        deepseek_key = _optional_secret(group.get("api_key"), field_name="llm.models.deepseek.api_key", allow_missing=True) if source == "deepseek" else None
+            raise ValueError(f"llm.models.{src}.timeout is not per model; set llm.timeout once for every model")
+        _model_reasoning_efforts(group.get("reasoning_efforts"), field_name=f"llm.models.{src}.reasoning_efforts")
+        _model_headers(group.get("headers"), field_name=f"llm.models.{src}.headers")
+        ds_key = _optional_secret(group.get("api_key"), field_name="llm.models.deepseek.api_key", allow_missing=True) if src == "deepseek" else None
         for model_key, item in group["models"].items():
             if not isinstance(model_key, str) or not model_key.strip() or "/" in model_key:
-                raise ValueError(f"llm.models.{source}.models keys must be non-empty strings containing no slash")
-            name = model_key.strip()
-            prefix = f"llm.models.{source}.models.{name}"
+                raise ValueError(f"llm.models.{src}.models keys must be non-empty strings containing no slash")
+            name, prefix = model_key.strip(), f"llm.models.{src}.models.{model_key.strip()}"
             if not isinstance(item, Mapping):
                 raise ValueError(f"{prefix} must be a mapping")
             if "timeout" in item:
                 raise ValueError(f"{prefix}.timeout is not per model; set llm.timeout once for every model")
             inh = lambda k, _i=item, _g=group: _i.get(k, _g.get(k))  # noqa: E731
-            model_name = item.get("model", name)
-            if not isinstance(model_name, str) or not model_name.strip():
+            if not isinstance(mname := item.get("model", name), str) or not mname.strip():
                 raise ValueError(f"{prefix}.model must be a non-empty string")
-            if source == "deepseek" and item.get("api_key") not in (None, ""):
+            if src == "deepseek" and item.get("api_key") not in (None, ""):
                 raise ConfigError(f"{prefix}.api_key was removed; use llm.models.deepseek.api_key")
             profiles.append(ModelProfile(
-                id=f"{source}/{name}",
-                model=model_name.strip(),
-                api_key=(deepseek_key or "") if source == "deepseek" else _optional_secret(
-                    _model_text(inh("api_key"), field_name=f"{prefix}.api_key", default="sk-local"),
-                    field_name=f"{prefix}.api_key",
-                ) or "sk-local",
+                id=f"{src}/{name}", model=mname.strip(),
+                api_key=(ds_key or "") if src == "deepseek" else (_optional_secret(_model_text(inh("api_key"), field_name=f"{prefix}.api_key", default="sk-local"), field_name=f"{prefix}.api_key") or "sk-local"),
                 base_url=_model_text(inh("base_url"), field_name=f"{prefix}.base_url", default="http://localhost:8000/v1"),
                 input=_model_inputs(inh("input"), field_name=f"{prefix}.input"),
                 api=_model_api(item, field_name=prefix, default=group_api),
@@ -457,11 +415,9 @@ def _llm_profiles_from_mapping(llm: Mapping[str, Any]) -> tuple[tuple[ModelProfi
                 reasoning_efforts=_model_reasoning_efforts(inh("reasoning_efforts"), field_name=f"{prefix}.reasoning_efforts"),
                 max_retries=_model_max_retries(inh("max_retries"), field_name=f"{prefix}.max_retries"),
                 stream_chunk_timeout=_model_stream_chunk_timeout(inh("stream_chunk_timeout"), field_name=f"{prefix}.stream_chunk_timeout"),
-                headers=_model_headers(inh("headers"), field_name=f"{prefix}.headers"),
-                source=source,
+                headers=_model_headers(inh("headers"), field_name=f"{prefix}.headers"), source=src,
             ))
-    default = llm.get("default")
-    if not isinstance(default, str) or not default.strip():
+    if not isinstance(default := llm.get("default"), str) or not default.strip():
         raise ValueError("llm.default is required for grouped models (source/model)")
     default_id = default.strip()
     if default_id not in {p.id for p in profiles}:
@@ -483,14 +439,11 @@ def _optional_secret(value: Any, *, field_name: str, allow_missing: bool = False
     if not isinstance(value, str) or not value.strip():
         raise ValueError(f"{field_name} must be a non-empty string or null")
     secret = value.strip()
-    match = _ENV_REFERENCE.fullmatch(secret)
-    if match:
-        variable = match.group(1)
-        secret = os.environ.get(variable, "").strip()
-        if not secret:
+    if (m := _ENV_REFERENCE.fullmatch(secret)):
+        if not (secret := os.environ.get(var := m.group(1), "").strip()):
             if allow_missing:
                 return None
-            raise ValueError(f"{field_name} references missing environment variable {variable}")
+            raise ValueError(f"{field_name} references missing environment variable {var}")
     return secret
 
 
@@ -499,17 +452,16 @@ def _model_inputs(value: Any, *, field_name: str) -> tuple[InputKind, ...]:
         return ("text",)
     if not isinstance(value, (list, tuple)) or not value:
         raise ValueError(f"{field_name} must be a non-empty list")
-    result = tuple(str(item).strip().lower() for item in value)
-    if any(not item for item in result):
+    result = tuple(str(i).strip().lower() for i in value)
+    if any(not i for i in result):
         raise ValueError(f"{field_name} contains an empty input kind")
     if len(set(result)) != len(result):
         raise ValueError(f"{field_name} contains duplicate input kinds")
-    unknown = sorted(set(result) - _INPUT_KINDS)
-    if unknown:
+    if (unknown := sorted(set(result) - _INPUT_KINDS)):
         raise ValueError(f"{field_name} contains unsupported input kinds: {', '.join(unknown)}")
     if "text" not in result:
         raise ValueError(f"{field_name} must include text")
-    return tuple(item for item in result)  # type: ignore[return-value]
+    return result  # type: ignore[return-value]
 
 
 def _reject_removed_protocol_fields(mapping: Mapping[str, Any], *, field_name: str) -> None:
@@ -529,17 +481,12 @@ def _model_api(mapping: Mapping[str, Any], *, field_name: str, default: str = "r
 def _model_reasoning_efforts(value: Any, *, field_name: str) -> tuple[str, ...]:
     if value is None:
         return ()
-    if not isinstance(value, list) or any(
-        not isinstance(item, str) or not item.strip() or item != item.strip() or item == "default"
-        for item in value
-    ):
+    if not isinstance(value, list) or any(not isinstance(i, str) or not i.strip() or i != i.strip() or i == "default" for i in value):
         raise ValueError(f"{field_name} must be a list of non-empty strings excluding default")
     if len(set(value)) != len(value):
         raise ValueError(f"{field_name} contains duplicate reasoning efforts")
-    unknown_rank = len(_REASONING_EFFORT_ORDER)
-    return tuple(
-        item for _, item in sorted(enumerate(value), key=lambda p: (_REASONING_EFFORT_RANK.get(p[1], unknown_rank), p[0]))
-    )
+    unk = len(_REASONING_EFFORT_ORDER)
+    return tuple(item for _, item in sorted(enumerate(value), key=lambda p: (_REASONING_EFFORT_RANK.get(p[1], unk), p[0])))
 
 
 def _model_context_window(value: Any, *, field_name: str) -> int:
@@ -548,16 +495,13 @@ def _model_context_window(value: Any, *, field_name: str) -> int:
     if isinstance(value, int):
         tokens = value
     elif isinstance(value, str):
-        text = value.strip().lower().replace("_", "")
-        if not text:
+        if not (text := value.strip().lower().replace("_", "")):
             return 0
         mult = 1_000 if text.endswith("k") else (1_000_000 if text.endswith("m") else 1)
-        if mult > 1:
-            text = text[:-1]
         try:
-            scaled = float(text.strip()) * mult
+            scaled = float((text[:-1] if mult > 1 else text).strip()) * mult
             if not math.isfinite(scaled):
-                raise ValueError("non-finite")
+                raise ValueError
             tokens = int(scaled)
         except (ValueError, OverflowError):
             raise ValueError(f"{field_name} must be a token count like 128000, 128k or 1m") from None
@@ -571,8 +515,7 @@ def _model_context_window(value: Any, *, field_name: str) -> int:
 def _sandbox_mode(value: Any) -> SandboxMode:
     if value is None:
         return "restricted"
-    parsed = parse_sandbox_mode(value) if isinstance(value, str) else None
-    if parsed is None:
+    if (parsed := parse_sandbox_mode(value) if isinstance(value, str) else None) is None:
         raise ValueError("sandbox.mode must be restricted or full-access")
     return parsed
 
@@ -582,10 +525,7 @@ def _sandbox_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> Sandbox
         workspace=_workspace_path(data.get("workspace"), base_dir=base_dir),
         bwrap_path=str(data.get("bwrap_path") or "bwrap"),
         mode=_sandbox_mode(data.get("mode")),
-        timeout_seconds=(
-            _as_positive_int(data["timeout_seconds"], field_name="sandbox.timeout_seconds", default=0)
-            if data.get("timeout_seconds") is not None else None
-        ),
+        timeout_seconds=_as_positive_int(data["timeout_seconds"], field_name="sandbox.timeout_seconds", default=0) if data.get("timeout_seconds") is not None else None,
         max_output_bytes=_as_positive_int(data.get("max_output_bytes"), field_name="sandbox.max_output_bytes", default=100_000),
         env_allowlist=_as_str_tuple(data.get("env_allowlist"), field_name="sandbox.env_allowlist"),
         env_set=_as_str_dict(data.get("env_set"), field_name="sandbox.env_set"),
@@ -597,20 +537,13 @@ def _sandbox_from_mapping(data: Mapping[str, Any], *, base_dir: Path) -> Sandbox
 def _model_request_timeout(value: Any, *, field_name: str) -> float:
     if value is None:
         return DEFAULT_REQUEST_TIMEOUT
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not (math.isfinite(n := float(value)) and n > 0):
         raise ValueError(f"{field_name} must be a positive number of seconds")
-    number = float(value)
-    if not (math.isfinite(number) and number > 0):
-        raise ValueError(f"{field_name} must be a positive number of seconds")
-    return number
+    return n
 
 
 __all__ = [
-    "ConfigError",
-    "DEFAULT_COMPACTION_THRESHOLD",
-    "Settings",
-    "default_skills_dir",
-    "require_keybindings_outside_workspace",
-    "require_outside_workspace",
-    "resolve_config_path",
+    "ConfigError", "DEFAULT_COMPACTION_THRESHOLD", "Settings",
+    "default_skills_dir", "require_keybindings_outside_workspace",
+    "require_outside_workspace", "resolve_config_path",
 ]
