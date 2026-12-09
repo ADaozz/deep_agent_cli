@@ -524,3 +524,23 @@ def test_theme_same_name_builtin_override_and_rich_negated_styles(tmp_path: Path
     assert to_rich_style("bold nobold #ff0000") == "#ff0000"
     assert to_rich_style("italic noitalic underline nounderline") == ""
 
+
+def test_status_panel_prompt_marker_follows_theme_brand_color() -> None:
+    state = CliState()
+    state.add_command_panel("/status", ">_ DeepAgent CLI (v0.4.1)\n\nServer: local", styled_spans=((0, 2, "brand"), (2, 25, "bold")))
+
+    def _marker_style(theme: TuiTheme) -> str:
+        doc = TranscriptRenderer(show_header=False, theme=theme).render_document(state, 80, lazy=False)
+        for row in range(doc.line_count):
+            for style, text in doc.get_line(row):
+                if ">_" in text:
+                    return style.lower()
+        raise AssertionError(">_ marker not found in rendered /status panel")
+
+    lain_style = _marker_style(LAIN_VIOLET_THEME)
+    tokyo_style = _marker_style(TOKYO_NIGHT_THEME)
+    assert "bold" in lain_style and LAIN_VIOLET_THEME.palette.accent.lower() in lain_style
+    assert "bold" in tokyo_style and TOKYO_NIGHT_THEME.palette.accent.lower() in tokyo_style
+    assert lain_style != tokyo_style
+
+

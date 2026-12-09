@@ -1044,7 +1044,11 @@ def _message(
     else:
         body_style = to_rich_style(t.system_body if (block.command_title or block.styled_spans or block.status_marker) else t.system_notice)
         text = Text(block.content, style=body_style)
-        span_map = {"green": to_rich_style(t.mcp_connected), "red": to_rich_style(t.mcp_error)}
+        span_map = {
+            "green": to_rich_style(t.mcp_connected),
+            "red": to_rich_style(t.mcp_error),
+            "brand": to_rich_style(t.header_brand),
+        }
         for start, end, st in block.styled_spans:
             text.stylize(span_map.get(st, st), start, end)
         if block.status_marker:

@@ -293,7 +293,7 @@ def format_status_panel(runner: Any, state: Any, workspace: Path, title: str) ->
     heading, row = f">_ DeepAgent CLI (v{package_version()})", lambda lbl, val: f"{lbl + ':':<21}{val}"
     ctx = format_context_meter(state.usage, runner.context_window(), empty_session=state.context_pristine and not state.running)
     lines = [heading, "", "Visit https://github.com/ADaozz/deep_agent_cli to view project.", "", row("Server", server_lbl), "", *(row(l, v) for l, v in rows), "", row("Context window", ctx)]
-    return "\n".join(lines), ((0, len(heading), "bold"),)
+    return "\n".join(lines), ((0, 2, "brand"), (2, len(heading), "bold"))
 
 
 def format_model_metrics(runner: Any, state: Any) -> str:
