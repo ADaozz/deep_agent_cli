@@ -168,13 +168,10 @@ def build_execute_tool(
         token = set_execute_network(network or network_by_default)
         mode = _stdin_mode(interactive=interactive, tty=tty)
         try:
-            response = interactive_exec.execute(
-                command,
-                timeout=timeout,
-                yield_time=yield_time,
-                stdin_mode=mode,
-                secret_refs=secret_refs,
-            )
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            response = interactive_exec.execute(command, **kwargs)
         finally:
             reset_execute_network(token)
         output = response.output or ""

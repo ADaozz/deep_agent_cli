@@ -75,7 +75,7 @@ def test_grep_and_glob_are_not_registered(tmp_path: Path, monkeypatch, permissio
     from agent.tools.execute import _SEARCH_GUIDANCE, _SEARCH_UNAVAILABLE
 
     execute = next(tool for tool in schemas[-1] if tool.name == "execute")
-    assert set(execute.args) == {"command", "timeout", "network", "yield_time", "tty", "interactive"}
+    assert set(execute.args) == {"command", "timeout", "network", "yield_time", "tty", "interactive", "secret_refs"}
     write_stdin = next(tool for tool in schemas[-1] if tool.name == "write_stdin")
     assert set(write_stdin.args) == {"execution_id", "chars", "yield_time", "action"}
     chars_desc = write_stdin.args["chars"]["description"]
@@ -196,7 +196,7 @@ def test_execute_description_tracks_rg_availability(monkeypatch):
     assert interactive_backend(complete) is complete
     assert supports_interactive_execution(complete) is True
     interactive_tool = build_execute_tool(complete)  # type: ignore[arg-type]
-    assert set(interactive_tool.args) == {"command", "timeout", "network", "yield_time", "tty", "interactive"}
+    assert set(interactive_tool.args) == {"command", "timeout", "network", "yield_time", "tty", "interactive", "secret_refs"}
     assert build_write_stdin_tool(complete).name == "write_stdin"  # type: ignore[arg-type]
     assert available.description != allowed.description
     assert "Allow mode" in allowed.description

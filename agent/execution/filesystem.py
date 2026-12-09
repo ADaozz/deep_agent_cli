@@ -802,9 +802,10 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return ex.execute(
-                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs,
-            )
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            return ex.execute(command, **kwargs)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
         if secret_refs:
@@ -821,9 +822,10 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return await ex.aexecute(
-                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs,
-            )
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            return await ex.aexecute(command, **kwargs)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
         if secret_refs:
