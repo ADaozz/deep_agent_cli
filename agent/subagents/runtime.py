@@ -339,7 +339,21 @@ class SubAgentRuntime(Runnable):
                 ("root session", lambda: reset_root_session_id(root_token)),
                 ("execution", lambda: (ib.cleanup_executions(run_id) if (ib := __import__("agent.execution.ports", fromlist=["interactive_backend"]).interactive_backend(getattr(prepared, "backend", None))) is not None else None)),
                 ("environment", lambda: (__import__("agent.execution.environment", fromlist=["reset_environment_cache"]).reset_environment_cache(env_token) if env_token is not None else None)),
-                ("model client", lambda: (__import__("agent.models.stream_lifecycle", fromlist=["close_model_http_clients"]).close_model_http_clients(prepared.model) if prepared is not None and getattr(prepared, "owns_model_clients", False) else None)),
+                ("model client", lambda: (
+                    (
+                        (
+                            __import__("agent.models.stream_lifecycle", fromlist=["close_model_http_clients"]).close_model_http_clients(prepared.model)
+                            if getattr(prepared, "owns_model_clients", False)
+                            else None
+                        ),
+                        [
+                            __import__("agent.models.stream_lifecycle", fromlist=["close_model_http_clients"]).close_model_http_clients(m)
+                            for m in getattr(prepared, "owned_extra_models", ())
+                        ],
+                    )
+                    if prepared is not None
+                    else None
+                )),
             ):
                 try:
                     fn()

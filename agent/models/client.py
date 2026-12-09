@@ -19,6 +19,7 @@ from langchain_openai import ChatOpenAI
 import openai
 from pydantic import PrivateAttr, model_validator
 
+from agent.core.error_taxonomy import is_context_overflow_error
 from agent.models.profile import DEFAULT_REQUEST_TIMEOUT, ModelProfile
 from agent.models.stream_lifecycle import (
     CancellableStreamBridge,
@@ -325,6 +326,8 @@ class ProtocolChatOpenAI(ChatOpenAI):
         except (httpx.TransportError, openai.APIConnectionError) as exc:
             raise ModelStreamInterrupted(str(exc)) from exc
         except openai.APIStatusError as exc:
+            if is_context_overflow_error(exc):
+                raise
             if exc.status_code not in {408, 409, 429} and exc.status_code < 500:
                 raise
             raise ModelStreamInterrupted(str(exc)) from exc
@@ -433,6 +436,7 @@ def build_chat_model(
     profile: ModelProfile, *, streaming: bool = True, attachment_store: ImageReader | None = None,
     reasoning_effort: str | None = None, trust_env: bool = False, http_proxy_mode: str = "inherit",
     timeout: float = DEFAULT_REQUEST_TIMEOUT, session_id: str | None = None,
+    max_output_tokens: int | None = None,
 ) -> ChatOpenAI:
     if profile.source == "deepseek" and not profile.api_key:
         raise ValueError("Missing llm.models.deepseek.api_key")
@@ -445,6 +449,10 @@ def build_chat_model(
         adapter, proto = ChatCompletionsChatOpenAI, {"use_responses_api": False, "stream_usage": True, **({"reasoning_effort": reasoning_effort} if reasoning_effort is not None else {})}
     else:
         raise ValueError(f"Unsupported model API: {profile.api}")
+    if max_output_tokens is not None:
+        if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int) or max_output_tokens <= 0:
+            raise ValueError("max_output_tokens must be a positive integer")
+        proto["max_tokens"] = max_output_tokens
     transport = async_transport = None
     if http_proxy_mode == "auto":
         from agent.models.proxy import AutoHTTPTransport, auto_async_transport
@@ -460,6 +468,7 @@ def build_chat_model(
     )
     object.__setattr__(model, "_deep_agent_model_id", profile.id)
     object.__setattr__(model, "_deep_agent_session_id", session_id)
+    object.__setattr__(model, "_deep_agent_reasoning_effort", reasoning_effort)
     if attachment_store is not None:
         model.set_attachment_store(attachment_store)
     if profile.context_window > 0:

@@ -962,12 +962,15 @@ def test_context_usage_formatting() -> None:
     assert format_context_usage({"input_tokens": 9_000_000}, 1_000_000) == "1.0m Context · 900.0% used"
 
 
-def test_compact_command_reports_threshold_and_current_usage() -> None:
-    model = scripted_model([AIMessage(
-        content="done",
-        usage_metadata={"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010},
-        response_metadata={"model_provider": "openai"},
-    )])
+def test_compact_command_supports_short_session_and_optional_instructions() -> None:
+    model = scripted_model([
+        AIMessage(
+            content="done",
+            usage_metadata={"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010},
+            response_metadata={"model_provider": "openai"},
+        ),
+        AIMessage(content="focused summary"),
+    ])
     model.profile = {"max_input_tokens": 128_000}
     runner = AgentRunner(
         model=model, backend=StateBackend(),
@@ -978,22 +981,22 @@ def test_compact_command_reports_threshold_and_current_usage() -> None:
     async def scenario() -> None:
         with create_pipe_input() as pipe:
             app = CliApplication(runner, input=pipe, output=DummyOutput())
-            await app.run_dispatch._dispatch_command("/compact")
+            await app.run_dispatch._dispatch_command("/compact keep auth details")
             notice = app.state.blocks[-1].content
-            assert "42.5%" in notice
-            assert "0.8%" in notice
+            assert "Conversation compacted." in notice
             assert app.state.running is False
+            assert app.state.usage == {}
 
     asyncio.run(scenario())
 
 
-def test_compact_command_reports_configured_threshold() -> None:
+def test_compact_command_reports_empty_session_as_nothing_to_compact() -> None:
     model = scripted_model([AIMessage(content="unused")])
     model.profile = {"max_input_tokens": 128_000}
     runner = AgentRunner(
         model=model, backend=StateBackend(),
         settings=Settings.from_mapping({
-            "agent": {"compaction_threshold": 0.6},
+            "agent": {"compaction": {"threshold": 0.6}},
             "llm": {"default": "local/test", "models": {"local": {"context_window": "128k", "models": {"test": {}}}}},
         }),
     )
@@ -1002,27 +1005,7 @@ def test_compact_command_reports_configured_threshold() -> None:
         with create_pipe_input() as pipe:
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             await app.run_dispatch._dispatch_command("/compact")
-            assert "30%" in app.state.blocks[-1].content
-
-    asyncio.run(scenario())
-
-
-def test_compact_command_does_not_invent_usage_without_model_report() -> None:
-    model = scripted_model([AIMessage(content="unused")])
-    model.profile = {"max_input_tokens": 128_000}
-    runner = AgentRunner(
-        model=model, backend=StateBackend(),
-        settings=Settings.from_mapping({"llm": {"default": "local/test", "models": {"local": {"context_window": "128k", "models": {"test": {}}}}}}),
-    )
-
-    async def scenario() -> None:
-        with create_pipe_input() as pipe:
-            app = CliApplication(runner, input=pipe, output=DummyOutput())
-            await app.run_dispatch._dispatch_command("/compact")
-            notice = app.state.blocks[-1].content
-            assert "42.5%" in notice
-            assert "unknown" in notice
-            assert "0.0%" not in notice
+            assert "no messages to compact" in app.state.blocks[-1].content.lower()
 
     asyncio.run(scenario())
 
@@ -1078,7 +1061,7 @@ def test_compact_command_runs_upstream_tool_and_reports_success() -> None:
             assert task.done()
             await task
             assert "Conversation compacted." in app.state.blocks[-1].content
-            assert app.state.usage == {"input_tokens": 60_000, "total_tokens": 60_010}
+            assert app.state.usage == {}
             assert app.state.running is False
 
     asyncio.run(scenario())

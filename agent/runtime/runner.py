@@ -18,6 +18,10 @@ from langgraph.types import Command
 
 from agent.bootstrap.config import Settings
 from agent.bootstrap.factory import AgentSpec, PreparedAgent, build_agent
+from agent.context.contracts import CompactionReason, ContextBudget, StructuredTaskState
+from agent.context.ledger import collect_task_state, render_live_overlay
+from agent.context.manager import SUMMARIZATION_EVENT_KEY, SUMMARIZATION_SESSION_ID_KEY
+from agent.context.projection import apply_event_to_messages
 from agent.core.io_atomic import private_runtime_dir
 from agent.execution.backend import BackendSelection, sandbox_pool_of
 from agent.execution.environment import (
@@ -194,6 +198,8 @@ class AgentRunner:
         self.secrets, self.executions, self.tasks = SecretsPort(self), ExecutionsPort(self), TasksPort(self)
         self._committed_secret_interactions: dict[str, dict[str, str]] = {}
         self.control.secret_refs_provider = self.summary_secrets
+        self.control.task_state_provider = self._collect_task_state
+        self.control.live_overlay_provider = self._render_live_overlay
         if self.mcp is not None and callable(bind_mcp := getattr(self.mcp, "set_secret_store", None)):
             bind_mcp(self.secret_store)
         self.session_store = session_store
@@ -249,6 +255,9 @@ class AgentRunner:
             backend_selection=prepared.backend_selection if prepared is not None else None,
             mcp=mcp_manager, settings=settings,
         )
+        if reuse_prepared and self.prepared.context_manager is not None:
+            self.prepared.context_manager.task_state_provider = self._collect_task_state
+            self.prepared.context_manager.live_overlay_provider = self._render_live_overlay
         self._local_backend_selection, self._local_spec_backend = self.prepared.backend_selection, self._spec.backend
         local_ws = workspace or (self._sandbox_config.workspace if self._sandbox_config else Path.cwd())
         protected_local: list[Path] = [*(self._sandbox_config.protected_files if self._sandbox_config else ())]
@@ -473,6 +482,81 @@ class AgentRunner:
     def model_metrics_history(self) -> list[dict[str, Any]]:
         return self.session_store.model_metrics_history(self.thread_id) if self.session_store is not None else []
 
+    def _collect_task_state(self, raw_messages: Sequence[Any]) -> StructuredTaskState:
+        tid = self._runtime.thread_id if self._runtime is not None else ""
+        active_execs = self.executions.list_active(tid) if tid else []
+        mgr = self.tasks._manager()
+        subagent_tasks = mgr.tasks_for(tid) if (mgr is not None and tid) else []
+        journal = getattr(self._checkpointer, "_auto_approval_journal", None)
+        approvals = journal.thread_summary(tid) if (journal is not None and tid) else ""
+        pending_str = ""
+        try:
+            intr = self.current_interrupt()
+            if intr is not None:
+                tools = ", ".join(str(c.get("name") or "") for c in intr.pending_tools if c.get("name"))
+                pending_str = f"{intr.kind.value}" + (f" ({tools})" if tools else "")
+        except Exception:  # noqa: BLE001
+            pending_str = ""
+        modes = (
+            f"execution={self.prepared.execution_mode.value}, "
+            f"sandbox={self.configuration.sandbox_mode}, "
+            f"permission={self.configuration.permission_mode.value}"
+        )
+        workspace = None if self.is_ssh_active() else (
+            self._sandbox_config.workspace if self._sandbox_config is not None else None
+        )
+        return collect_task_state(
+            raw_messages,
+            workspace=workspace,
+            probe_git=workspace is not None,
+            active_executions=active_execs,
+            subagent_tasks=subagent_tasks,
+            approvals_summary=approvals,
+            pending_interaction=pending_str,
+            runtime_modes=modes,
+        )
+
+    def _render_live_overlay(self) -> str:
+        tid = self._runtime.thread_id if self._runtime is not None else ""
+        active_execs = self.executions.list_active(tid) if tid else []
+        mgr = self.tasks._manager()
+        subagent_tasks = [
+            t for t in (mgr.tasks_for(tid) if (mgr is not None and tid) else ())
+            if t.get("status") == "running"
+        ]
+        return render_live_overlay(active_executions=active_execs, subagent_tasks=subagent_tasks)
+
+    def context_budget(self) -> ContextBudget:
+        """Compute unified request-level context budget for the next outgoing model call."""
+        window = self.context_window()
+        if not window and self.prepared.model is not None and isinstance(prof := self.prepared.model.profile, dict) and isinstance(prof.get("max_input_tokens"), int):
+            window = prof["max_input_tokens"]
+        try:
+            state = self.prepared.graph.get_state(self._thread_config())
+            values = state.values or {}
+            raw = list(values.get("messages", []) or [])
+            event = values.get(SUMMARIZATION_EVENT_KEY)
+            if (cm := self.prepared.context_manager) is not None:
+                budget = cm.compute_budget(
+                    raw,
+                    event=event,
+                    model_id=self.configuration.current_model_id,
+                    system_message=self.prepared.system_prompt or None,
+                )
+                if self._context_usage_invalidated and budget.last_input_tokens is not None:
+                    return replace(budget, last_input_tokens=None, last_output_tokens=None, cached_input_tokens=None, usage_valid=False)
+                return budget
+        except Exception:  # noqa: BLE001
+            pass
+        return ContextBudget(
+            last_input_tokens=None,
+            estimated_input_tokens=0,
+            cached_input_tokens=None,
+            effective_context_limit=window,
+            reserved_output_tokens=0,
+            available_input_tokens=window if window > 0 else None,
+        )
+
     def latest_usage(self) -> dict[str, int]:
         try:
             state = self.prepared.graph.get_state(self._thread_config())
@@ -480,58 +564,95 @@ class AgentRunner:
                 return {}
             values = state.values or {}
             messages = list(values.get("messages", []) or [])
-            if (mw := self.prepared.compact_middleware) is not None:
-                messages = mw._summarization._apply_event_to_messages(messages, values.get("_summarization_event"))
-            return _usage_from_messages(messages, model_id=self.configuration.current_model_id)
+            event = values.get(SUMMARIZATION_EVENT_KEY)
+            if event is not None:
+                # Validate projection cleanly so corrupt event payloads degrade to unknown usage.
+                apply_event_to_messages(messages, event)
+            return _usage_from_messages(messages, model_id=self.configuration.current_model_id, event=event)
         except Exception:  # noqa: BLE001
             return {}
 
     @_exclusive_operation
-    def compact_context(self) -> CompactResult:
+    def compact_context(
+        self,
+        *,
+        reason: CompactionReason = "manual",
+        instructions: str | None = None,
+        force: bool = True,
+    ) -> CompactResult:
         self._require_active_session()
         self._require_empty_input_queue()
-        if (mw := self.prepared.compact_middleware) is None:
-            raise RuntimeError("Manual compaction middleware is unavailable")
+        if (cm := self.prepared.context_manager) is None:
+            raise RuntimeError("Context manager is unavailable")
         config = self._thread_config()
         state = self.prepared.graph.get_state(config)
         if getattr(state, "next", ()) or self.current_interrupt() is not None:
             raise RuntimeError("Finish the pending interaction before compacting")
         values = state.values or {}
-        effective = mw._summarization._apply_event_to_messages(list(values.get("messages", []) or []), values.get("_summarization_event"))
-        usage = _usage_from_messages(effective)
-        used, window = usage.get("input_tokens"), self.context_window()
-        if not window and self.prepared.model is not None and isinstance(prof := self.prepared.model.profile, dict) and isinstance(prof.get("max_input_tokens"), int):
-            window = prof["max_input_tokens"]
-        if not mw._is_eligible_for_compaction(effective):
-            return CompactResult("ineligible", used, window)
-        if not mw._summarization._determine_cutoff_index(effective):
-            return CompactResult("nothing_to_compact", used, window)
+        raw_messages = list(values.get("messages", []) or [])
+        prev_event = values.get(SUMMARIZATION_EVENT_KEY)
+        prev_sid = values.get(SUMMARIZATION_SESSION_ID_KEY)
+        window = self.context_window() or cm.context_window
+        budget_before = cm.compute_budget(
+            raw_messages,
+            event=prev_event,
+            model_id=self.configuration.current_model_id,
+            system_message=self.prepared.system_prompt or None,
+        )
+        used = budget_before.last_input_tokens if budget_before.last_input_tokens is not None else budget_before.estimated_input_tokens
+
         self._busy = True
         self.control.begin_run()
+        _emit(self.on_event, RunEvent(type="compaction_started"))
         try:
-            call_id = f"manual-compact-{uuid4()}"
-            last_ai = next((m for m in reversed(effective) if isinstance(m, AIMessage)), None)
-            self.prepared.graph.update_state(config, {"messages": [AIMessage(
-                content="", tool_calls=[{"name": "compact_conversation", "args": {}, "id": call_id}],
-                usage_metadata=usage or None, response_metadata=dict(last_ai.response_metadata) if last_ai is not None else {},
-            )]}, as_node="model")
-            self.prepared.graph.invoke(None, config, interrupt_after=["tools"])
-            after = self.prepared.graph.get_state(config)
-            tr = next((m for m in reversed((after.values or {}).get("messages", []) or []) if isinstance(m, ToolMessage) and m.tool_call_id == call_id), None)
-            msg = str(tr.content) if tr is not None else ""
-            status = "compacted" if msg.startswith("Conversation compacted.") else "failed"
-            self.prepared.graph.update_state(config, {"messages": [AIMessage(content="", additional_kwargs={"manual_compact_completed": True} if status == "compacted" else {})]}, as_node="model")
-            self.prepared.graph.invoke(None, config, interrupt_before=["model"])
+            outcome = cm.compact(
+                raw_messages=raw_messages,
+                previous_event=prev_event,
+                session_id=prev_sid,
+                reason=reason,
+                instructions=instructions,
+                force=force,
+                task_state=self._collect_task_state(raw_messages),
+                state_files=values.get("files"),
+                system_message=self.prepared.system_prompt or None,
+            )
+            if outcome.status != "compacted" or outcome.event is None:
+                return CompactResult(
+                    status=outcome.status,
+                    used_tokens=budget_before.last_input_tokens,
+                    window_tokens=window,
+                    message=outcome.message,
+                    before_tokens=outcome.before_tokens,
+                    after_tokens=outcome.after_tokens,
+                    budget=budget_before,
+                )
+            update: dict[str, Any] = {
+                SUMMARIZATION_EVENT_KEY: outcome.event,
+            }
+            if outcome.session_id is not None:
+                update[SUMMARIZATION_SESSION_ID_KEY] = outcome.session_id
+            if outcome.files_update:
+                update["files"] = outcome.files_update
+            self.prepared.graph.update_state(config, update)
             if self.prepared.graph.get_state(config).next:
                 raise RuntimeError("Compaction left the agent with a pending graph step")
-            if tr is None:
-                raise RuntimeError("Compaction tool did not return a result")
-            if status == "compacted":
-                self._context_usage_invalidated = True
-                if self.session_store is not None:
-                    self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
-            return CompactResult(status, used, window, msg)
+            self._context_usage_invalidated = True
+            if self.session_store is not None:
+                self.session_store.touch(self.thread_id, last_run_status=StopReason.STOP)
+            post_budget = self.context_budget()
+            return CompactResult(
+                status="compacted",
+                used_tokens=used,
+                window_tokens=window,
+                message=outcome.message,
+                before_tokens=outcome.before_tokens,
+                after_tokens=outcome.after_tokens,
+                summarized_count=outcome.summarized_count,
+                file_path=outcome.file_path,
+                budget=post_budget,
+            )
         finally:
+            _emit(self.on_event, RunEvent(type="compaction_finished"))
             self._busy = False
             self.control.end_run()
 
@@ -718,6 +839,12 @@ class AgentRunner:
         if (mgr := self.tasks._manager()) is not None:
             mgr.reap_closed()
         self._close_mcp()
+        if extra := getattr(self.prepared, "owned_extra_models", ()):
+            from agent.models.stream_lifecycle import close_model_http_clients
+
+            for extra_model in extra:
+                close_model_http_clients(extra_model)
+            self.prepared.owned_extra_models = ()
         with self.configuration.lock:
             pending_ssh, self.configuration.pending_ssh_action = self.configuration.pending_ssh_action, None
         self._discard_pending_ssh_action(pending_ssh)

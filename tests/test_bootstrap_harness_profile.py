@@ -107,7 +107,10 @@ def test_concurrent_first_builds_use_one_profile_and_permission_policy(monkeypat
     assert all(result == results[0] for result in results)
     resolver, profile, names, approvals, _ = results[0]
     assert resolver is not original
-    assert profile == HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
+    assert profile == HarnessProfile(
+        general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+        excluded_middleware=frozenset({"SummarizationMiddleware"}),
+    )
     assert "write" in names and "write" in approvals
     assert {"write_todos", "task"}.isdisjoint(names)
     create_agent(model=make_model("ordinary"), backend=StateBackend())

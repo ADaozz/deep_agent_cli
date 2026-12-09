@@ -16,19 +16,53 @@ _MODEL_YAML = "llm:\n  default: local/test\n  models:\n    local:\n      models:
 
 @pytest.mark.parametrize("value", [0, -1, 1.1, True, None, "0.6"])
 def test_compaction_threshold_rejects_invalid_values(value: object) -> None:
-    with pytest.raises(ValueError, match="agent.compaction_threshold"):
-        Settings.from_mapping({"agent": {"compaction_threshold": value}})
+    with pytest.raises(ValueError, match=r"agent\.compaction\.threshold"):
+        Settings.from_mapping({"agent": {"compaction": {"threshold": value}}})
 
 
-def test_compaction_threshold_defaults_and_loads() -> None:
-    assert Settings.from_mapping({}).compaction_threshold == 0.85
-    assert Settings.from_mapping({"agent": {"compaction_threshold": 0.6}}).compaction_threshold == 0.6
+def test_legacy_compaction_threshold_is_rejected() -> None:
+    with pytest.raises(ValueError, match="agent.compaction_threshold was removed"):
+        Settings.from_mapping({"agent": {"compaction_threshold": 0.6}})
+
+
+def test_compaction_config_defaults_and_loads() -> None:
+    default = Settings.from_mapping({})
+    assert default.compaction.threshold == 0.85
+    assert default.compaction.model is None
+    assert default.compaction.reasoning_effort is None
+    assert default.compaction.max_summary_tokens == 6000
+
+    loaded = Settings.from_mapping({
+        "llm": {
+            "default": "local/main",
+            "models": {
+                "local": {
+                    "models": {
+                        "main": {"reasoning_efforts": ["low", "high"]},
+                        "fast": {"reasoning_efforts": ["low", "medium"]},
+                    },
+                },
+            },
+        },
+        "agent": {
+            "compaction": {
+                "threshold": 0.6,
+                "model": "local/fast",
+                "reasoning_effort": "low",
+                "max_summary_tokens": 4000,
+            },
+        },
+    })
+    assert loaded.compaction.threshold == 0.6
+    assert loaded.compaction.model == "local/fast"
+    assert loaded.compaction.reasoning_effort == "low"
+    assert loaded.compaction.max_summary_tokens == 4000
 
 
 def test_effective_compaction_fraction_does_not_hard_cap_at_default() -> None:
     """配置可高于默认 0.85；有效值是 min(模型默认, 配置)，不是固定 0.85 顶。"""
-    high = Settings.from_mapping({"agent": {"compaction_threshold": 0.95}})
-    low = Settings.from_mapping({"agent": {"compaction_threshold": 0.6}})
+    high = Settings.from_mapping({"agent": {"compaction": {"threshold": 0.95}}})
+    low = Settings.from_mapping({"agent": {"compaction": {"threshold": 0.6}}})
     assert high.effective_compaction_fraction() == 0.95
     assert high.effective_compaction_fraction(0.9) == 0.9
     assert high.effective_compaction_fraction(0.99) == 0.95

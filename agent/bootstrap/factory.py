@@ -12,25 +12,24 @@ from deepagents._models import get_model_identifier
 from deepagents.backends.protocol import BackendProtocol, SandboxBackendProtocol
 import deepagents.graph as deepagents_graph
 from deepagents.middleware.skills import SKILLS_SYSTEM_PROMPT, SkillsMiddleware
-from deepagents.middleware.summarization import (
-    SummarizationMiddleware,
-    SummarizationToolMiddleware,
-    compute_summarization_defaults,
-)
 from deepagents.profiles.harness import harness_profiles
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import AIMessage, AnyMessage
 from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from agent.bootstrap.config import Settings
+from agent.context.manager import ContextManager
 from agent.execution.backend import BackendSelection, sandbox_pool_of, select_backend
 from agent.execution.environment import EnvironmentContextMiddleware
 from agent.execution.policy import SandboxConfig
 from agent.execution.pool import SandboxPool
 from agent.execution.ports import interactive_backend
 from agent.execution.types import SKILLS_ROOT, ExecutionMode
+from agent.middleware.context_management import (
+    ContextManagementMiddleware,
+    WorkspaceSummarizationToolMiddleware,
+)
 from agent.middleware.model_hooks import (
     AttachmentMaterializationMiddleware,
     CurrentTimeMiddleware,
@@ -42,7 +41,6 @@ from agent.middleware.model_hooks import (
     UsageIdentityMiddleware,
     WriteOperationMiddleware,
 )
-from agent.middleware.payload_recovery import PayloadRecoveryMiddleware
 from agent.middleware.steering import SteeringMiddleware
 from agent.middleware.workspace_filesystem import (
     EditBatchCoordinator,
@@ -78,25 +76,59 @@ from agent.tools.web import build_web_fetch_tool, build_web_search_tool
 
 DEFAULT_FS_TOOLS = list(FILESYSTEM_TOOL_NAMES)
 _PROMPT_DIR = Path(__file__).parent / "prompts"
-_HARNESS_PROFILE = HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
+_HARNESS_PROFILE = HarnessProfile(
+    general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False),
+    excluded_middleware=frozenset({"SummarizationMiddleware"}),
+)
 _PROFILE_LOCK = Lock()
 
 
-class WorkspaceSummarizationMiddleware(SummarizationMiddleware):
-    def _truncate_args(self, messages: list[AnyMessage], total_tokens: int) -> tuple[list[AnyMessage], bool]:
-        if not self._should_truncate_args(messages, total_tokens):
-            return messages, False
-        if (cutoff := self._determine_truncate_cutoff_index(messages)) >= len(messages):
-            return messages, False
-        updated, modified = list(messages), False
-        for i, msg in enumerate(messages[:cutoff]):
-            if not isinstance(msg, AIMessage):
-                continue
-            calls = [self._truncate_tool_call(c) if c["name"] in FILE_MUTATION_TOOLS and c["name"] != "delete" else c for c in msg.tool_calls]
-            if calls != msg.tool_calls:
-                updated[i] = msg.model_copy(update={"tool_calls": calls})
-                modified = True
-        return (updated, True) if modified else (messages, False)
+def _resolve_summary_model(
+    model: BaseChatModel,
+    cfg: Settings,
+    *,
+    thread_id: str | None,
+) -> tuple[BaseChatModel, tuple[BaseChatModel, ...]]:
+    """Build an optional dedicated compaction model, or reuse `model` with zero extra HTTP pools."""
+    comp = cfg.compaction
+    active_effort = getattr(model, "_deep_agent_reasoning_effort", None)
+    desired_effort = active_effort if comp.reasoning_effort is None else (
+        None if comp.reasoning_effort == "default" else comp.reasoning_effort
+    )
+    if comp.model is not None:
+        profile = cfg.get_profile(comp.model)
+        if comp.reasoning_effort is None and desired_effort is not None and desired_effort not in profile.reasoning_efforts:
+            desired_effort = None
+        summary_model = build_chat_model(
+            profile,
+            streaming=False,
+            trust_env=cfg.trust_env,
+            timeout=cfg.request_timeout,
+            http_proxy_mode=cfg.http_proxy_mode,
+            reasoning_effort=desired_effort,
+            session_id=thread_id,
+            max_output_tokens=comp.max_summary_tokens,
+        )
+        return summary_model, (summary_model,)
+    if comp.reasoning_effort is not None and desired_effort != active_effort and isinstance(model, ProtocolChatOpenAI):
+        model_id = getattr(model, "_deep_agent_model_id", cfg.llm_default)
+        try:
+            profile = cfg.get_profile(model_id)
+        except KeyError:
+            return model, ()
+        if desired_effort is None or desired_effort in profile.reasoning_efforts:
+            summary_model = build_chat_model(
+                profile,
+                streaming=False,
+                trust_env=cfg.trust_env,
+                timeout=cfg.request_timeout,
+                http_proxy_mode=cfg.http_proxy_mode,
+                reasoning_effort=desired_effort,
+                session_id=thread_id,
+                max_output_tokens=comp.max_summary_tokens,
+            )
+            return summary_model, (summary_model,)
+    return model, ()
 
 
 class HiddenToolsMiddleware(AgentMiddleware):
@@ -147,7 +179,9 @@ class PreparedAgent:
     checkpointer: Any = None
     run_controller: RunController | None = None
     pause_condition: Callable[[], bool] = field(default=lambda: False)
-    compact_middleware: SummarizationToolMiddleware | None = None
+    context_manager: ContextManager | None = None
+    compact_middleware: WorkspaceSummarizationToolMiddleware | None = None
+    owned_extra_models: tuple[BaseChatModel, ...] = ()
     backend_selection: BackendSelection | None = None
     sandbox_pool: SandboxPool | None = None
     skill_sources: tuple[str, ...] = ()
@@ -220,14 +254,23 @@ def build_agent(
         tools.extend(t for t in build_ssh_transfer_tools(fs_backend) if t.name in allowed)
     skill_sources = list(spec.skills) if spec.skills is not None else (_default_skill_sources(fs_backend) if spec.backend is None else None)
     saver = checkpointer if checkpointer is not None else InMemorySaver()
-    sdef = compute_summarization_defaults(model)
-    trigger, keep = sdef["trigger"], sdef["keep"]
-    if trigger[0] == "fraction":
-        trigger = ("fraction", cfg.effective_compaction_fraction(trigger[1]))
-        if keep[0] == "fraction" and keep[1] >= trigger[1]:
-            keep = ("fraction", trigger[1] / 2)
-    summarization = WorkspaceSummarizationMiddleware(model=model, backend=fs_backend, trigger=trigger, keep=keep, trim_tokens_to_summarize=None, truncate_args_settings=sdef["truncate_args_settings"])
-    compact_middleware = SummarizationToolMiddleware(summarization)
+    summary_model, owned_extra_models = _resolve_summary_model(model, cfg, thread_id=thread_id)
+    summary_call_kwargs = (
+        {"max_tokens": cfg.compaction.max_summary_tokens}
+        if summary_model is model and isinstance(model, ProtocolChatOpenAI)
+        else None
+    )
+    context_manager = ContextManager(
+        model=model,
+        backend=fs_backend,
+        config=cfg.compaction,
+        summary_model=summary_model,
+        task_state_provider=getattr(run_controller, "task_state_provider", None),
+        live_overlay_provider=getattr(run_controller, "live_overlay_provider", None),
+        summary_call_kwargs=summary_call_kwargs,
+    )
+    context_middleware = ContextManagementMiddleware(context_manager)
+    compact_middleware = WorkspaceSummarizationToolMiddleware(context_manager)
 
     mcp_revision, mcp_tools, include_mcp = None, [], False
     if mcp is not None and kind == "root":
@@ -320,11 +363,11 @@ def build_agent(
                 UsageIdentityMiddleware(), SteeringMiddleware(run_controller),
                 ToolCancelMiddleware(run_controller, is_committed=edit_coord.has_committed),
                 EditBatchExecuteMiddleware(ws_mw), ToolArgHintMiddleware(), WriteOperationMiddleware(fs_backend),
-                AttachmentMaterializationMiddleware(), PayloadRecoveryMiddleware(), ws_mw,
+                AttachmentMaterializationMiddleware(), ws_mw,
                 *([SkillsMiddleware(backend=fs_backend, sources=skill_sources, system_prompt=SKILLS_SYSTEM_PROMPT.replace("read_file", "read"))] if skill_sources else []),
-                summarization, compact_middleware,
                 *([MCPMiddleware(mcp, mcp_tools)] if include_mcp else []),
                 *([HiddenToolsMiddleware(spec.hidden_tools)] if spec.hidden_tools else []),
+                context_middleware, compact_middleware,
             ],
             skills=skill_sources, backend=fs_backend, interrupt_on=None if auto_middleware else hitl or None,
             checkpointer=saver, name="deep-agent-template",
@@ -336,7 +379,8 @@ def build_agent(
             exposed_tool_names=[t.name for t in tools if t.name != "request_human_input"],
             filesystem_tools=[n for n in filesystem_tools if n not in spec.hidden_tools],
             execution_mode=execution_mode, security_warning=security_warning, checkpointer=saver,
-            run_controller=run_controller, pause_condition=should_pause, compact_middleware=compact_middleware,
+            run_controller=run_controller, pause_condition=should_pause, context_manager=context_manager,
+            compact_middleware=compact_middleware, owned_extra_models=owned_extra_models,
             backend_selection=selected, sandbox_pool=sandbox_pool, skill_sources=tuple(skill_sources or ()),
             subagent_manager=manager, approval_guard=approval_guard,
         )
@@ -344,6 +388,11 @@ def build_agent(
             mcp.commit(mcp_revision)
         return prepared
     except BaseException:
+        if owned_extra_models:
+            from agent.models.stream_lifecycle import close_model_http_clients
+
+            for extra_model in owned_extra_models:
+                close_model_http_clients(extra_model)
         if mcp is not None and mcp_revision is not None:
             mcp.discard(mcp_revision)
         raise

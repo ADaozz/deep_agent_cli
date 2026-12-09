@@ -135,6 +135,31 @@ class ApprovalJournal:
             row = self.conn.execute("SELECT decision, reason FROM auto_approval WHERE call_key=?", (key,)).fetchone()
         return Decision(*row) if row else None
 
+    def thread_summary(self, thread: str) -> str:
+        """Read-only summary counts of recorded approval decisions for one thread."""
+        if not thread:
+            return ""
+        prefix = f"{thread}:"
+        with self.lock:
+            rows = self.conn.execute(
+                "SELECT decision, execution, COUNT(*) FROM auto_approval "
+                "WHERE call_key >= ? AND call_key < ? GROUP BY decision, execution",
+                (prefix, f"{thread};"),
+            ).fetchall()
+        if not rows:
+            return ""
+        counts: dict[str, int] = {}
+        for decision, execution, n in rows:
+            if execution == "approved":
+                counts["user_approved"] = counts.get("user_approved", 0) + int(n)
+            elif execution == "rejected":
+                counts["user_rejected"] = counts.get("user_rejected", 0) + int(n)
+            elif decision == "allow":
+                counts["auto_allowed"] = counts.get("auto_allowed", 0) + int(n)
+            elif decision == "deny":
+                counts["auto_denied"] = counts.get("auto_denied", 0) + int(n)
+        return ", ".join(f"{k}={v}" for k, v in sorted(counts.items()))
+
     def record(self, key, result, fingerprint):
         with self.lock, self.conn:
             self.conn.execute("INSERT OR IGNORE INTO auto_approval(call_key,decision,reason,policy_fingerprint) VALUES(?,?,?,?)", (key, result.decision, result.reason, fingerprint))

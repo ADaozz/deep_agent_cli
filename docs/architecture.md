@@ -28,7 +28,8 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 | 交互入口 | `agent/cli/`（含 `modal_host.py`、`ui_context.py`） | 输入、渲染、可编程弹窗宿主（`ModalHost`）、审批与提问界面；挂载 Lain 侧栏 |
 | 运行控制 | `agent/runtime/`（含 `runner.py`、`reconciler.py`） | Run 生命周期、配置协调与类型化端口（`runner.secrets` / `runner.executions` / `runner.tasks`）、中断恢复、取消、steering、统一事件 |
 | 子任务 | `agent/subagents/` | 独立图执行、并发许可、取消关联和日志持久化 |
-| 图装配 | `agent/bootstrap/factory.py`、`agent/middleware/` | 工具、中间件（含聚合后的 `model_hooks.py`）、Backend 与 Deep Agents 的接线 |
+| 图装配 | `agent/bootstrap/factory.py`、`agent/middleware/` | 工具、中间件（含聚合后的 `model_hooks.py` 与薄上下文适配层 `context_management.py`）、Backend 与 Deep Agents 的接线 |
+| 上下文管理 | `agent/context/`（含 `policies/`、`compactors/`） | 请求级预算（`budget.py`）、可见投影（`projection.py`）、确定性任务状态账本（`ledger.py`）、历史与工具结果归档（`archive.py`）、溢出恢复（`recovery.py`）、压缩策略与指标统计（`manager.py` / `metrics.py`） |
 | 模型适配 | `agent/models/` | API 协议、思考流、工具调用、附件与 usage |
 | 工具 | `agent/tools/`、上游文件工具、`agent/mcp/` | Schema、参数校验、结果与 artifact；MCP 在宿主注入 |
 | 文件与执行环境 | `agent/execution/` | 工作区真实路径、命名空间、持久 Worker、Pipe/PTY、超时与清理 |
@@ -67,7 +68,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 | `start_task` | 能继续派发、且权限为 `auto` 或 `allow` | 任务正文是 `description`。Root 可传 `run_in_background`；同步子 Agent 只能同步派发 |
 | `read_task` | 能继续派发的 Agent，含 `ask` | 列出或查看自己的直接子任务；`include_logs=true` 读取一页日志 |
 | `cancel_task` | 仅 Root，含 `ask` | 请求取消一个后台任务。取消请求不表示已经停止 |
-| `compact_conversation` | `SummarizationToolMiddleware` | 上下文压缩工具 |
+| `compact_conversation` | `WorkspaceSummarizationToolMiddleware` | 上下文压缩工具（共享 `ContextManager`，支持可选聚焦 `instructions`） |
 | `mcp_list` | 传入已 load 且全局开启的 `MCPManager` 时由 `MCPMiddleware` 注入 | 免审批 |
 | `mcp_add`、`mcp_remove`、外部 MCP 工具 | 同上；外部工具名为 `mcp__<服务器>__<远程工具>` | 每次审批 |
 | `extra_tools` | 调用方显式注入 | 有副作用的工具需显式加入审批规则 |
@@ -78,7 +79,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 `ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；同轮响应中指向同一 `file_path` 的多个 `edit` 自动合并为单次原子修改（按调用顺序在内存中合并应用，全成功才单次落盘，任一失败则零写盘回滚），而 `write` / `delete` 或与 `edit` 混合的同路径并发仍禁止，不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
 
-主 Agent、同步子 Agent 和后台子 Agent 均经 `agent/bootstrap/factory.py` 的 `build_agent()` 建图。首次建图前，factory 在锁内替换进程级 `deepagents.graph._harness_profile_for_model(model, spec)`。DeepAgents 0.7.35 通过该私有绑定解析模型，公开构造函数没有逐图指定 HarnessProfile 的参数。项目统一返回仅设置 `general_purpose_subagent.enabled=False` 的 HarnessProfile，由本地提示词和工具策略决定行为。ProviderProfile 仍由 SDK 解析。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。
+主 Agent、同步子 Agent 和后台子 Agent 均经 `agent/bootstrap/factory.py` 的 `build_agent()` 建图。首次建图前，factory 在锁内替换进程级 `deepagents.graph._harness_profile_for_model(model, spec)`。DeepAgents 0.7.35 通过该私有绑定解析模型，公开构造函数没有逐图指定 HarnessProfile 的参数。项目统一返回设置 `general_purpose_subagent.enabled=False` 与 `excluded_middleware={"SummarizationMiddleware"}` 的 HarnessProfile，避免上游默认 `SummarizationMiddleware` 与项目统一的 `ContextManagementMiddleware` 重复挂载，由本地提示词、上下文管理器与工具策略决定行为。ProviderProfile 仍由 SDK 解析。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。
 
 ### 系统与委派提示词
 
@@ -160,9 +161,10 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 | `WriteOperationMiddleware` | 标记 `write` 是新建还是覆盖 |
 | `AttachmentMaterializationMiddleware` | 仅请求模型时将图片引用展开为内容 |
 | `WorkspaceFilesystemMiddleware` | 文件工具及组合 Backend 能力适配 |
-| `SummarizationToolMiddleware` | 提供手动压缩工具 |
 | `MCPMiddleware` | `mcp.json` 根级 `enabled` 为 true 且 Manager 无配置错误时注入管理工具和已连接服务的工具；全局关闭时不进入中间件列表 |
 | `HiddenToolsMiddleware` | 按 `tools.hidden` 从模型请求中过滤工具，不改变审批规则 |
+| `ContextManagementMiddleware` | 薄适配层，委托 `agent.context.manager.ContextManager` 执行两阶段确定性裁剪、自动摘要压缩、实时任务状态叠加与统一 `ContextOverflowRecovery` |
+| `WorkspaceSummarizationToolMiddleware` | 提供 `compact_conversation` 工具，共享同一 `ContextManager` |
 
 工具名称与基础分类的唯一来源是 `agent/tools/catalog.py`（副作用集合、文件系统有序名、MCP 保留名等）；Ask 的 `interrupt_on` 由 `ask_interrupt_on()` / `host_decision_rule()` 每次新建，避免共享可变 `allowed_decisions`。工具审批通过 `interrupt_on` 交给 Deep Agents HITL，不在各工具内部重复实现审批流程。`auto` 模式下由 `AutoApprovalMiddleware`（`agent/runtime/auto_approval.py` 与 `agent/runtime/approval_policy.py`）先按由 Ask 规则派生的静态规则判断，再把剩余调用交给 Flash 审查授权；被拦截的调用把原因返回给 Agent，仅将 `ask` 交给 HITL；决策与环境指纹写入 Session SQLite。全局关闭 MCP 或未传入 Manager 时，工具表与未配置 MCP 一致。权限可用性、降级文案与 CLI 展示元数据集中在 `permissions.py`。
 
@@ -311,13 +313,16 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 新增兼容 Responses / Chat Completions 的模型应优先只改配置。非标准端点兼容局限在适配层，Runner、工具、会话与沙箱继续消费统一消息和事件。
 
-## 上下文压缩
+## 上下文管理、压缩与溢出恢复
 
-自动压缩使用 Deep Agents 的 `SummarizationMiddleware`：有 `max_input_tokens` 时按 `min(模型默认 fraction, agent.compaction_threshold)` 触发（见 `Settings.effective_compaction_fraction`），通常保留最近约 10% 上下文；阈值不高于 10% 时保留比例降为阈值的一半。配置省略时默认 0.85；示例配置设为 0.60。没有窗口信息时仍约在 170,000 tokens 触发，保留最近 6 条消息；比例配置此时不生效。
+上下文预算、裁剪、压缩、任务状态账本与溢出恢复统一收口于 `agent/context/`（由 `ContextManager` 作为自动、手动、工具与溢出恢复的单一入口，中间件层仅保留薄适配）：
 
-`/compact` 调用 `AgentRunner.compact_context()`，在图内执行 `compact_conversation`，要求 usage 达到自动阈值的一半。压缩历史以 Markdown 保存到 `<工作区真实路径>/.deepagents/conversation_history/<id>.md`，之后仍可读取。升级上游时需重验触发条件和历史存储契约。
-
-`PayloadRecoveryMiddleware` 在模型请求前将工具结果中的内嵌媒体限制在约 2 MiB，优先保留最近的媒体，并以提示替代超出部分，防止大请求在网关返回 413 前断开。收到 HTTP 413 时，还会尝试移除工具结果中的剩余内嵌媒体、截短超长工具文本并重试一次。原始 checkpoint 不变；用户消息和附件不会被移除。若没有可缩减的工具结果，或重试仍然超限，则报告请求失败。
+- **请求级预算（`agent/context/budget.py`）**：`AgentRunner.context_budget()` 区分 `last_input_tokens`、`estimated_input_tokens`（锚定上次有效响应并累加新增工具输出/轮次增量）、`cached_input_tokens`、`effective_context_limit`、`reserved_output_tokens` 与 `available_input_tokens`。压缩后依据 `created_at_index` 自动失效旧 `last_input_tokens`，无需注入伪造消息；`/status` 保持单行进度条不变。
+- **两阶段统一阈值与确定性裁剪（`agent/context/policies/`、`projection.py`）**：`derive_context_thresholds()` 保证 Stage 1 确定性裁剪阈值始终严格低于 Stage 2 自动摘要阈值（`agent.compaction.threshold`，默认 `0.85`）。Stage 1 非破坏性地对可见投影中保留窗口之前的旧内容执行去重与观察掩码：折叠已被后续修改或重读覆盖的 `read`、旧 Skill 文档、重复或冗长的 `execute` 日志（保留头尾与退出码，且保留活跃后台进程 `execution_id`）、大体积 `web_*`/外部 MCP/SubAgent 输出、历史 `write`/`edit` 大参数以及 2 MiB 工具媒体预算；若回收后已低于自动摘要阈值，则跳过昂贵的 LLM 摘要。原始 checkpoint 历史保持完整。
+- **独立摘要模型与受控压缩（`agent/context/compactors/`、`archive.py`）**：通过 `agent.compaction` 配置 `threshold`、`model`（`null` 沿用当前主模型）、`reasoning_effort`（`null` 继承主模型强度）与 `max_summary_tokens`（默认 `6000`）。压缩前将完整历史归档到 `<工作区真实路径>/.deepagents/conversation_history/<id>.md`；摘要输入受显式 `summary_input_budget` 有界约束，且在摘要请求本身发生上下文溢出时不盲目重试，而是有界缩减并在仍超限时退回确定性任务状态摘要。
+- **原生手动压缩（`AgentRunner.compact_context()`）**：`/compact [focus instructions]` 直接在 Runtime 层调用 `runner.compact_context(reason="manual", instructions=..., force=True)`，不再构造伪造 `AIMessage` 或受 42.5% 阈值限制；短会话也可主动触发，并将全部已完成轮次压缩为摘要 + 结构化任务状态后单次写入 `_summarization_event`。
+- **Runtime 权威结构化任务状态（`agent/context/ledger.py`）**：压缩时随摘要原文附带只读 `<runtime_task_state authority="runtime_readonly">` 块（并在压缩后存在活跃进程/子任务时动态叠加 `<runtime_live_state>`），确定性记录原始需求、约束与纠正、Git 分支/HEAD/脏文件、新建/修改/删除/已读文件、已执行测试与结果、按错误分类归档的失败尝试、实时 SubAgent 状态、活跃 `execution_id` 以及审批计数。该状态仅作只读上下文投影，绝不作为权限审批或执行状态放行依据。
+- **统一溢出恢复（`agent/context/recovery.py`）**：`is_context_overflow_error()` 同时识别 HTTP 413、HTTP 400/422 `context_length_exceeded` 等跨供应商溢出错误，并在模型客户端与压缩器中短路无效 API 重试；恢复阶梯按「零模型激进缩减 → 有界摘要压缩 → 压缩后预算校验与支持 `read` 路径切片/大结果卸载的尾部缩减」单调收敛，自动覆盖大窗口模型切小窗口模型场景；若系统提示与工具定义本身已不可缩减地超限，则抛出明确的终态 `ContextOverflowError`。
 
 ## 会话存储
 
@@ -352,6 +357,7 @@ TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展�
 | 会话标题生成与提问截断回退 | `test_session_summaries.py` |
 | Companion 侧栏、诊断与会话探针 | `test_companion.py`、`test_companion_timeline.py` |
 | 模型协议、usage 与附件 | `test_llm.py`、`test_protocol_api.py`、`test_attachments.py` |
+| 上下文管理、两阶段裁剪、独立压缩与溢出恢复 | `test_context_management.py`、`test_payload_recovery.py` |
 | 宿主 MCP、全局开关、OAuth 与 TUI | `test_mcp_*.py`、`test_tui_pty.py` |
 
 运行方式见 [development.md](development.md)。报告测试时区分 Mock、本地模拟模型端点、真实 Bubblewrap、浏览器及真实模型调用；本架构文档不作为某次测试已通过的证明。工具注册测试需显式控制 DeepSeek 网页工具配置，终端渲染测试需明确 TERM，避免把环境差异当作运行时回归。
@@ -371,6 +377,7 @@ DeepAgents 升级前须重新核对 graph 模块导入的解析函数、调用�
 ## 源码入口
 
 - 基础内核与脱敏：[core/](../agent/core/)、[redaction.py](../agent/redaction.py)。
+- 上下文管理与压缩：[context/](../agent/context/)、[context_management.py](../agent/middleware/context_management.py)、[payload_recovery.py](../agent/middleware/payload_recovery.py)。
 - 图与运行控制：[factory.py](../agent/bootstrap/factory.py)、[model_hooks.py](../agent/middleware/model_hooks.py)、[runner.py](../agent/runtime/runner.py)、[reconciler.py](../agent/runtime/reconciler.py)、[events.py](../agent/runtime/events.py)、[control.py](../agent/runtime/control.py)、[permissions.py](../agent/runtime/permissions.py)、[tools/catalog.py](../agent/tools/catalog.py)。
 - 文件、进程与远程 SSH：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[ssh/](../agent/ssh/)、[execute.py](../agent/tools/execute.py)。
 - 终端控制与弹窗：[cli/modal_host.py](../agent/cli/modal_host.py)、[cli/ui_context.py](../agent/cli/ui_context.py)、[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。

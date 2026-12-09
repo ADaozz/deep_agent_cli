@@ -293,10 +293,21 @@ llm:
 agent:
   instructions: |
     优先使用中文回答。
-  compaction_threshold: 0.60
+  compaction:
+    threshold: 0.60
+    model: null
+    reasoning_effort: null
+    max_summary_tokens: 6000
 ```
 
-`compaction_threshold` 是自动压缩上下文的触发比例，取值大于 0 且不超过 1，省略时为 0.85。有模型窗口信息时，实际触发比例为 `min(模型默认 fraction, compaction_threshold)`（由 `Settings.effective_compaction_fraction` 计算）；`0.85` 只是缺省配置值，不是额外硬顶。没有窗口信息时仍约在 170,000 tokens 触发。
+`agent.compaction` 配置上下文两阶段裁剪与摘要压缩（旧键 `agent.compaction_threshold` 已移除，出现时会报错提示迁移）：
+
+- `threshold`：自动摘要压缩触发比例，取值大于 0 且不超过 1，默认 `0.85`。有模型窗口信息时，自动摘要按 `min(模型默认 fraction, threshold)` 触发，而轻量确定性历史裁剪始终在其之前自动触发；无窗口信息时分别约在 119,000 / 170,000 tokens 触发。
+- `model`：可选独立摘要模型（`llm.models` 中的完整 `source/model` ID）；默认 `null`，沿用当前主执行模型。
+- `reasoning_effort`：可选摘要推理强度；默认 `null`（继承当前主执行模型的推理强度），设为 `default` 使用目标摘要模型的原生默认强度，显式指定强度时按目标模型 `reasoning_efforts` 校验。
+- `max_summary_tokens`：单次摘要生成的最大输出 token 上限（256–65536），默认 `6000`。
+
+手动作业可使用 `/compact [focus instructions]` 立即将已完成对话压缩为摘要与 Runtime 权威结构化任务状态，不受自动阈值比例限制。
 
 系统提示词的组成与加载顺序见[架构说明](architecture.md#系统与委派提示词)。启用 MCP 且注入工具时，构图阶段还会在末尾追加一段宿主运行与不可信数据说明。切换模型或权限模式时会重新读取 `AGENTS.md`。它在构图时确定，不包含环境快照。环境快照由中间件在每次模型调用时附到系统提示后面，不写入 checkpoint。它不是配置项。沙箱模式、工作区、HOME 或额外挂载变化后重新采集；恢复会话时按当前沙箱重新检查；切换模型不会因此重新探测。已给出的字段不要再查。
 

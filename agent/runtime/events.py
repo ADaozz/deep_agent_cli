@@ -171,18 +171,21 @@ def _messages_in_update(value: Any) -> list[BaseMessage]:
     return found
 
 
-def _usage_from_messages(messages: Any, *, model_id: str | None = None) -> dict[str, int]:
-    """Most recent reported usage, which is the size of the context the model saw."""
-    for message in reversed(list(messages or [])):
-        if isinstance(message, AIMessage):
-            if message.additional_kwargs.get("manual_compact_completed"):
-                return {}
-            if model_id is not None and message.response_metadata.get("deep_agent_model_id") != model_id:
-                return {}
-            usage = normalize_usage(getattr(message, "usage_metadata", None))
-            if model_id is None or "input_tokens" in usage:
-                return usage
-    return {}
+def _usage_from_messages(
+    messages: Any,
+    *,
+    model_id: str | None = None,
+    event: Any = None,
+) -> dict[str, int]:
+    """Most recent valid post-compaction provider usage for the active model."""
+    from agent.context.budget import extract_valid_usage_anchor
+
+    raw = list(messages or [])
+    if event is not None:
+        _, usage, _ = extract_valid_usage_anchor(raw, event=event, model_id=model_id)
+        return usage
+    _, usage, _ = extract_valid_usage_anchor(raw, effective_messages=raw, model_id=model_id)
+    return usage
 
 
 def _emit(handler: RunEventHandler | None, event: RunEvent) -> None:

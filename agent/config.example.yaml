@@ -21,9 +21,16 @@ agent:
   # instructions: |
   #   优先使用中文回答。
   instructions: null
-  # 自动压缩阈值占模型上下文窗口的比例（0 到 1，不含 0）。
-  # 未配置时为 0.85；实际取此值与 0.85 的较小值。需要模型提供 context_window。
-  compaction_threshold: 0.60
+  # 上下文压缩配置：先触发轻量确定性裁剪，再在达到阈值时执行摘要压缩。
+  compaction:
+    # 自动压缩阈值占模型上下文窗口的比例（0 到 1，不含 0）；默认 0.85，实际取此值与模型默认值的较小值。
+    threshold: 0.60
+    # 独立摘要模型 ID（llm.models 中的完整 ID）；null 表示沿用当前主执行模型。
+    model: null
+    # 摘要推理强度；null 表示继承主执行模型当前强度，default 表示使用目标模型原生默认强度。
+    reasoning_effort: null
+    # 摘要单次生成的最大输出 token 上限（256~65536），默认 6000。
+    max_summary_tokens: 6000
 
 # 仅当问题可分解为多个独立、互不干扰的子问题时，主 Agent 才应派生 SubAgent。
 subagents:

@@ -22,9 +22,10 @@ from agent.sessions.lifecycle import SessionRuntime
 PURE_MODULES = (
     "redaction.py",
     "core/edit_ops.py", "core/error_taxonomy.py", "core/http_env.py",
-    "core/io_atomic.py", "core/path_rules.py", "core/proc_sampler.py", "core/repo_search.py",
+    "core/io_atomic.py", "core/path_rules.py", "core/proc_sampler.py", "core/repo_search.py", "core/usage.py",
     "cli/display.py",
     "models/profile.py", "models/catalog.py", "execution/policy.py", "execution/types.py",
+    "context/contracts.py", "context/metrics.py",
     "runtime/contracts.py", "runtime/configuration.py", "runtime/permissions.py",
     "sessions/contracts.py", "sessions/images.py",
     "sessions/snapshots.py", "sessions/summary.py", "mcp/contracts.py", "subagents/configuration.py",
@@ -195,12 +196,15 @@ def test_core_kernel_is_pure_stdlib():
 def test_package_layer_boundaries():
     lower_no_ui = {
         "core", "redaction", "secrets", "models", "execution", "ssh",
-        "sessions", "mcp", "tools", "subagents", "middleware", "runtime",
+        "sessions", "mcp", "tools", "subagents", "context", "middleware", "runtime",
     }
     lower_no_bootstrap = lower_no_ui - {"runtime"} | {"companion"}
     lower_no_orchestrator = lower_no_bootstrap
     execution_forbidden = {"ssh", "mcp", "sessions", "models", "secrets", "cli", "companion", "bootstrap"}
     secrets_allowed = {"core", "redaction", "secrets"}
+    context_forbidden = {"runtime", "middleware", "bootstrap", "cli", "companion", "models", "secrets", "ssh"}
+    context_forbidden_external = ("langchain.agents", "langgraph.types", "langchain_openai")
+    context_upstream_adapters = {"_upstream.py", "archive.py"}
 
     for path in sorted(_AGENT_ROOT.rglob("*.py")):
         rel = path.relative_to(_AGENT_ROOT)
@@ -209,6 +213,10 @@ def test_package_layer_boundaries():
         for dep in deps:
             if pkg == "cli":
                 assert not dep.startswith(("langgraph.checkpoint", "sqlite3")), (path, dep)
+            if pkg == "context":
+                assert not dep.startswith(context_forbidden_external), (path, dep)
+                if path.name not in context_upstream_adapters:
+                    assert not dep.startswith("deepagents.middleware"), (path, dep)
             if not (dep == "agent" or dep.startswith("agent.")):
                 continue
             segs = dep.split(".")
@@ -221,6 +229,8 @@ def test_package_layer_boundaries():
                 assert not dep.startswith(("agent.runtime.runner", "agent.runtime.reconciler")), (path, dep)
             if pkg == "secrets":
                 assert dst in secrets_allowed, (path, dep)
+            if pkg == "context":
+                assert dst not in context_forbidden, (path, dep)
             if pkg == "execution":
                 assert dst not in execution_forbidden, (path, dep)
 

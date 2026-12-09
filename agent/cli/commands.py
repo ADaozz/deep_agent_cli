@@ -39,7 +39,7 @@ def command_table() -> tuple[Command, ...]:
         Command("model", "Select source, model, and reasoning effort (/model or /model <id-prefix>)", _model),
         Command("theme", "Switch TUI color theme with live preview (/theme [name|reload|export <name>])", _theme),
         Command("skill", "Select a skill for the next message", _skill),
-        Command("compact", "Summarize older conversation when context permits", _compact),
+        Command("compact", "Compact conversation into a summary (/compact [focus instructions])", _compact),
         Command("image", "Attach an image (/image <path|clipboard>, /image, /image clear)", _image),
         Command("attachments", "Attachment maintenance (/attachments cleanup)", _attachments),
         Command(

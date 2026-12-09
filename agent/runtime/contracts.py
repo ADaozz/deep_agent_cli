@@ -8,6 +8,8 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Any, Callable
 
+from agent.context.contracts import ContextBudget
+
 
 # Captured before a delegated task enters its isolated execution context.
 observation_scope: ContextVar[tuple[str, str, str] | None] = ContextVar("observation_scope", default=None)
@@ -58,10 +60,16 @@ class CompactResult:
     used_tokens: int | None = None
     window_tokens: int = 0
     message: str = ""
+    before_tokens: int | None = None
+    after_tokens: int | None = None
+    summarized_count: int = 0
+    file_path: str | None = None
+    budget: ContextBudget | None = None
 
     @property
     def percent(self) -> float | None:
-        return self.used_tokens / self.window_tokens * 100 if self.window_tokens > 0 and self.used_tokens is not None else None
+        ref = self.used_tokens if self.used_tokens is not None else self.before_tokens
+        return ref / self.window_tokens * 100 if self.window_tokens > 0 and ref is not None else None
 
 
 class InterruptKind(StrEnum):

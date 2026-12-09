@@ -159,6 +159,23 @@ def _build_profile_model(runner: AgentRunner, profile: ModelProfile, *, effort: 
     )
 
 
+def _close_extra_models(prepared: Any) -> None:
+    extra = getattr(prepared, "owned_extra_models", ())
+    if not extra:
+        return
+    from agent.models.stream_lifecycle import close_model_http_clients
+
+    for extra_model in extra:
+        try:
+            close_model_http_clients(extra_model)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        prepared.owned_extra_models = ()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def rebuild_prepared(
     runner: AgentRunner, *, model: BaseChatModel | None = None, permission_mode: PermissionMode | None = None,
     thread_id: str | None = ..., backend_selection: BackendSelection | None = ...,  # type: ignore[assignment]
@@ -169,6 +186,7 @@ def rebuild_prepared(
     if chat is None and runner.settings is not None:
         chat = _build_profile_model(runner, runner.settings.get_profile(runner.configuration.current_model_id), effort=runner.configuration.reasoning_effort, thread_id=tid)
     eff_sel = runner.prepared.backend_selection if backend_selection is ... else backend_selection
+    old_prepared = runner.prepared
     runner.prepared = build_agent(
         runner._spec, chat, mode, runner._checkpointer, runner.control, runner._pause_condition,
         interrupt_on_override=runner._custom_interrupt_on if mode is PermissionMode.ASK else None,
@@ -176,6 +194,8 @@ def rebuild_prepared(
     )
     runner._bind_backend_secrets()
     runner._chat_model = chat
+    if old_prepared is not runner.prepared:
+        _close_extra_models(old_prepared)
 
 
 def session_model(runner: AgentRunner, thread_id: str | None) -> BaseChatModel | None:

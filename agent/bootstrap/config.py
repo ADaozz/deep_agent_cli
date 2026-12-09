@@ -14,6 +14,7 @@ import yaml
 
 from agent.cli.display import DEFAULT_UI_TIMEZONE, UiDisplayLimits
 from agent.companion.config import CompanionConfig
+from agent.context.contracts import CompactionConfig, DEFAULT_COMPACTION_THRESHOLD
 from agent.execution.policy import BindMount, SandboxConfig, SandboxMode, default_skills_dir, parse_sandbox_mode
 from agent.models.catalog import ModelCatalog
 from agent.models.profile import (
@@ -27,7 +28,6 @@ from agent.models.profile import (
 from agent.subagents.configuration import SubAgentConfig
 
 _DEFAULT_CONFIG_NAME = "config.yaml"
-DEFAULT_COMPACTION_THRESHOLD = 0.85
 _INPUT_KINDS = frozenset({"text", "image"})
 _REASONING_EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 _REASONING_EFFORT_RANK = {name: i for i, name in enumerate(_REASONING_EFFORT_ORDER)}
@@ -65,18 +65,16 @@ class Settings:
     trust_env: bool = False
     http_proxy_mode: str = "inherit"
     request_timeout: float = DEFAULT_REQUEST_TIMEOUT
-    compaction_threshold: float = DEFAULT_COMPACTION_THRESHOLD
+    compaction: CompactionConfig = field(default_factory=CompactionConfig)
     companion: CompanionConfig = field(default_factory=CompanionConfig)
     redaction_replacements: tuple[tuple[str, str], ...] = ()
 
     def effective_compaction_fraction(self, model_fraction: float | None = None) -> float:
-        configured = float(self.compaction_threshold)
-        return configured if model_fraction is None else min(float(model_fraction), configured)
+        return self.compaction.effective_trigger_fraction(model_fraction)
 
     def __post_init__(self) -> None:
-        ct = self.compaction_threshold
-        if isinstance(ct, bool) or not isinstance(ct, (int, float)) or not (0 < ct <= 1):
-            raise ValueError("agent.compaction_threshold must be a number greater than 0 and at most 1")
+        if not isinstance(self.compaction, CompactionConfig):
+            raise ValueError("agent.compaction must be a CompactionConfig")
         if not isinstance(self.trust_env, bool):
             raise ValueError("trust_env must be a boolean")
         if self.http_proxy_mode not in ("inherit", "auto"):
@@ -87,6 +85,18 @@ class Settings:
                 raise ValueError(f"Unknown subagents.model: {self.subagents.model}")
         if self.subagents.reasoning_effort != "default" and self.subagents.reasoning_effort not in profile.reasoning_efforts:
             raise ValueError(f"Unsupported subagents.reasoning_effort for {profile.id}: {self.subagents.reasoning_effort}")
+        comp_profile = self.active_profile
+        if self.compaction.model is not None:
+            if (comp_profile := next((p for p in self.llm_profiles if p.id == self.compaction.model), None)) is None:
+                raise ValueError(f"Unknown agent.compaction.model: {self.compaction.model}")
+        if (
+            self.compaction.reasoning_effort is not None
+            and self.compaction.reasoning_effort != "default"
+            and self.compaction.reasoning_effort not in comp_profile.reasoning_efforts
+        ):
+            raise ValueError(
+                f"Unsupported agent.compaction.reasoning_effort for {comp_profile.id}: {self.compaction.reasoning_effort}"
+            )
         object.__setattr__(self, "sandbox", replace(self.sandbox, trust_env=self.trust_env))
         object.__setattr__(self, "request_timeout", _model_request_timeout(self.request_timeout, field_name="llm.timeout"))
 
@@ -156,6 +166,9 @@ class Settings:
         if not isinstance(hidden, list) or any(not isinstance(n, str) or not n.strip() for n in hidden):
             raise ValueError("tools.hidden must be a list of non-empty tool names")
         profiles, default_id = _llm_profiles_from_mapping(llm) if "llm" in raw else (_default_profiles(), "default")
+        if "compaction_threshold" in agent:
+            raise ConfigError("agent.compaction_threshold was removed; configure agent.compaction.threshold instead")
+        compaction = CompactionConfig.from_mapping(agent.get("compaction"))
         if (instructions := agent.get("instructions")) is not None and not isinstance(instructions, str):
             raise ValueError("agent.instructions must be a string or null")
         if (raw_theme := ui.get("theme")) is not None and (not isinstance(raw_theme, str) or not raw_theme.strip()):
@@ -178,7 +191,7 @@ class Settings:
             config_dir=_optional_path(paths.get("config_dir"), base_dir=root),
             source_path=source_path.resolve() if source_path is not None else None,
             agent_instructions=instructions,
-            compaction_threshold=agent.get("compaction_threshold", DEFAULT_COMPACTION_THRESHOLD),
+            compaction=compaction,
             ui_timezone=tz, ui_display_limits=UiDisplayLimits.from_mapping(ui),
             ui_theme=raw_theme.strip() if isinstance(raw_theme, str) else None,
             companion=_companion_from_mapping(_section(raw, "companion"), base_dir=root),

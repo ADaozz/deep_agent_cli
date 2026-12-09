@@ -16,16 +16,16 @@ from tests.conftest import graph_tool_names, scripted_model
 
 
 @pytest.mark.parametrize(("configured", "window", "expected"), [
-    (0.6, 128_000, {"fraction": 0.6}),
-    (0.95, 128_000, {"fraction": 0.85}),
-    (0.6, None, {"tokens": 170_000}),
+    (0.6, 128_000, ("fraction", 0.6)),
+    (0.95, 128_000, ("fraction", 0.85)),
+    (0.6, None, ("tokens", 170_000)),
 ])
 def test_auto_and_manual_compaction_share_configured_trigger(monkeypatch, configured, window, expected) -> None:
     import agent.bootstrap.factory as factory
 
     model = scripted_model([AIMessage(content="done")])
     model.profile = {"max_input_tokens": window} if window else None
-    settings = Settings.from_mapping({"agent": {"compaction_threshold": configured}})
+    settings = Settings.from_mapping({"agent": {"compaction": {"threshold": configured}}})
     original = factory.create_deep_agent
     captured = {}
 
@@ -35,13 +35,16 @@ def test_auto_and_manual_compaction_share_configured_trigger(monkeypatch, config
 
     monkeypatch.setattr(factory, "create_deep_agent", capture)
     prepared = create_agent(model=model, backend=StateBackend(), skills=[], settings=settings)
-    engine = prepared.compact_middleware._summarization
-    assert engine in captured["middleware"]
-    assert engine._lc_helper._trigger_clauses == [expected]
+    cm = prepared.context_manager
+    assert cm is not None
+    assert prepared.compact_middleware is not None
+    assert prepared.compact_middleware.manager is cm
+    assert cm.thresholds.auto_trigger == expected
     if window:
-        threshold = int(window * expected["fraction"])
-        assert not engine._lc_helper._should_summarize([], threshold - 1)
-        assert engine._lc_helper._should_summarize([], threshold)
+        auto_tokens = cm.thresholds.auto_trigger_tokens(window)
+        prune_tokens = cm.thresholds.prune_trigger_tokens(window)
+        assert auto_tokens == int(window * expected[1])
+        assert prune_tokens is not None and prune_tokens < auto_tokens
 
 
 def test_factory_exposes_local_tools_and_marks_confirm(fake_done, monkeypatch) -> None:
@@ -66,12 +69,15 @@ def test_factory_exposes_local_tools_and_marks_confirm(fake_done, monkeypatch) -
     assert len(names) == 9
 
 
-def test_manual_compaction_rejects_early_usage_without_changing_checkpoint() -> None:
-    model = scripted_model([AIMessage(
-        content="done",
-        usage_metadata={"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010},
-        response_metadata={"model_provider": "openai"},
-    )])
+def test_manual_compaction_force_and_gated_modes() -> None:
+    model = scripted_model([
+        AIMessage(
+            content="done",
+            usage_metadata={"input_tokens": 1000, "output_tokens": 10, "total_tokens": 1010},
+            response_metadata={"model_provider": "openai"},
+        ),
+        AIMessage(content="forced short summary"),
+    ])
     model.profile = {"max_input_tokens": 128_000}
     runner = AgentRunner(
         model=model, backend=StateBackend(),
@@ -79,11 +85,24 @@ def test_manual_compaction_rejects_early_usage_without_changing_checkpoint() -> 
     )
     assert runner.invoke("hello").status == "completed"
     before = runner.prepared.graph.get_state(runner._thread_config()).values["messages"]
-    result = runner.compact_context()
-    assert result.status == "ineligible"
-    assert result.percent == pytest.approx(1000 / 128000 * 100)
-    after = runner.prepared.graph.get_state(runner._thread_config()).values["messages"]
-    assert after == before
+    # Gated mode (force=False) still respects eligibility without mutating checkpoint.
+    gated = runner.compact_context(force=False)
+    assert gated.status == "ineligible"
+    assert gated.percent == pytest.approx(1000 / 128000 * 100)
+    assert runner.prepared.graph.get_state(runner._thread_config()).values["messages"] == before
+
+    # Default manual mode (force=True) compacts short sessions cleanly into summary + task state
+    # with zero synthetic AIMessage/ToolMessage entries added to checkpoint history.
+    forced = runner.compact_context(reason="manual", instructions="focus on hello", force=True)
+    assert forced.status == "compacted"
+    state = runner.prepared.graph.get_state(runner._thread_config())
+    assert state.next == ()
+    assert state.values["messages"] == before
+    event = state.values["_summarization_event"]
+    assert event["cutoff_index"] == len(before)
+    assert "<runtime_task_state" in event["summary_message"].content
+    assert event["summary_message"].content.endswith("forced short summary\n</summary>")
+    assert runner.latest_usage() == {}
 
 
 def test_manual_compaction_archives_history_and_leaves_graph_ready() -> None:
@@ -653,6 +672,8 @@ def test_graph_update_without_usage_preserves_current_stream_usage(input_tokens)
 
 @pytest.mark.parametrize("error", [TypeError("signature changed"), RuntimeError("bad summary")])
 def test_latest_usage_recovers_as_unknown_when_summary_projection_fails(monkeypatch, error):
+    import agent.runtime.runner as runner_mod
+
     runner = AgentRunner(model=scripted_model([AIMessage(content="done", usage_metadata={
         "input_tokens": 37, "output_tokens": 1, "total_tokens": 38,
     })]), backend=StateBackend())
@@ -660,7 +681,7 @@ def test_latest_usage_recovers_as_unknown_when_summary_projection_fails(monkeypa
     assert runner.latest_usage()["input_tokens"] == 37
     def fail(*args, **kwargs):
         raise error
-    monkeypatch.setattr(runner.prepared.compact_middleware._summarization, "_apply_event_to_messages", fail)
+    monkeypatch.setattr(runner_mod, "_usage_from_messages", fail)
     assert runner.latest_usage() == {}
 
 

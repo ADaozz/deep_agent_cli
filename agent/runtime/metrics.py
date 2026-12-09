@@ -8,25 +8,12 @@ from math import isfinite
 from time import monotonic
 from typing import Any, Callable
 
+from agent.core.usage import extract_cached_input_tokens, normalize_usage
 from agent.tools.catalog import METRICS_EXCLUDED_TASK_TOOLS
 
 
 def _count(value: Any) -> int | None:
     return value if type(value) is int and value >= 0 else None
-
-
-_USAGE_KEYS = ("input_tokens", "output_tokens", "total_tokens")
-
-
-def normalize_usage(usage: object) -> dict[str, int]:
-    """Keep only non-negative integer token counts from a usage dict."""
-    if not isinstance(usage, dict):
-        return {}
-    return {
-        key: value
-        for key in _USAGE_KEYS
-        if type(value := usage.get(key)) is int and value >= 0
-    }
 
 
 def _span(first: float | None, last: float | None) -> float | None:
