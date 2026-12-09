@@ -8,6 +8,7 @@ and ``full-access`` mounts are decided here; pool reuse does not change them.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
@@ -185,6 +186,7 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return LocalExecuteResponse(
@@ -205,6 +207,7 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
                 stdin_mode=stdin_mode,
                 network=network,
                 sandbox_mode=self.config.mode,
+                secret_refs=secret_refs,
                 sandbox_env_provider=self._sandbox_env_provider,
                 redaction_provider=self._redaction_provider,
                 redaction_hold_hooks=self._redaction_hold_hooks,

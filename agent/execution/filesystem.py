@@ -792,18 +792,42 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
     def supports_interactive_execution(self) -> bool:
         return self._interactive_executor() is not None
 
-    def execute(self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none") -> ExecuteResponse:
+    def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        yield_time: float | None = None,
+        stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
+    ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return ex.execute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
+            return ex.execute(
+                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs,
+            )
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
+        if secret_refs:
+            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
         return self.executor.execute(command, timeout=timeout)
 
-    async def aexecute(self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none") -> ExecuteResponse:
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        yield_time: float | None = None,
+        stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
+    ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return await ex.aexecute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
+            return await ex.aexecute(
+                command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs,
+            )
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
+        if secret_refs:
+            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
         return await self.executor.aexecute(command, timeout=timeout)
 
     def write_stdin(self, execution_id: str, *, chars: str = "", yield_time: float = 1.0, action: str = "write", write_timeout: float = 15.0, thread_id: str | None = None) -> ExecuteResponse:

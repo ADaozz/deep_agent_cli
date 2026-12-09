@@ -549,7 +549,11 @@ class AgentRunner:
 
     def _bind_backend_secrets(self) -> None:
         if callable(bind := getattr(self.prepared.backend, "set_secret_provider", None)):
-            bind(self.secret_store.sandbox_env_for_session, self.summary_secrets, (self.secret_store.acquire_redaction_hold, self.secret_store.release_redaction_hold))
+            bind(
+                lambda sid, refs: self.secret_store.resolve_sandbox_secrets(refs, session_id=sid),
+                self.summary_secrets,
+                (self.secret_store.acquire_redaction_hold, self.secret_store.release_redaction_hold),
+            )
 
     @property
     def sandbox_pool(self) -> SandboxPool | None:

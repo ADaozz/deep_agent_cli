@@ -416,7 +416,8 @@ class CommandSession:
             meta = self._metadata_locked()
             return {
                 "execution_id": meta["execution_id"], "running": meta["running"],
-                "network": bool(self.network), "sandbox_mode": self.sandbox_mode, "stdin_mode": self.stdin_mode,
+                "network": bool(self.network), "sandbox_mode": self.sandbox_mode,
+                "stdin_mode": self.stdin_mode, "has_injected_secrets": bool(self.has_injected_secrets),
             }
 
     def restore_snapshot(self) -> dict[str, Any]:

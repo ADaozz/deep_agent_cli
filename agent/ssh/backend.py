@@ -260,9 +260,15 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
 
     def execute(
         self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return LocalExecuteResponse("Error: Command must be a non-empty string.", 1, False, termination_reason="spawn_error")
+        if secret_refs:
+            return LocalExecuteResponse(
+                "Error: Local sandbox credentials (secret_refs) cannot be forwarded to remote SSH commands.",
+                1, False, termination_reason="spawn_error",
+            )
         try:
             self._ensure_connected(allow_reconnect=True)
         except SSHDisconnectedError as exc:

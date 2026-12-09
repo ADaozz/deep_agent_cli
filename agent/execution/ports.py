@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import asyncio
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Protocol, cast, runtime_checkable
 
@@ -31,6 +32,7 @@ class InteractiveExecutionBackend(Protocol):
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse: ...
 
     async def aexecute(
@@ -40,6 +42,7 @@ class InteractiveExecutionBackend(Protocol):
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse: ...
 
     def write_stdin(
@@ -120,6 +123,7 @@ class PooledExecutionMixin:
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         raise NotImplementedError
 
@@ -130,9 +134,15 @@ class PooledExecutionMixin:
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         return await asyncio.to_thread(
-            self.execute, command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode,
+            self.execute,
+            command,
+            timeout=timeout,
+            yield_time=yield_time,
+            stdin_mode=stdin_mode,
+            secret_refs=secret_refs,
         )
 
     def write_stdin(

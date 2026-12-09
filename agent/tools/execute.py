@@ -55,6 +55,13 @@ _SEARCH_UNAVAILABLE = (
 )
 
 
+_SECRET_GUIDANCE = (
+    " Ordinary commands receive zero managed credentials by default. "
+    "Pass secret_refs=['NAME'] only when a command genuinely needs specific sandbox-scoped credentials; "
+    "host-scoped credentials are never injected and secret_refs cannot be forwarded over remote SSH."
+)
+
+
 _REMOTE_SSH_COMMON = (
     "Execute a shell command directly on the connected remote SSH host ({ssh_alias}) at {workspace_root}. "
     "There is NO local Bubblewrap sandbox isolation: commands run with the remote SSH user's real OS permissions "
@@ -105,7 +112,7 @@ def _execute_description(
     else:
         policy = _ASK_POLICY
     guidance = _SEARCH_GUIDANCE if resolve_rg() else _SEARCH_UNAVAILABLE
-    common = _SYNC_COMMON + (_INTERACTIVE_GUIDANCE if interactive_capable else "")
+    common = _SYNC_COMMON + (_INTERACTIVE_GUIDANCE if interactive_capable else "") + _SECRET_GUIDANCE
     return (common + policy + guidance).replace("{workspace_root}", workspace_root)
 
 
@@ -147,6 +154,15 @@ def build_execute_tool(
         yield_time: Annotated[float | None, Field(description="Seconds to wait before returning. Omit to wait until completion.")] = None,
         tty: Annotated[bool, Field(description="Allocate a PTY. Implies interactive input.")] = False,
         interactive: Annotated[bool, Field(description="Keep stdin open for subsequent input.")] = False,
+        secret_refs: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional list of sandbox-scoped credential reference names (e.g. ['API_TOKEN']) "
+                    "to inject into this command's environment only. Omit when not needed."
+                ),
+            ),
+        ] = None,
     ) -> tuple[str, dict[str, object]]:
         assert interactive_exec is not None
         token = set_execute_network(network or network_by_default)
@@ -157,6 +173,7 @@ def build_execute_tool(
                 timeout=timeout,
                 yield_time=yield_time,
                 stdin_mode=mode,
+                secret_refs=secret_refs,
             )
         finally:
             reset_execute_network(token)
@@ -167,7 +184,21 @@ def build_execute_tool(
         command: Annotated[str, Field(description="Shell command to execute.")],
         timeout: Annotated[int | None, Field(description="Maximum process lifetime in seconds. Omit to use the configured timeout.")] = None,
         network: Annotated[bool, Field(description="Enable network access for this command. Always enabled in Allow mode.")] = False,
+        secret_refs: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional list of sandbox-scoped credential reference names (e.g. ['API_TOKEN']) "
+                    "to inject into this command's environment only. Omit when not needed."
+                ),
+            ),
+        ] = None,
     ) -> tuple[str, dict[str, object]]:
+        if secret_refs:
+            return (
+                "Error: This execution backend does not support sandbox secret_refs injection.",
+                execution_metadata_dict(exit_code=1, termination_reason="spawn_error"),
+            )
         token = set_execute_network(network or network_by_default)
         try:
             response = backend.execute(command, timeout=timeout)

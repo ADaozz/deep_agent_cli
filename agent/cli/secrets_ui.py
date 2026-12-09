@@ -51,7 +51,7 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
             except ValueError as exc:
                 app.state.add_system(str(exc), error=True)
                 return
-            _continue_after_name(app, name)
+            _continue_after_name(app, name, is_rotate=(command == "update"))
             return
         _begin_name_prompt(app)
         return
@@ -79,10 +79,12 @@ async def handle_secrets_command(app: Any, arg: str) -> None:
     app.state.add_system(_USAGE, error=True)
 
 
-def _continue_after_name(app: Any, name: str) -> None:
+def _continue_after_name(app: Any, name: str, *, is_rotate: bool = False) -> None:
     existing = app.runner.secret_store.get_metadata(name, session_id=app.runner.thread_id)
     if existing is not None:
-        _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
+        _open_secret_value_prompt(
+            app, name=name, scope=existing.scope, default_storage=existing.storage, is_rotate=is_rotate,
+        )
     else:
         _begin_scope_prompt(app, name=name)
 
@@ -154,6 +156,7 @@ def _begin_storage_prompt(app: Any, *, name: str, scope: SecretScope) -> None:
 
 def _open_secret_value_prompt(
     app: Any, *, name: str, scope: SecretScope, default_storage: ManagedStorage = "session",
+    is_rotate: bool = False,
 ) -> None:
     def _on_finish(ctrl: InteractionController, res: ModalResult[Any]) -> Any:
         if not res.submitted:
@@ -170,13 +173,18 @@ def _open_secret_value_prompt(
         if submission is None:
             return None
         try:
-            meta = app.runner.secrets.set(
-                name, submission.value, scope=scope, storage=submission.storage, overwrite=submission.overwrite,
-            )
-        except (SecretExistsError, ValueError, OSError) as exc:
+            if is_rotate and submission.storage == default_storage:
+                meta = app.runner.secrets.rotate(name, submission.value, storage=submission.storage)
+            else:
+                meta = app.runner.secrets.set(
+                    name, submission.value, scope=scope, storage=submission.storage,
+                    overwrite=submission.overwrite, preserve_consumers=False,
+                )
+        except (SecretExistsError, KeyError, ValueError, OSError) as exc:
             app.state.add_system(f"Could not save credential {name}: {exc}", error=True)
         else:
-            app.state.add_system(f"Saved credential {meta.name} ({meta.scope}, {meta.storage}).")
+            verb = "Rotated" if is_rotate and submission.storage == default_storage else "Saved"
+            app.state.add_system(f"{verb} credential {meta.name} ({meta.scope}, {meta.storage}).")
         return None
 
     app.dialogs.show_secret(
@@ -212,7 +220,9 @@ def _begin_pick(app: Any, *, action: str) -> None:
             if existing is None:
                 app.state.add_system(f"No managed credential named {name}.", error=True)
             else:
-                _open_secret_value_prompt(app, name=name, scope=existing.scope, default_storage=existing.storage)
+                _open_secret_value_prompt(
+                    app, name=name, scope=existing.scope, default_storage=existing.storage, is_rotate=True,
+                )
         else:
             matches = [it for it in app.runner.secrets.list() if it.name == name]
             if not matches:
