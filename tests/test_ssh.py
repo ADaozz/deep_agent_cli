@@ -178,7 +178,8 @@ def test_secret_store_ssh_consumer_fingerprint_binding(tmp_path: Path) -> None:
     updated = manager.store_bound_credential(profile, "super-secret-pass", storage="persistent", session_id="s1")
 
     # Never leaks into sandbox command env!
-    assert secrets.sandbox_env_for_session("s1") == {}
+    with pytest.raises(SecretAccessError):
+        secrets.resolve_sandbox_secrets([updated.default_credential_ref()], session_id="s1")
     # Resolves cleanly when profile & host key fingerprint match.
     assert manager.resolve_bound_credential(updated, session_id="s1") == "super-secret-pass"
     # Redaction refs include the stored SSH secret!

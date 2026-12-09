@@ -168,6 +168,8 @@ def test_real_bwrap_least_privilege_secret_refs_matrix(tmp_path: Path) -> None:
     store.set_secret("TOKEN_A", val_a, scope="sandbox", storage="session", session_id="sess-lp")
     store.set_secret("TOKEN_B", val_b, scope="sandbox", storage="persistent")
     store.set_secret("HOST_ONLY", val_host, scope="host", storage="persistent", consumers=("host:*",))
+    # Legacy ambient-injection API must stay removed.
+    assert not hasattr(store, "sandbox_env_for_session")
 
     t_tok = set_execution_thread_id("sess-lp")
     r_tok = set_root_session_id("sess-lp")

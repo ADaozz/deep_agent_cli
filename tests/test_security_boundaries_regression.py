@@ -35,7 +35,7 @@ from agent.mcp.contracts import ServerStatus
 from agent.mcp.manager import MCPManager
 from agent.redaction import SecretRef
 from agent.runtime.runner import AgentRunner
-from agent.secrets import SecretStore
+from agent.secrets import SecretAccessError, SecretStore
 from tests.conftest import scripted_model
 
 
@@ -393,7 +393,7 @@ def test_sandbox_injection_fail_closed_while_redaction_keeps_last_known(tmp_path
 
     # Warm fail-open cache used by redaction.
     assert any(r.value == secret_val for r in store.redaction_refs())
-    assert store.sandbox_env_for_session("sess-inject")["INJECT_KEY"] == secret_val
+    assert store.resolve_sandbox_secrets(["INJECT_KEY"], session_id="sess-inject") == {"INJECT_KEY": secret_val}
 
     # Corrupt on-disk entry (auth/value no longer verifiable).
     entry = tmp_path / "cfg" / "secrets" / "entries" / "INJECT_KEY.enc"
@@ -401,8 +401,9 @@ def test_sandbox_injection_fail_closed_while_redaction_keeps_last_known(tmp_path
 
     # Redaction still masks via last-known cache.
     assert any(r.value == secret_val for r in store.redaction_refs())
-    # New-process injection must NOT reuse the expired cache.
-    assert store.sandbox_env_for_session("sess-inject") == {}
+    # New-process injection must NOT reuse the expired cache (fail-closed).
+    with pytest.raises(SecretAccessError):
+        store.resolve_sandbox_secrets(["INJECT_KEY"], session_id="sess-inject")
 
     backend = _require_bwrap(tmp_path / "inj")
     backend.set_secret_provider(

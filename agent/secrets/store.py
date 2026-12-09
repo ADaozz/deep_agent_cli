@@ -638,18 +638,6 @@ class SecretStore:
                 resolved[name] = sec.value
         return resolved
 
-    def sandbox_env_for_session(self, session_id: str | None) -> dict[str, str]:
-        merged: dict[str, str] = {}
-        with self._lock:
-            sess = self._session_entries.get(session_id, {}) if session_id else {}
-            pers = self._refresh_persistent_cache_locked(strict=True)
-            for name, rec in [*sorted(sess.items()), *((n, r) for n, r in sorted(pers.items()) if n not in sess)]:
-                try:
-                    merged[name] = self._resolve_record_locked(rec, target_scope="sandbox", consumer="sandbox", allow_session=True).value
-                except SecretAccessError:
-                    continue
-        return merged
-
     def delete_secret(self, name: str, *, storage: ManagedStorage | None = None, session_id: str | None = None) -> bool:
         v, removed = validate_secret_name(name), False
         with self._lock:

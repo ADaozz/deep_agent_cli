@@ -256,8 +256,8 @@ def bench_stream_delta_callback_4k_tokens() -> float:
     return _time_ms(run, repeats=1)
 
 
-def bench_secret_store_sandbox_env() -> float:
-    """Resolve sandbox env with 25 persistent secrets (20 host + 5 sandbox) (ms/call)."""
+def bench_secret_store_resolve_sandbox_secrets() -> float:
+    """Resolve explicit on-demand sandbox secret_refs with 25 persistent secrets (20 host + 5 sandbox) (ms/call)."""
     from agent.secrets.store import SecretStore
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -270,7 +270,10 @@ def bench_secret_store_sandbox_env() -> float:
             for i in range(5)
         ]
         store.set_secrets_atomic(entries, session_id="sess-1", overwrite=True)
-        return _time_ms(lambda: store.sandbox_env_for_session("sess-1"), repeats=5)
+        return _time_ms(
+            lambda: store.resolve_sandbox_secrets(["SANDBOX_KEY_0", "SANDBOX_KEY_2"], session_id="sess-1"),
+            repeats=5,
+        )
 
 
 def bench_session_store_startup_and_has_checkpoint() -> float:
@@ -350,7 +353,7 @@ BENCHMARKS: list[tuple[str, Any]] = [
     ("companion_sixel_repeat_ms", bench_companion_sixel_repeat),
     ("companion_pixel_icon_ms", bench_companion_pixel_icon_repeat),
     ("stream_delta_2500_tokens_ms", bench_stream_delta_callback_4k_tokens),
-    ("secret_store_sandbox_env_ms", bench_secret_store_sandbox_env),
+    ("secret_store_resolve_sandbox_ms", bench_secret_store_resolve_sandbox_secrets),
     ("session_store_startup_30_ms", bench_session_store_startup_and_has_checkpoint),
     ("mcp_bridge_10_acalls_ms", bench_mcp_bridge_acall),
 ]
