@@ -621,7 +621,14 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             stopped = self.stop_remote_services()
             result["stopped_services"] = list(stopped.get("stopped") or [])
             result["remaining_services"] = list(stopped.get("remaining") or [])
-        self._quiet(lambda: self.pool.shutdown("ssh disconnected"))
+        pool_closed = False
+        try:
+            pool_closed = bool(self.pool.shutdown("ssh disconnected"))
+        except Exception:  # noqa: BLE001
+            LOG.warning("SSH pool shutdown raised during disconnect for %s", self.profile.alias, exc_info=True)
+        if not pool_closed:
+            LOG.warning("SSH pool shutdown could not confirm termination for %s", self.profile.alias)
+        result["pool_shutdown_confirmed"] = pool_closed
         if not self._custom_pool:
             self.connection.close()
         self.disconnected, self.disconnect_reason = True, "disconnected"

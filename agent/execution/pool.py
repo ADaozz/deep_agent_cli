@@ -263,6 +263,7 @@ class PersistentSandbox:
         self._lock = threading.Lock()
         self._send_lock = threading.Lock()
         self._launch_lock = threading.Lock()
+        self._stop_lock = threading.Lock()
         self._tainted_sessions: set[str] = set()
         self._secret_tainted_sessions: set[str] = set()
         self._deferred_redaction_releases: list[Callable[[], Any]] = []
@@ -480,40 +481,48 @@ class PersistentSandbox:
 
     def stop(self, reason: str = "sandbox stopped", timeout: float = STOP_TIMEOUT_SECONDS) -> bool:
         self._mark_lost(reason)
-        process = self.process
-        if process is None:
-            with self._launch_lock:
-                callbacks = self._release_secret_state_after_destroy_locked()
+        callbacks: list[Callable[[], Any]] = []
+        confirmed = False
+        with self._stop_lock:
+            if self._destroy_confirmed:
+                return True
+            process = self.process
+            if process is None:
+                with self._launch_lock:
+                    callbacks = self._release_secret_state_after_destroy_locked()
+                confirmed = True
+            else:
+                _close_stream(process.stdin)
+                if process.poll() is None:
+                    try:
+                        process.wait(timeout=timeout)
+                    except subprocess.TimeoutExpired:
+                        if process.poll() is None:
+                            _killpg(process.pid)
+                        try:
+                            process.wait(timeout=timeout)
+                        except subprocess.TimeoutExpired:
+                            LOG.warning("sandbox %s did not exit after SIGKILL", self.id)
+                if process.poll() is None:
+                    _killpg(process.pid)
+                    try:
+                        process.wait(timeout=min(0.5, max(0.0, timeout)))
+                    except subprocess.TimeoutExpired:
+                        pass
+                if process.poll() is not None:
+                    for thread in self._threads:
+                        if thread is not threading.current_thread():
+                            thread.join(timeout=timeout)
+                    _close_stream(process.stdout)
+                    _close_stream(process.stderr)
+                    with self._launch_lock:
+                        callbacks = self._release_secret_state_after_destroy_locked()
+                    confirmed = True
+                else:
+                    LOG.warning("sandbox %s exit unconfirmed; retaining ownership, secret taint and redaction holds", self.id)
+        if callbacks:
             self._run_redaction_releases(callbacks)
-            return True
-        _close_stream(process.stdin)
-        try:
-            process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            if process.poll() is None:
-                _killpg(process.pid)
-            try:
-                process.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                LOG.warning("sandbox %s did not exit after SIGKILL", self.id)
-        if process.poll() is None:
-            _killpg(process.pid)
-            try:
-                process.wait(timeout=min(0.5, max(0.0, timeout)))
-            except subprocess.TimeoutExpired:
-                pass
-        for thread in self._threads:
-            if thread is not threading.current_thread():
-                thread.join(timeout=timeout)
-        _close_stream(process.stdout)
-        _close_stream(process.stderr)
-        if process.poll() is not None:
-            with self._launch_lock:
-                callbacks = self._release_secret_state_after_destroy_locked()
-            self._run_redaction_releases(callbacks)
-            return True
-        LOG.warning("sandbox %s exit unconfirmed; retaining secret taint and redaction holds", self.id)
-        return False
+        return confirmed
 
     def stderr_text(self) -> str:
         with self._lock:
@@ -641,9 +650,19 @@ class SandboxPool:
         self._id_prefix = id_prefix
         self._start_timeout = start_timeout
         self._lock = threading.RLock()
+        self._net_locks: dict[bool, threading.Lock] = {False: threading.Lock(), True: threading.Lock()}
         self._sandboxes: dict[bool, PersistentSandbox] = {}
+        self._retiring: set[PersistentSandbox] = set()
+        self._stop_epochs: dict[bool, int] = {False: 0, True: 0}
         self.executions = ExecutionRegistry()
         _POOLS.add(self)
+
+    @property
+    def has_pending_cleanup(self) -> bool:
+        with self._lock:
+            if self._retiring:
+                return True
+        return self.executions.has_unconfirmed()
 
     def sandbox(self, network: bool) -> PersistentSandbox | None:
         with self._lock:
@@ -651,56 +670,118 @@ class SandboxPool:
             return current if current is not None and current.alive else None
 
     def run(self, network: bool, fn: Callable[[PersistentSandbox], T], *, deadline: float | None = None) -> T:
+        net_lock = self._net_locks[network]
         if deadline is None:
-            self._lock.acquire()
-        elif not self._lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            net_lock.acquire()
+        elif not net_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             raise TimeoutError("sandbox acquisition timed out")
         try:
             sandbox = self._acquire(network, deadline=deadline)
         finally:
-            self._lock.release()
+            net_lock.release()
         return fn(sandbox)
+
+    def _stop_retiring_list(
+        self,
+        targets: list[PersistentSandbox],
+        reason: str,
+        *,
+        timeout: float = STOP_TIMEOUT_SECONDS,
+    ) -> bool:
+        confirmed = True
+        for sb in targets:
+            stopped = False
+            try:
+                stopped = bool(sb.stop(reason, timeout=timeout))
+            except Exception:  # noqa: BLE001
+                LOG.warning("sandbox %s stop raised unexpectedly; retaining ownership", sb.id, exc_info=True)
+                stopped = False
+            if stopped:
+                with self._lock:
+                    self._retiring.discard(sb)
+            else:
+                confirmed = False
+        return confirmed
 
     def discard(self, sandbox: PersistentSandbox, reason: str) -> bool:
         with self._lock:
             if self._sandboxes.get(sandbox.network) is sandbox:
                 del self._sandboxes[sandbox.network]
-        return bool(sandbox.stop(reason))
+            if not getattr(sandbox, "_destroy_confirmed", False):
+                self._retiring.add(sandbox)
+        return self._stop_retiring_list([sandbox], reason)
 
     def stop(self, network: bool, reason: str) -> bool:
         with self._lock:
+            self._stop_epochs[network] = self._stop_epochs.get(network, 0) + 1
             sandbox = self._sandboxes.pop(network, None)
-        if sandbox is not None:
-            return bool(sandbox.stop(reason))
-        return True
+            if sandbox is not None:
+                self._retiring.add(sandbox)
+            targets = [sb for sb in self._retiring if sb.network == network]
+        if not targets:
+            return True
+        all_stopped = self._stop_retiring_list(targets, reason)
+        with self._lock:
+            remaining = any(sb.network == network for sb in self._retiring)
+        return bool(all_stopped and not remaining)
 
     def shutdown(self, reason: str = "agent session ended") -> bool:
-        self.executions.shutdown()
+        exec_ok = self.executions.shutdown()
         with self._lock:
-            sandboxes = list(self._sandboxes.values())
+            for net in (False, True):
+                self._stop_epochs[net] = self._stop_epochs.get(net, 0) + 1
+            for sb in self._sandboxes.values():
+                self._retiring.add(sb)
             self._sandboxes.clear()
-        confirmed = True
-        for sandbox in sandboxes:
-            if not sandbox.stop(reason):
-                confirmed = False
-        return confirmed
+            targets = list(self._retiring)
+        sandboxes_ok = self._stop_retiring_list(targets, reason)
+        if not exec_ok:
+            exec_ok = self.executions.shutdown()
+        with self._lock:
+            remaining_retiring = bool(self._retiring)
+        return bool(exec_ok and sandboxes_ok and not remaining_retiring)
 
     def _acquire(self, network: bool, *, deadline: float | None = None) -> PersistentSandbox:
-        current = self._sandboxes.get(network)
+        with self._lock:
+            current = self._sandboxes.get(network)
+            retiring = [sb for sb in self._retiring if sb.network == network]
+            start_epoch = self._stop_epochs.get(network, 0)
+        if retiring:
+            stop_timeout = STOP_TIMEOUT_SECONDS if deadline is None else min(STOP_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic()))
+            if not self._stop_retiring_list(retiring, "cleaning up previous sandbox", timeout=stop_timeout):
+                raise SandboxStartError("previous sandbox did not confirm termination; refusing to start a replacement worker")
         if current is not None and current.alive:
             return current
         if current is not None:
             LOG.warning("sandbox %s is unhealthy (%s); starting a new one", current.id, current.lost_reason)
-            del self._sandboxes[network]
-            current.stop(current.lost_reason or "sandbox unhealthy")
+            with self._lock:
+                if self._sandboxes.get(network) is current:
+                    del self._sandboxes[network]
+                self._retiring.add(current)
+            stop_timeout = STOP_TIMEOUT_SECONDS if deadline is None else min(STOP_TIMEOUT_SECONDS, max(0.0, deadline - time.monotonic()))
+            if not self._stop_retiring_list([current], current.lost_reason or "sandbox unhealthy", timeout=stop_timeout):
+                raise SandboxStartError(f"previous sandbox {current.id} did not confirm termination; refusing to start a replacement worker")
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("sandbox acquisition timed out")
         bootstrap = self._bootstrap_provider(network) if self._bootstrap_provider is not None else b""
         sandbox = PersistentSandbox(self._launch_args(network), network=network, bootstrap_bytes=bootstrap, id_prefix=self._id_prefix)
         timeout = self._start_timeout if deadline is None else min(self._start_timeout, max(0.0, deadline - time.monotonic()))
-        sandbox.start(timeout=timeout)
-        self._sandboxes[network] = sandbox
-        return sandbox
+        try:
+            sandbox.start(timeout=timeout)
+        except BaseException:
+            if not sandbox._destroy_confirmed and sandbox.process is not None and sandbox.process.poll() is None:
+                with self._lock:
+                    self._retiring.add(sandbox)
+            raise
+        with self._lock:
+            epoch_changed = self._stop_epochs.get(network, 0) != start_epoch
+            still_retiring = any(sb.network == network for sb in self._retiring)
+            if not epoch_changed and not still_retiring:
+                self._sandboxes[network] = sandbox
+                return sandbox
+            self._retiring.add(sandbox)
+        self._stop_retiring_list([sandbox], "sandbox pool stopped during startup")
+        raise SandboxLostError("sandbox pool was stopped during startup")
 
 
 def _close_stream(stream: Any) -> None:
