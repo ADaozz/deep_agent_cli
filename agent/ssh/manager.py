@@ -17,9 +17,8 @@ from agent.ssh.askpass import (
     AskPassSession,
     KnownHostStatus,
     SSHResolvedConfig,
-    _DEFAULT_KNOWN_HOSTS,
-    _lookup_known_hosts,
-    _lookup_known_hosts_token,
+    _lookup_known_hosts_entries,
+    _partition_known_hosts_entries,
     check_known_host,
     classify_askpass_prompt,
     resolve_ssh_effective_config,
@@ -31,6 +30,7 @@ from agent.ssh.config import (
     SSHHostProfile,
     SSHScope,
     discover_ssh_config_aliases,
+    normalize_identity_path,
     parse_ssh_spec,
     valid_alias,
 )
@@ -123,7 +123,10 @@ class SSHManager:
     def trust_host_key(self, status: KnownHostStatus, profile: SSHHostProfile) -> SSHHostProfile:
         if status.status != "unknown" or not status.key_line:
             raise SSHError("Can only trust an unknown host key with a scanned key entry")
-        trust_known_host(status.key_line, known_hosts=self.known_hosts)
+        target_kh = self.known_hosts
+        if target_kh is None and status.resolved_config and status.resolved_config.user_known_hosts_files:
+            target_kh = Path(status.resolved_config.user_known_hosts_files[0])
+        trust_known_host(status.key_line, known_hosts=target_kh)
         updated = replace(profile, host_key_fingerprint=status.fingerprint)
         if profile.source == "saved" and (saved := self.store.update_host_key_fingerprint(profile.alias, status.fingerprint)) is not None:
             return saved
@@ -196,6 +199,11 @@ class SSHManager:
         previous_binding: _SSHConnectionBinding | None = None,
     ) -> tuple[SSHHostProfile, _SSHConnectionBinding]:
         resolved = self.resolve_effective_config(profile)
+        if resolved.known_hosts_command:
+            raise SSHError(
+                f"SSH KnownHostsCommand ({resolved.known_hosts_command!r}) is not supported for {profile.alias}; "
+                "configure static known_hosts before connecting."
+            )
         if previous_binding is not None and resolved.config_fingerprint() != previous_binding.resolved.config_fingerprint():
             raise SSHError(
                 f"SSH configuration for {profile.alias} changed since initial connection "
@@ -212,15 +220,17 @@ class SSHManager:
             or (previous_binding.host_key_fingerprint if previous_binding is not None else "")
             or profile.host_key_fingerprint
         )
-        kh_path = (self.known_hosts or _DEFAULT_KNOWN_HOSTS).expanduser()
-        kh_entries = (
-            _lookup_known_hosts_token(resolved.host_key_alias, kh_path)
-            if resolved.host_key_alias
-            else _lookup_known_hosts(resolved.hostname, resolved.port, kh_path)
+        raw_kh = _lookup_known_hosts_entries(
+            resolved.hostname,
+            resolved.port,
+            known_hosts=self.known_hosts,
+            host_key_alias=resolved.host_key_alias,
+            resolved_config=resolved,
         )
+        trusted_kh, revoked_kh, ca_kh = _partition_known_hosts_entries(raw_kh)
         pinned_lines: tuple[str, ...] = ()
         bound_fp = expected_fp
-        if kh_entries:
+        if raw_kh or resolved.revoked_host_keys:
             status = check_known_host(
                 resolved.hostname,
                 resolved.port,
@@ -230,8 +240,8 @@ class SSHManager:
                 expected_fingerprint=expected_fp,
                 resolved_config=resolved,
             )
-            if status.status == "changed":
-                raise SSHError(status.error)
+            if status.status in {"changed", "error"}:
+                raise SSHError(status.error or f"Could not verify host key for {profile.alias}")
             if status.status == "trusted":
                 if expected_fp:
                     matched = [it for it in status.matched_entries if it[0] == expected_fp]
@@ -242,20 +252,32 @@ class SSHManager:
                             "Re-confirm host identity before connecting."
                         )
                     bound_fp = matched[0][0]
-                    pinned_lines = (matched[0][2],)
+                    pinned_lines = (matched[0][2], *status.revoked_lines)
                 else:
                     bound_fp = status.fingerprint
-                    pinned_lines = (status.key_line,) if status.key_line else ()
+                    pinned_lines = ((status.key_line,) if status.key_line else ()) + status.revoked_lines
             else:
                 if previous_binding is not None:
                     raise SSHError(status.error or f"Could not verify host key for {profile.alias}")
-                matched_local = [it for it in kh_entries if not expected_fp or it[0] == expected_fp]
-                if not matched_local:
-                    raise SSHError(
-                        f"Host key {expected_fp} for {profile.alias} was not found in known_hosts"
-                    )
-                bound_fp = matched_local[0][0]
-                pinned_lines = (matched_local[0][2],)
+                if not trusted_kh:
+                    if verified_fingerprint:
+                        raise SSHError(
+                            f"Verified host key {verified_fingerprint} for {profile.alias} is missing from known_hosts"
+                        )
+                    if self.known_hosts is not None or ca_kh or revoked_kh:
+                        raise SSHError(
+                            status.error
+                            or f"Host key for {resolved.known_hosts_lookup_host} is not trusted in known_hosts; "
+                            "verify and trust the host key first"
+                        )
+                else:
+                    matched_local = [it for it in trusted_kh if not expected_fp or it[0] == expected_fp]
+                    if not matched_local:
+                        raise SSHError(
+                            f"Host key {expected_fp} for {profile.alias} was not found in known_hosts"
+                        )
+                    bound_fp = matched_local[0][0]
+                    pinned_lines = (matched_local[0][2], *status.revoked_lines)
         else:
             if verified_fingerprint:
                 raise SSHError(
@@ -283,6 +305,122 @@ class SSHManager:
             pinned_known_hosts_lines=pinned_lines,
         )
 
+    def _resolve_saved_auth_plan(
+        self,
+        profile: SSHHostProfile,
+        *,
+        session_id: str | None,
+        binding: _SSHConnectionBinding | None,
+    ) -> tuple[str, str, str] | None:
+        """Identify an explicitly authorized saved credential and its exact auth method before launching ssh."""
+        if binding is None or not binding.pinned_known_hosts_lines:
+            return None
+        resolved = binding.resolved
+        candidate_keys: list[str] = []
+        for raw_key in (profile.identity_file, *resolved.identity_files):
+            if raw_key:
+                norm = normalize_identity_path(raw_key)
+                if norm and norm not in candidate_keys:
+                    candidate_keys.append(norm)
+        secret_missing = False
+        if resolved.allows_auth_method("passphrase"):
+            for key_path in candidate_keys:
+                try:
+                    val = self.resolve_bound_credential(
+                        profile,
+                        session_id=session_id,
+                        resolved=resolved,
+                        auth_kind="passphrase",
+                        key_path=key_path,
+                    )
+                except SecretAccessError:
+                    continue
+                if val is None:
+                    secret_missing = True
+                    break
+                return ("passphrase", key_path, val)
+        if not secret_missing and resolved.allows_auth_method("password"):
+            try:
+                val = self.resolve_bound_credential(
+                    profile,
+                    session_id=session_id,
+                    resolved=resolved,
+                    auth_kind="password",
+                )
+            except SecretAccessError:
+                return None
+            if val is not None:
+                return ("password", "", val)
+        return None
+
+    @staticmethod
+    def _build_auth_method_options(
+        profile: SSHHostProfile,
+        *,
+        binding: _SSHConnectionBinding | None,
+        secret: str | None,
+        secret_kind: AskPassPromptKind | None,
+        secret_key_path: str = "",
+        saved_plan: tuple[str, str, str] | None = None,
+    ) -> tuple[str, ...]:
+        resolved = binding.resolved if binding is not None else None
+        if secret is not None:
+            if secret_kind == "password":
+                if resolved is not None and not resolved.allows_auth_method("password"):
+                    raise SSHError(f"Password authentication is disabled by SSH configuration for {profile.alias}")
+                return (
+                    "-o", "PreferredAuthentications=password",
+                    "-o", "PasswordAuthentication=yes",
+                    "-o", "KbdInteractiveAuthentication=no",
+                    "-o", "PubkeyAuthentication=no",
+                )
+            if secret_kind == "passphrase":
+                if resolved is not None and not resolved.allows_auth_method("passphrase"):
+                    raise SSHError(f"Public key authentication is disabled by SSH configuration for {profile.alias}")
+                opts = [
+                    "-o", "PreferredAuthentications=publickey",
+                    "-o", "PubkeyAuthentication=yes",
+                    "-o", "PasswordAuthentication=no",
+                    "-o", "KbdInteractiveAuthentication=no",
+                ]
+                if secret_key_path:
+                    opts += ["-o", "IdentitiesOnly=yes", "-o", f"IdentityFile={normalize_identity_path(secret_key_path)}"]
+                return tuple(opts)
+            if secret_kind == "keyboard_interactive":
+                if resolved is not None and not resolved.allows_auth_method("keyboard_interactive"):
+                    raise SSHError(
+                        f"Keyboard-interactive authentication is disabled by SSH configuration for {profile.alias}"
+                    )
+                return (
+                    "-o", "PreferredAuthentications=keyboard-interactive",
+                    "-o", "KbdInteractiveAuthentication=yes",
+                    "-o", "PasswordAuthentication=no",
+                    "-o", "PubkeyAuthentication=no",
+                )
+            if secret_kind == "unknown":
+                return ()
+            # Explicit secret without declared kind targets password or passphrase only; disable kbd-int spoofing.
+            return ("-o", "KbdInteractiveAuthentication=no")
+        if saved_plan is not None:
+            plan_kind, plan_key, _ = saved_plan
+            if plan_kind == "passphrase":
+                return (
+                    "-o", "PreferredAuthentications=publickey",
+                    "-o", "PubkeyAuthentication=yes",
+                    "-o", "IdentitiesOnly=yes",
+                    "-o", f"IdentityFile={plan_key}",
+                    "-o", "PasswordAuthentication=no",
+                    "-o", "KbdInteractiveAuthentication=no",
+                )
+            if plan_kind == "password":
+                return (
+                    "-o", "PreferredAuthentications=password",
+                    "-o", "PasswordAuthentication=yes",
+                    "-o", "KbdInteractiveAuthentication=no",
+                    "-o", "PubkeyAuthentication=no",
+                )
+        return ()
+
     def _connect_transport(
         self,
         profile: SSHHostProfile,
@@ -290,10 +428,52 @@ class SSHManager:
         session_id: str | None,
         secret: str | None = None,
         secret_kind: AskPassPromptKind | None = None,
+        secret_key_path: str = "",
+        expected_prompt: str = "",
         prompt_secret: Callable[[str], str | None] | None = None,
         allow_interactive: bool = True,
         binding: _SSHConnectionBinding | None = None,
     ) -> SSHConnection:
+        saved_plan = (
+            self._resolve_saved_auth_plan(profile, session_id=session_id, binding=binding)
+            if secret is None
+            else None
+        )
+        return self._connect_transport_once(
+            profile,
+            session_id=session_id,
+            secret=secret,
+            secret_kind=secret_kind,
+            secret_key_path=secret_key_path,
+            expected_prompt=expected_prompt,
+            prompt_secret=prompt_secret,
+            allow_interactive=allow_interactive,
+            binding=binding,
+            saved_plan=saved_plan,
+        )
+
+    def _connect_transport_once(
+        self,
+        profile: SSHHostProfile,
+        *,
+        session_id: str | None,
+        secret: str | None,
+        secret_kind: AskPassPromptKind | None,
+        secret_key_path: str,
+        expected_prompt: str,
+        prompt_secret: Callable[[str], str | None] | None,
+        allow_interactive: bool,
+        binding: _SSHConnectionBinding | None,
+        saved_plan: tuple[str, str, str] | None,
+    ) -> SSHConnection:
+        auth_opts = self._build_auth_method_options(
+            profile,
+            binding=binding,
+            secret=secret,
+            secret_kind=secret_kind,
+            secret_key_path=secret_key_path,
+            saved_plan=saved_plan,
+        )
         conn = SSHConnection(
             profile,
             known_hosts=self.known_hosts,
@@ -301,11 +481,14 @@ class SSHManager:
             ssh_config_path=self.ssh_config_path,
             pinned_known_hosts_lines=binding.pinned_known_hosts_lines if binding is not None else (),
             resolved_config=binding.resolved if binding is not None else None,
+            auth_method_options=auth_opts,
         )
         used_explicit = False
         used_saved = False
         answered_info: AskPassPromptInfo | None = None
         saved_access_error: SecretAccessError | None = None
+        expected_key_norm = normalize_identity_path(secret_key_path) if secret_key_path else ""
+        expected_prompt_norm = expected_prompt.strip()
 
         def _handler(prompt: str) -> str | None:
             nonlocal used_explicit, used_saved, answered_info, saved_access_error
@@ -315,7 +498,15 @@ class SSHManager:
                 return None
             if secret is not None:
                 if not used_explicit:
-                    if secret_kind is not None:
+                    if secret_kind == "passphrase":
+                        if info.kind != "passphrase":
+                            return None
+                        if expected_key_norm and normalize_identity_path(info.key_path) != expected_key_norm:
+                            return None
+                    elif secret_kind == "unknown":
+                        if not expected_prompt_norm or info.raw_prompt != expected_prompt_norm:
+                            return None
+                    elif secret_kind is not None:
                         if info.kind != secret_kind:
                             return None
                     elif info.kind not in {"password", "passphrase"}:
@@ -329,8 +520,22 @@ class SSHManager:
                         f"Refusing to submit saved SSH credential for {profile.alias} without a pinned host key"
                     )
                     return None
+                if saved_plan is not None:
+                    plan_kind, plan_key, plan_val = saved_plan
+                    if info.kind == plan_kind and (
+                        plan_kind == "password"
+                        or (bool(info.key_path) and normalize_identity_path(info.key_path) == plan_key)
+                    ):
+                        used_saved = True
+                        answered_info = info
+                        return plan_val
+                    saved_access_error = SecretAccessError(
+                        f"Saved SSH credential for {profile.alias} is bound to {plan_kind}, not {info.kind}"
+                    )
+                    return None
+                # No protocol-bound saved auth plan: never auto-submit, but surface authorization denial if a secret exists.
                 try:
-                    bound = self.resolve_bound_credential(
+                    probe = self.resolve_bound_credential(
                         profile,
                         session_id=session_id,
                         resolved=binding.resolved,
@@ -340,10 +545,11 @@ class SSHManager:
                 except SecretAccessError as exc:
                     saved_access_error = exc
                     return None
-                if bound is not None:
-                    used_saved = True
-                    answered_info = info
-                    return bound
+                if probe is not None:
+                    saved_access_error = SecretAccessError(
+                        f"Refusing to auto-submit saved SSH credential for {profile.alias} without strict auth method binding"
+                    )
+                    return None
             if allow_interactive and prompt_secret is not None:
                 ans = prompt_secret(prompt)
                 if ans is not None:
@@ -351,12 +557,27 @@ class SSHManager:
                 return ans
             return None
 
-        with AskPassSession(_handler, runtime_dir=self.runtime_dir) as askpass:
+        max_prompts = 4 if allow_interactive and prompt_secret is not None else 3
+        with AskPassSession(_handler, max_prompts=max_prompts, runtime_dir=self.runtime_dir) as askpass:
             try:
                 conn.start(askpass=askpass)
             except SSHAuthRequiredError as exc:
                 if saved_access_error is not None:
                     raise saved_access_error from exc
+                if saved_plan is not None and allow_interactive and prompt_secret is not None:
+                    # Saved credential was rejected by the server; fall back to full interactive auth (incl. kbd-int).
+                    return self._connect_transport_once(
+                        profile,
+                        session_id=session_id,
+                        secret=None,
+                        secret_kind=None,
+                        secret_key_path="",
+                        expected_prompt="",
+                        prompt_secret=prompt_secret,
+                        allow_interactive=True,
+                        binding=binding,
+                        saved_plan=None,
+                    )
                 raise
         conn.auth_prompt_info = answered_info
         return conn
@@ -368,6 +589,8 @@ class SSHManager:
         session_id: str | None = None,
         secret: str | None = None,
         secret_kind: AskPassPromptKind | None = None,
+        secret_key_path: str = "",
+        expected_prompt: str = "",
         save_storage: ManagedStorage | None = None,
         prompt_secret: Callable[[str], str | None] | None = None,
         verified_fingerprint: str = "",
@@ -383,6 +606,8 @@ class SSHManager:
             session_id=session_id,
             secret=secret,
             secret_kind=secret_kind,
+            secret_key_path=secret_key_path,
+            expected_prompt=expected_prompt,
             prompt_secret=prompt_secret,
             allow_interactive=prompt_secret is not None,
             binding=binding,
@@ -442,6 +667,8 @@ class SSHManager:
         session_id: str | None = None,
         secret: str | None = None,
         secret_kind: AskPassPromptKind | None = None,
+        secret_key_path: str = "",
+        expected_prompt: str = "",
         save_storage: ManagedStorage | None = None,
         prompt_secret: Callable[[str], str | None] | None = None,
     ) -> SSHExecutionBackend:
@@ -458,6 +685,8 @@ class SSHManager:
             session_id=session_id or active_session,
             secret=secret,
             secret_kind=secret_kind,
+            secret_key_path=secret_key_path,
+            expected_prompt=expected_prompt,
             save_storage=save_storage,
             prompt_secret=prompt_secret,
             verified_fingerprint=profile.host_key_fingerprint,

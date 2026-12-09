@@ -138,6 +138,7 @@ class SSHConnection:
         ssh_config_path: Path | None = None,
         pinned_known_hosts_lines: Sequence[str] = (),
         resolved_config: SSHResolvedConfig | None = None,
+        auth_method_options: Sequence[str] = (),
     ) -> None:
         self.profile = profile
         self.known_hosts = known_hosts.expanduser() if known_hosts is not None else None
@@ -150,6 +151,7 @@ class SSHConnection:
         self._pinned_known_hosts_lines = tuple(ln.strip() for ln in pinned_known_hosts_lines if ln and ln.strip())
         self._pinned_known_hosts_path: Path | None = None
         self._resolved_config = resolved_config
+        self._auth_method_options = tuple(auth_method_options)
         self.auth_prompt_info: AskPassPromptInfo | None = None
         self._lock = threading.RLock()
         self._sock_dir: Path | None = None
@@ -174,13 +176,24 @@ class SSHConnection:
     def last_error(self) -> str:
         return self._last_error
 
-    def _base_ssh_options(self) -> list[str]:
+    def _base_ssh_options(self, *, for_mux_client: bool = False) -> list[str]:
         opts: list[str] = []
         if self.ssh_config_path is not None:
             opts += ["-F", str(self.ssh_config_path)]
+        if for_mux_client:
+            # Strictly require the active ControlMaster socket; never silently open a new connection.
+            opts += [
+                "-o", "ControlMaster=no",
+                "-o", "ProxyJump=none",
+                "-o", "ProxyCommand=/bin/false",
+            ]
+        elif self._auth_method_options:
+            # First -o wins in OpenSSH: protocol-level auth binding overrides defaults and -F config.
+            opts += list(self._auth_method_options)
         opts += [
             "-o", "StrictHostKeyChecking=yes",
             "-o", "UpdateHostKeys=no",
+            "-o", "KnownHostsCommand=none",
             "-o", f"ConnectTimeout={max(3, int(self.connect_timeout))}",
             "-o", "ServerAliveInterval=15",
             "-o", "ServerAliveCountMax=3",
@@ -196,19 +209,38 @@ class SSHConnection:
             opts += [
                 "-o", f"HostName={rc.hostname}",
                 "-o", f"Port={rc.port}",
-                "-o", f"ProxyJump={rc.proxy_jump or 'none'}",
-                "-o", f"ProxyCommand={rc.proxy_command or 'none'}",
             ]
             if rc.user:
                 opts += ["-o", f"User={rc.user}"]
             if rc.host_key_alias:
                 opts += ["-o", f"HostKeyAlias={rc.host_key_alias}"]
+            if not for_mux_client:
+                opts += [
+                    "-o", f"ProxyJump={rc.proxy_jump or 'none'}",
+                    "-o", f"ProxyCommand={rc.proxy_command or 'none'}",
+                    "-o", f"IdentityAgent={rc.identity_agent or 'SSH_AUTH_SOCK'}",
+                    "-o", f"RevokedHostKeys={rc.revoked_host_keys or 'none'}",
+                ]
+                if rc.identities_only:
+                    opts += ["-o", f"IdentitiesOnly={rc.identities_only}"]
+                if rc.password_authentication:
+                    opts += ["-o", f"PasswordAuthentication={rc.password_authentication}"]
+                if rc.kbd_interactive_authentication:
+                    opts += ["-o", f"KbdInteractiveAuthentication={rc.kbd_interactive_authentication}"]
+                if rc.pubkey_authentication:
+                    opts += ["-o", f"PubkeyAuthentication={rc.pubkey_authentication}"]
+                if rc.preferred_authentications:
+                    opts += ["-o", f"PreferredAuthentications={rc.preferred_authentications}"]
         else:
             if self.profile.port is not None:
                 opts += ["-p", str(self.profile.port)]
             if self.profile.user is not None:
                 opts += ["-l", self.profile.user]
-        if self.profile.identity_file:
+        if (
+            not for_mux_client
+            and self.profile.identity_file
+            and not any(o.startswith("IdentityFile=") for o in self._auth_method_options)
+        ):
             opts += ["-i", str(Path(self.profile.identity_file).expanduser())]
         return opts
 
@@ -341,7 +373,7 @@ class SSHConnection:
             raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is not active")
         return [
             self.ssh_bin, "-S", str(self._socket_path), "-T", "-o", "BatchMode=yes",
-            "-o", "ClearAllForwardings=yes", *self._base_ssh_options(), "--",
+            "-o", "ClearAllForwardings=yes", *self._base_ssh_options(for_mux_client=True), "--",
             self.profile.host, remote_worker_shell_command(bootstrap_len),
         ]
 
@@ -395,17 +427,37 @@ class SSHConnection:
         cmd = [self.sftp_bin]
         if self.ssh_config_path is not None:
             cmd += ["-F", str(self.ssh_config_path)]
-        cmd += ["-b", "-", "-o", f"ControlPath={self._socket_path}", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
+        cmd += [
+            "-b", "-",
+            "-o", f"ControlPath={self._socket_path}",
+            "-o", "ControlMaster=no",
+            "-o", "ProxyJump=none",
+            "-o", "ProxyCommand=/bin/false",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no",
+            "-o", "KnownHostsCommand=none",
+        ]
         effective_kh = self._pinned_known_hosts_path or self.known_hosts
         if effective_kh is not None:
             cmd += ["-o", f'UserKnownHostsFile="{effective_kh}"', "-o", "GlobalKnownHostsFile=/dev/null"]
         if self._resolved_config is not None and self._resolved_config.resolved_from_ssh:
-            cmd += ["-P", str(self._resolved_config.port)]
-        elif self.profile.port is not None:
-            cmd += ["-P", str(self.profile.port)]
-        if self.profile.identity_file:
-            cmd += ["-i", str(Path(self.profile.identity_file).expanduser())]
-        cmd += ["--", self.profile.ssh_destination()]
+            rc = self._resolved_config
+            cmd += [
+                "-o", f"HostName={rc.hostname}",
+                "-P", str(rc.port),
+                "-o", f"RevokedHostKeys={rc.revoked_host_keys or 'none'}",
+            ]
+            if rc.user:
+                cmd += ["-o", f"User={rc.user}"]
+            if rc.host_key_alias:
+                cmd += ["-o", f"HostKeyAlias={rc.host_key_alias}"]
+            dest = self.profile.host
+        else:
+            if self.profile.port is not None:
+                cmd += ["-P", str(self.profile.port)]
+            dest = self.profile.ssh_destination()
+        cmd += ["--", dest]
         try:
             proc = subprocess.run(cmd, input=batch.encode("utf-8"), capture_output=True, timeout=timeout, check=False)  # noqa: S603
         except subprocess.TimeoutExpired as exc:
@@ -414,7 +466,7 @@ class SSHConnection:
             raise SSHError(f"SFTP failed to start: {exc}") from exc
         if proc.returncode != 0:
             err = proc.stderr.decode("utf-8", "replace").strip() or f"sftp exited with code {proc.returncode}"
-            raise (SSHDisconnectedError(err) if not self.is_alive() else SSHError(err))
+            raise (SSHDisconnectedError(err) if (not self.is_alive() or not self.check_alive(timeout=1.5)) else SSHError(err))
 
     def _ctl_forward(self, op: str, spec: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
         assert self._socket_path is not None
