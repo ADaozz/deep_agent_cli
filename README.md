@@ -5,7 +5,7 @@
 **面向 Linux 与 WSL2 的沙箱化终端 Coding Agent**
 
 <p>
-  <img src="https://img.shields.io/badge/version-v0.4.0-f18ab6?style=flat-square&labelColor=18131e" alt="v0.4.0" />
+  <img src="https://img.shields.io/badge/version-v0.4.1-f18ab6?style=flat-square&labelColor=18131e" alt="v0.4.1" />
   <img src="https://img.shields.io/badge/python-3.12%2B-b7a8c6?style=flat-square&labelColor=18131e" alt="Python 3.12+" />
   <img src="https://img.shields.io/badge/platform-Linux%20%7C%20WSL2-6fb3bf?style=flat-square&labelColor=18131e" alt="Linux / WSL2" />
   <img src="https://img.shields.io/badge/license-MIT-a08e9b?style=flat-square&labelColor=18131e" alt="MIT License" />
@@ -28,7 +28,7 @@
 
 所有工具调用与命令输出都会实时显示在终端转录区，默认在文件改动、命令执行、网页工具和外部 MCP 调用前请求确认，命令通过 Bubblewrap 在隔离环境中运行。如需在其他 Python 程序中复用运行核心，可使用 [Python API](docs/library.md)。
 
-> 当前版本为 **v0.4.0**。在稳定版发布前，配置格式、会话存储结构与 Python API 仍可能出现不兼容变更。
+> 当前版本为 **v0.4.1**。在稳定版发布前，配置格式、会话存储结构与 Python API 仍可能出现不兼容变更。
 
 ---
 

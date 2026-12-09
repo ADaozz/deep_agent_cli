@@ -211,7 +211,7 @@ llm:
       api_key: ${OPENCODE_API_KEY}
       api: chat_completions
       headers:
-        User-Agent: deep-agent/0.4.0
+        User-Agent: deep-agent/0.4.1
         x-opencode-session: "{session_id}"
       models:
         kimi-k3: {}
