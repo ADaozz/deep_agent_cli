@@ -24,7 +24,7 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 | 层 | 实现 | 职责 |
 |---|---|---|
-| 基础内核 | `agent/core/`、`agent/redaction.py` | 零第三方依赖纯标准库基元：原子写盘、路径规则、编辑批处理、错误分类、HTTP 环境、进程采样、仓库搜索与精确脱敏 |
+| 基础内核 | `agent/core/`、`agent/redaction.py` | 零第三方依赖纯标准库基元：原子写盘、私有运行时目录与 `O_NOFOLLOW` 校验、路径规则、编辑批处理、错误分类、HTTP 环境、进程采样、仓库搜索与精确脱敏 |
 | 交互入口 | `agent/cli/`（含 `modal_host.py`、`ui_context.py`） | 输入、渲染、可编程弹窗宿主（`ModalHost`）、审批与提问界面；挂载 Lain 侧栏 |
 | 运行控制 | `agent/runtime/`（含 `runner.py`、`reconciler.py`） | Run 生命周期、配置协调与类型化端口（`runner.secrets` / `runner.executions` / `runner.tasks`）、中断恢复、取消、steering、统一事件 |
 | 子任务 | `agent/subagents/` | 独立图执行、并发许可、取消关联和日志持久化 |
@@ -282,7 +282,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 ### 隔离边界
 
-默认工作区和 `/skills` 可写。`restricted` 下系统运行时目录只读，`/tmp` 与 `/home` 是 `~/.deep-agent/sandbox/` 下的持久目录；工作区仍通过它的真实绝对路径挂载。`full-access` 映射当前文件系统，再把 Agent 安装目录重新挂成只读、用权限 `000` 的 tmpfs 遮住配置目录。两种模式的 `/dev` 默认都是沙箱自己的设备 tmpfs；宿主设备节点由 `extra_read_write_mounts` 的 `dev_bind` 覆盖。沙箱使用独立 PID、IPC、UTS namespace，无网实例另有 network namespace。环境变量按配置白名单传入，额外挂载和环境设置会影响实际可访问范围。完整挂载与配置见 [sandbox.md](sandbox.md)。
+默认工作区和 `/skills` 可写。`restricted` 下系统运行时目录只读，`/tmp` 与 `/home` 是 `~/.deep-agent/sandbox/` 下的持久目录；工作区仍通过它的真实绝对路径挂载。`full-access` 映射当前文件系统，再把 Agent 安装目录重新挂成只读、用权限 `000` 的 tmpfs 遮住配置目录及宿主私有运行时目录（承载 SSH `AskPass` / `ControlMaster` Socket）。两种模式的 `/dev` 默认都是沙箱自己的设备 tmpfs；宿主设备节点由 `extra_read_write_mounts` 的 `dev_bind` 覆盖。沙箱使用独立 PID、IPC、UTS namespace，无网实例另有 network namespace。环境变量按配置白名单传入，托管凭据默认不自动注入，仅通过显式 `execute(..., secret_refs=[...])` 按需注入单条命令子进程。完整挂载与配置见 [sandbox.md](sandbox.md) 与 [secrets.md](secrets.md)。
 
 无网实例阻断直接 IP 网络访问，不承诺阻断一切间接联网；共享工作区中的 Unix socket、FIFO 或普通文件可能成为通信通道。当前也没有资源硬配额。部署边界以 [sandbox.md](sandbox.md#网络) 为准，不能靠提示词补足。
 
@@ -324,8 +324,8 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 默认每个工作区对应 `~/.deep-agent/sessions/` 中的一份 SQLite 数据库；作为库使用且未传入持久 checkpointer 时，工厂使用 `InMemorySaver`。持久会话包含：
 
 - LangGraph `SqliteSaver` checkpoint：消息、图状态、中断；禁用 pickle fallback。
-- `session_catalog`：标题、时间、模型、推理强度、权限、待切换配置和上轮结束原因。数据库使用 WAL、权限 `0600`，仅接受当前表结构，不自动迁移旧数据库。
-- `<db>.locks/`：每 thread 一个 `flock` 独占租约，退出时由内核释放；锁文件保留，描述符 close-on-exec。
+- `session_catalog`：标题、时间、模型、推理强度、权限、待切换配置和上轮结束原因。数据库使用 WAL、权限 `0600` 并拒绝符号链接数据库路径，仅接受当前表结构，不自动迁移旧数据库。
+- `<db>.locks/`：权限 `0700`（拒绝符号链接目录），每 thread 一个以 `O_NOFOLLOW` 打开的 `flock` 独占租约，退出时由内核释放；锁文件保留，描述符 close-on-exec。
 - `<db>.attachments/`：按内容哈希保存的图片附件。
 
 `SessionRuntime` 负责租约、新会话延迟持久化、会话切换和恢复计划。切换先读取和准备目标，再提交绑定；读取失败保留原会话。尚在写 checkpoint 的运行不能提前失去租约。
