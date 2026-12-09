@@ -8,6 +8,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
+from agent.core.io_atomic import private_runtime_dir
 from agent.core.proc_sampler import Service
 from agent.secrets.store import ManagedStorage, SecretAccessError, SecretStore
 from agent.ssh.askpass import (
@@ -40,6 +41,7 @@ class SSHManager:
         from agent.execution.layout import _validated_skills_dir
 
         self.store = SSHConfigStore(config_dir)
+        self.runtime_dir = private_runtime_dir(self.store.directory)
         self.secret_store = secret_store
         self.local_workspace = local_workspace.expanduser().resolve()
         self.protected_local_paths = tuple(p.expanduser().resolve() for p in protected_local_paths)
@@ -131,7 +133,7 @@ class SSHManager:
         self, profile: SSHHostProfile, *, session_id: str | None, secret: str | None = None,
         prompt_secret: Callable[[str], str | None] | None = None, allow_interactive: bool = True,
     ) -> SSHConnection:
-        conn = SSHConnection(profile, known_hosts=self.known_hosts)
+        conn = SSHConnection(profile, known_hosts=self.known_hosts, runtime_dir=self.runtime_dir)
         bound = secret if secret is not None else self.resolve_bound_credential(profile, session_id=session_id)
         if bound is None and (not allow_interactive or prompt_secret is None):
             conn.start(askpass=None)
@@ -145,7 +147,7 @@ class SSHManager:
                 return bound
             return prompt_secret(prompt) if allow_interactive and prompt_secret is not None else None
 
-        with AskPassSession(_handler) as askpass:
+        with AskPassSession(_handler, runtime_dir=self.runtime_dir) as askpass:
             conn.start(askpass=askpass)
         return conn
 

@@ -11,6 +11,7 @@ import stat
 import sysconfig
 
 from agent.core.http_env import apply_http_environment
+from agent.core.io_atomic import ensure_private_runtime_dir, private_runtime_dir
 from agent.core.path_rules import (
     ENV_NAME,
     component_within as _component_within,
@@ -44,6 +45,10 @@ INSTALL_READ_ONLY = "Permission denied: agent installation is read-only"
 
 def sandbox_config_dir(config: SandboxConfig) -> Path:
     return (config.protected_config_dir or (Path.home() / ".deep-agent")).expanduser().resolve()
+
+
+def sandbox_runtime_dir(config: SandboxConfig) -> Path:
+    return private_runtime_dir(sandbox_config_dir(config))
 
 
 def sandbox_state_dirs(config: SandboxConfig) -> tuple[Path, Path]:
@@ -254,11 +259,16 @@ def _full_access_protection_args(config: SandboxConfig, skills_dir: Path | None)
         elif p.exists():
             args += ["--ro-bind", str(p), str(p)]
     config_dir = sandbox_config_dir(config)
+    runtime_dir = ensure_private_runtime_dir(config_dir)
     masked: list[Path] = []
     if config_dir.is_dir():
         masked.append(config_dir)
         if (real := config_dir.resolve()) != config_dir and real.is_dir():
             masked.append(real)
+    if runtime_dir.is_dir() and not any(_is_within(root, runtime_dir) for root in masked):
+        masked.append(runtime_dir)
+        if (real_rt := runtime_dir.resolve()) != runtime_dir and real_rt.is_dir() and not any(_is_within(root, real_rt) for root in masked):
+            masked.append(real_rt)
     for p in masked:
         args += ["--perms", "000", "--tmpfs", str(p)]
     for p in config.protected_files:
@@ -275,14 +285,16 @@ def _full_access_protection_args(config: SandboxConfig, skills_dir: Path | None)
 
 def _validate_extra_mount_protections(config: SandboxConfig, config_dir: Path, skills: Path | None, *, full_access: bool) -> None:
     protected_files = _resolved_protected_files(config)
-    protected_paths = (config_dir, *protected_files)
+    runtime_dir = private_runtime_dir(config_dir)
+    protected_paths = tuple(dict.fromkeys((config_dir, runtime_dir, *protected_files)))
+    extra_protected = tuple(dict.fromkeys((runtime_dir, *protected_files)))
     installs = agent_install_paths() if full_access else ()
     ro, rw = effective_user_mounts(config)
     for mount in (*ro, *rw):
         source, dest, writable = mount.source.expanduser().resolve(), PurePosixPath(mount.destination), mount in rw
         if _path_overlaps_config(source, config_dir, skills):
             raise ValueError(f"extra mount cannot expose the agent configuration directory: {source}")
-        if any(source == pf or _is_within(pf, source) or _is_within(source, pf) for pf in protected_files):
+        if any(source == pf or _is_within(pf, source) or _is_within(source, pf) for pf in extra_protected):
             raise ValueError(f"extra mount cannot expose a protected path: {source}")
         if not full_access:
             continue
@@ -299,8 +311,11 @@ def _validate_extra_mount_protections(config: SandboxConfig, config_dir: Path, s
 
 def _validate_full_access(config: SandboxConfig, workspace: Path, skills: Path | None) -> None:
     config_dir = sandbox_config_dir(config)
+    runtime_dir = private_runtime_dir(config_dir)
     if config_dir in {Path("/"), workspace} or _is_within(config_dir, workspace):
         raise ValueError("full-access cannot hide a configuration directory that contains the workspace")
+    if runtime_dir in {Path("/"), workspace} or _is_within(runtime_dir, workspace):
+        raise ValueError("full-access cannot hide a runtime directory that contains the workspace")
     for p in agent_install_paths():
         if p in {Path("/"), workspace} or _is_within(p, workspace):
             raise ValueError("full-access cannot protect an install path that contains the workspace")
@@ -322,7 +337,8 @@ def _validate_config(config: SandboxConfig) -> Path:
         raise ValueError(f"max_output_bytes must be positive, got {config.max_output_bytes}")
     skills, config_dir = _validated_skills_dir(workspace), sandbox_config_dir(config)
     home, tmp = sandbox_state_dirs(config)
-    if any(p == workspace or _is_within(workspace, p) for p in (home, tmp, config_dir)):
+    runtime_dir = private_runtime_dir(config_dir)
+    if any(p == workspace or _is_within(workspace, p) for p in (home, tmp, config_dir, runtime_dir)):
         raise ValueError("sandbox state directories must be outside the workspace")
     if config.mode == "full-access":
         _validate_full_access(config, workspace, skills)
@@ -406,7 +422,12 @@ def render_launch_manifest(
         lines.extend(f"  RO  {p}  <- {p} [runtime]" for p in (*RUNTIME_PATHS, *RUNTIME_FILES) if Path(p).exists())
         lines.extend(f"  RO  {p}  <- {p} [runtime, online-only]" for p in NETWORK_FILES if Path(p).exists())
     else:
-        lines.extend(("  RW  /  <- / [host filesystem, then protections below]", f"  --  {sandbox_config_dir(config)} [config hidden]", "  RO  agent install paths [install]"))
+        cfg_dir = sandbox_config_dir(config)
+        rt_dir = private_runtime_dir(cfg_dir)
+        lines.extend(("  RW  /  <- / [host filesystem, then protections below]", f"  --  {cfg_dir} [config hidden]"))
+        if not _is_within(cfg_dir, rt_dir):
+            lines.append(f"  --  {rt_dir} [runtime hidden]")
+        lines.append("  RO  agent install paths [install]")
     lines.extend(f"  RO  {m.destination}  <- {m.source} [user]" for m in ro)
     host_dev = any(m.dev_bind and m.destination.rstrip("/") == "/dev" for m in rw)
     lines.extend(f"  RW  {m.destination}  <- {m.source} [{'host dev-bind' if m.dev_bind else 'user'}]" for m in rw)

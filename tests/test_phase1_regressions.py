@@ -208,10 +208,17 @@ def test_d7_mcp_bridge_same_thread_guard_and_acall() -> None:
 # --- D8 & SSH: AskPass /tmp path, pure-Python SHA256 fingerprints, ~ mutation check ---
 
 def test_d8_ssh_askpass_and_fingerprints_and_tilde_mutation(tmp_path: Path) -> None:
-    with AskPassSession(lambda _p: "secret") as ap:
-        sock = ap.env_overlay()["DEEP_AGENT_ASKPASS_SOCK"]
-        assert sock.startswith("/tmp/da-ap-")
-        assert len(sock.encode()) < 100
+    from agent.core.io_atomic import private_runtime_dir
+
+    cfg_dir = tmp_path / "cfg"
+    expected_rt = private_runtime_dir(cfg_dir)
+    with AskPassSession(lambda _p: "secret", config_dir=cfg_dir) as ap:
+        overlay = ap.env_overlay()
+        sock = overlay["DEEP_AGENT_ASKPASS_SOCK"]
+        assert Path(sock).is_relative_to(expected_rt)
+        assert not sock.startswith("/tmp/da-ap-")
+        assert len(sock.encode()) <= 100
+        assert len(overlay["DEEP_AGENT_ASKPASS_TOKEN"]) == 64
 
     # Pure-Python SHA256 matches OpenSSH format.
     import base64, hashlib

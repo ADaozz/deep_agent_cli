@@ -1037,7 +1037,7 @@ def test_ssh_stale_saved_password_raises_auth_required_for_reauth(
     orig_conn_cls = SSHConnection
     monkeypatch.setattr(
         "agent.ssh.manager.SSHConnection",
-        lambda p, known_hosts=None: orig_conn_cls(p, known_hosts=known_hosts, ssh_bin=str(fake_ssh), connect_timeout=5.0),
+        lambda p, known_hosts=None, **kw: orig_conn_cls(p, known_hosts=known_hosts, ssh_bin=str(fake_ssh), connect_timeout=5.0, **kw),
     )
     with pytest.raises(SSHAuthRequiredError, match="Permission denied"):
         manager.prepare_connection(saved_profile, session_id="s1")

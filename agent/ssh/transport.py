@@ -2,21 +2,26 @@
 
 from __future__ import annotations
 
+import atexit
 from collections import deque
-import hashlib
 import logging
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import tempfile
 import threading
 import time
+import weakref
 import zlib
 
+from agent.core.io_atomic import ensure_private_runtime_dir, make_private_runtime_subdir
 from agent.ssh.askpass import AskPassSession
 from agent.ssh.config import SSHHostProfile
+
+_MAX_CONTROL_SOCK_BYTES = 88
 
 LOG = logging.getLogger(__name__)
 _INITIAL_UMASK = os.umask(0o022)
@@ -109,12 +114,15 @@ class SSHConnection:
     def __init__(
         self, profile: SSHHostProfile, *, known_hosts: Path | None = None,
         ssh_bin: str = "ssh", sftp_bin: str = "sftp", connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
+        runtime_dir: Path | None = None, config_dir: Path | None = None,
     ) -> None:
         self.profile = profile
         self.known_hosts = known_hosts.expanduser() if known_hosts is not None else None
         self.ssh_bin = ssh_bin
         self.sftp_bin = sftp_bin
         self.connect_timeout = connect_timeout
+        self._runtime_dir = runtime_dir
+        self._config_dir = config_dir
         self._lock = threading.RLock()
         self._sock_dir: Path | None = None
         self._socket_path: Path | None = None
@@ -124,6 +132,7 @@ class SSHConnection:
         self._forwards: dict[int, tuple[str, int]] = {}
         self._closed = False
         self._last_error = ""
+        _ACTIVE_CONNECTIONS.add(self)
 
     @property
     def socket_path(self) -> Path | None:
@@ -153,74 +162,79 @@ class SSHConnection:
         return opts
 
     def start(self, *, askpass: AskPassSession | None = None, timeout: float | None = None) -> None:
-        with self._lock:
-            if self._closed:
-                raise SSHError("SSHConnection is already closed")
-            if self.is_alive():
-                return
-            eff_timeout = timeout if timeout is not None else self.connect_timeout
-            sock_dir = Path(tempfile.mkdtemp(prefix="da-ssh-", dir="/tmp"))
-            os.chmod(sock_dir, 0o700)
-            tag = hashlib.sha256(f"{self.profile.alias}:{time.monotonic_ns()}".encode()).hexdigest()[:12]
-            sock_path = sock_dir / f"{tag}.sock"
-            self._sock_dir, self._socket_path = sock_dir, sock_path
-            cmd = [
-                self.ssh_bin, "-M", "-N", "-S", str(sock_path), "-o", "ControlPersist=no",
-                "-o", "ExitOnForwardFailure=yes", *self._base_ssh_options(),
-            ]
-            env = dict(os.environ)
-            if askpass is not None:
-                cmd += ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=2"]
-                env.update(askpass.env_overlay())
-            else:
-                cmd += ["-o", "BatchMode=yes"]
-            cmd += ["--", self.profile.host]
-            try:
-                proc = subprocess.Popen(  # noqa: S603
-                    cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                    env=env, start_new_session=True, close_fds=True,
-                )
-            except OSError as exc:
-                self._cleanup_dir()
-                raise SSHError(f"Failed to start OpenSSH ({self.ssh_bin}): {exc}") from exc
-            self._master = proc
-            self._stderr_chunks.clear()
-            if proc.stderr is not None:
-                pipe, chunks = proc.stderr, self._stderr_chunks
+        try:
+            with self._lock:
+                if self._closed:
+                    raise SSHError("SSHConnection is already closed")
+                if self.is_alive():
+                    return
+                eff_timeout = timeout if timeout is not None else self.connect_timeout
+                rt_dir = self._runtime_dir if self._runtime_dir is not None else ensure_private_runtime_dir(self._config_dir)
+                sock_dir = make_private_runtime_subdir(rt_dir, "cm-")
+                sock_path = sock_dir / "c.sock"
+                if len(os.fsencode(sock_path)) > _MAX_CONTROL_SOCK_BYTES:
+                    shutil.rmtree(sock_dir, ignore_errors=True)
+                    raise SSHError(f"SSH ControlMaster socket path exceeds safe AF_UNIX length: {sock_path}")
+                self._sock_dir, self._socket_path = sock_dir, sock_path
+                cmd = [
+                    self.ssh_bin, "-M", "-N", "-S", str(sock_path), "-o", "ControlPersist=no",
+                    "-o", "ExitOnForwardFailure=yes", *self._base_ssh_options(),
+                ]
+                env = dict(os.environ)
+                if askpass is not None:
+                    cmd += ["-o", "BatchMode=no", "-o", "NumberOfPasswordPrompts=2"]
+                    env.update(askpass.env_overlay())
+                else:
+                    cmd += ["-o", "BatchMode=yes"]
+                cmd += ["--", self.profile.host]
+                try:
+                    proc = subprocess.Popen(  # noqa: S603
+                        cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                        env=env, start_new_session=True, close_fds=True,
+                    )
+                except OSError as exc:
+                    raise SSHError(f"Failed to start OpenSSH ({self.ssh_bin}): {exc}") from exc
+                self._master = proc
+                self._stderr_chunks.clear()
+                if proc.stderr is not None:
+                    pipe, chunks = proc.stderr, self._stderr_chunks
 
-                def _drain() -> None:
-                    try:
-                        while (data := pipe.read(4096)):
-                            chunks.append(data)
-                    except OSError:
-                        pass
-                    finally:
+                    def _drain() -> None:
                         try:
-                            pipe.close()
+                            while (data := pipe.read(4096)):
+                                chunks.append(data)
                         except OSError:
                             pass
+                        finally:
+                            try:
+                                pipe.close()
+                            except OSError:
+                                pass
 
-                self._stderr_thread = threading.Thread(target=_drain, name=f"ssh-stderr-{self.profile.alias[:12]}", daemon=True)
-                self._stderr_thread.start()
+                    self._stderr_thread = threading.Thread(target=_drain, name=f"ssh-stderr-{self.profile.alias[:12]}", daemon=True)
+                    self._stderr_thread.start()
 
-        deadline = time.monotonic() + max(3.0, eff_timeout)
-        while time.monotonic() < deadline:
-            if proc.poll() is not None:
-                if self._stderr_thread is not None:
-                    self._stderr_thread.join(timeout=1.0)
-                stderr_text = b"".join(self._stderr_chunks).decode("utf-8", "replace").strip()
-                self._last_error = stderr_text or f"ssh exited with code {proc.returncode}"
-                self.close()
-                if _looks_like_auth_failure(self._last_error):
-                    raise SSHAuthRequiredError(self._last_error)
-                raise SSHError(f"SSH connection to {self.profile.alias} failed: {self._last_error}")
-            if sock_path.exists() and self.check_alive(timeout=2.0):
-                return
-            time.sleep(0.08)
+            deadline = time.monotonic() + max(3.0, eff_timeout)
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    if self._stderr_thread is not None:
+                        self._stderr_thread.join(timeout=1.0)
+                    stderr_text = b"".join(self._stderr_chunks).decode("utf-8", "replace").strip()
+                    self._last_error = stderr_text or f"ssh exited with code {proc.returncode}"
+                    self.close()
+                    if _looks_like_auth_failure(self._last_error):
+                        raise SSHAuthRequiredError(self._last_error)
+                    raise SSHError(f"SSH connection to {self.profile.alias} failed: {self._last_error}")
+                if sock_path.exists() and self.check_alive(timeout=2.0):
+                    return
+                time.sleep(0.08)
 
-        self._last_error = f"SSH connection to {self.profile.alias} timed out after {eff_timeout:g}s"
-        self.close()
-        raise SSHError(self._last_error)
+            self._last_error = f"SSH connection to {self.profile.alias} timed out after {eff_timeout:g}s"
+            self.close()
+            raise SSHError(self._last_error)
+        except BaseException:
+            self.close()
+            raise
 
     def is_alive(self) -> bool:
         return (
@@ -369,35 +383,73 @@ class SSHConnection:
             if self._closed:
                 return
             self._closed = True
-            sock, proc = self._socket_path, self._master
+            sock, proc, stderr_thread = self._socket_path, self._master, self._stderr_thread
+            self._stderr_thread = None
             self._forwards.clear()
-        if sock is not None and sock.exists():
-            try:
-                subprocess.run(  # noqa: S603
-                    [self.ssh_bin, "-S", str(sock), "-O", "exit", "--", self.profile.host],
-                    stdin=subprocess.DEVNULL, capture_output=True, timeout=3.0, check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-        if proc is not None:
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                for fn in (proc.terminate, proc.kill):
-                    try:
-                        fn()
-                        proc.wait(timeout=1.0)
-                        break
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
-            if proc.stderr is not None:
+        try:
+            if sock is not None and sock.exists():
                 try:
-                    proc.stderr.close()
-                except OSError:
+                    subprocess.run(  # noqa: S603
+                        [self.ssh_bin, "-S", str(sock), "-O", "exit", "--", self.profile.host],
+                        stdin=subprocess.DEVNULL, capture_output=True, timeout=3.0, check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
                     pass
-        self._cleanup_dir()
+            if proc is not None:
+                try:
+                    try:
+                        proc.wait(timeout=2.0)
+                    except subprocess.TimeoutExpired:
+                        for sig, fallback in ((signal.SIGTERM, proc.terminate), (signal.SIGKILL, proc.kill)):
+                            try:
+                                os.killpg(proc.pid, sig)
+                            except (ProcessLookupError, PermissionError, OSError):
+                                try:
+                                    fallback()
+                                except OSError:
+                                    pass
+                            try:
+                                proc.wait(timeout=1.0)
+                                break
+                            except subprocess.TimeoutExpired:
+                                pass
+                except BaseException:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    try:
+                        proc.wait(timeout=0.5)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                    raise
+                finally:
+                    if proc.stderr is not None:
+                        try:
+                            proc.stderr.close()
+                        except OSError:
+                            pass
+            if stderr_thread is not None and stderr_thread is not threading.current_thread():
+                stderr_thread.join(timeout=1.0)
+        finally:
+            self._cleanup_dir()
 
     def _cleanup_dir(self) -> None:
         sock_dir, self._sock_dir, self._socket_path = self._sock_dir, None, None
         if sock_dir is not None:
             shutil.rmtree(sock_dir, ignore_errors=True)
+
+
+_ACTIVE_CONNECTIONS: weakref.WeakSet[SSHConnection] = weakref.WeakSet()
+
+
+@atexit.register
+def _close_all_ssh_connections() -> None:
+    for conn in list(_ACTIVE_CONNECTIONS):
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass

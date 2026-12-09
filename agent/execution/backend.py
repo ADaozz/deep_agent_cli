@@ -15,6 +15,7 @@ import uuid
 
 from deepagents.backends.protocol import BackendProtocol, ExecuteResponse, SandboxBackendProtocol
 
+from agent.core.io_atomic import ensure_private_runtime_dir
 from agent.execution.filesystem import LineNumberedFilesystemBackend, WorkspaceCompositeBackend
 from agent.execution.layout import WORKER_SANDBOX_PATH
 from agent.execution.ports import ManagedExecutor, PooledExecutionMixin
@@ -33,6 +34,7 @@ from agent.execution.layout import (
     _validate_config,
     _validated_skills_dir,
     ensure_sandbox_state_dirs,
+    sandbox_config_dir,
     sandbox_environment,
 )
 from agent.execution.process import LocalExecuteResponse, _effective_timeout, _run_in_sandbox
@@ -122,6 +124,8 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         if not network:
             args.append("--unshare-net")
         if self.config.mode == "full-access":
+            ensure_sandbox_state_dirs(self.config)
+            ensure_private_runtime_dir(sandbox_config_dir(self.config))
             args += _host_root_mirror_args(
                 self.workspace_root,
                 _full_access_created_dirs(self.config, self.workspace_root, self.skills_dir),

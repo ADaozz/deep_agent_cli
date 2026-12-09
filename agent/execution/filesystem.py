@@ -44,6 +44,7 @@ from agent.execution.layout import (
     agent_install_paths,
     sandbox_config_dir,
     sandbox_environment,
+    sandbox_runtime_dir,
 )
 from agent.execution.mutations import (
     BatchEditResult,
@@ -410,7 +411,12 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         install_roots: tuple[Path, ...] = ()
         if full_access and isinstance(config, SandboxConfig):
             install_roots = agent_install_paths()
-            hidden_roots = tuple(dict.fromkeys([sandbox_config_dir(config), *(p for p in config.protected_files if p.is_dir())]))
+            cfg_dir = sandbox_config_dir(config)
+            rt_dir = sandbox_runtime_dir(config)
+            raw_hidden = [cfg_dir, *(p for p in config.protected_files if p.is_dir())]
+            if not _is_within(cfg_dir, rt_dir):
+                raw_hidden.append(rt_dir)
+            hidden_roots = tuple(dict.fromkeys(raw_hidden))
             for root in install_roots:
                 posix = root.as_posix()
                 if root.is_dir():
