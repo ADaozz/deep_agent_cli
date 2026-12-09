@@ -184,21 +184,7 @@ def build_execute_tool(
         command: Annotated[str, Field(description="Shell command to execute.")],
         timeout: Annotated[int | None, Field(description="Maximum process lifetime in seconds. Omit to use the configured timeout.")] = None,
         network: Annotated[bool, Field(description="Enable network access for this command. Always enabled in Allow mode.")] = False,
-        secret_refs: Annotated[
-            list[str] | None,
-            Field(
-                description=(
-                    "Optional list of sandbox-scoped credential reference names (e.g. ['API_TOKEN']) "
-                    "to inject into this command's environment only. Omit when not needed."
-                ),
-            ),
-        ] = None,
     ) -> tuple[str, dict[str, object]]:
-        if secret_refs:
-            return (
-                "Error: This execution backend does not support sandbox secret_refs injection.",
-                execution_metadata_dict(exit_code=1, termination_reason="spawn_error"),
-            )
         token = set_execute_network(network or network_by_default)
         try:
             response = backend.execute(command, timeout=timeout)

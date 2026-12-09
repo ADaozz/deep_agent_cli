@@ -139,6 +139,8 @@ class RemoteCommand:
     ) -> None:
         pending = _PendingWriteAck()
         with self._ack_lock:
+            if self.released or self.sandbox.lost_reason is not None:
+                raise OSError(self.sandbox.lost_reason or "execution has finished")
             self._pending_acks[write_id] = pending
         try:
             self.sandbox._send(message)
@@ -225,8 +227,14 @@ class RemoteCommand:
             return ("lost", self.sandbox.lost_reason) if self.sandbox.lost_reason is not None else None
 
     def release(self) -> None:
-        self.released = True
-        self._fail_pending_writes("execution has finished")
+        with self._ack_lock:
+            if self.released:
+                return
+            self.released = True
+            for pending in self._pending_acks.values():
+                if not pending.event.is_set():
+                    pending.ok, pending.error, pending.uncertain = False, "execution has finished", True
+                    pending.event.set()
         self.sandbox._forget(self.request_id)
         if self.owner_token:
             end_command(self.owner_token)
@@ -311,43 +319,48 @@ class PersistentSandbox:
             raise SandboxStartError(f"sandbox worker did not become ready within {timeout:g}s: {detail}")
         raise SandboxStartError(f"bubblewrap exited with code {self.process.returncode}: {detail}")
 
-    def defer_redaction_release(self, callback: Callable[[], Any]) -> None:
-        if not callable(callback):
-            return
-        with self._launch_lock:
-            self._deferred_redaction_releases.append(callback)
-            self._try_reclaim_secret_taint_locked()
-
-    def try_reclaim_secret_taint(self) -> bool:
-        with self._launch_lock:
-            return self._try_reclaim_secret_taint_locked()
-
-    def _try_reclaim_secret_taint_locked(self) -> bool:
-        if not self._deferred_redaction_releases and not self._secret_tainted_sessions:
-            return True
-        if self._destroy_confirmed:
-            self._release_secret_state_after_destroy_locked()
-            return True
-        if self.lost_reason is not None or not self.alive or not self.verify_pid_namespace_idle():
-            return False
-        self._tainted_sessions.clear()
-        self._secret_tainted_sessions.clear()
-        self._drain_deferred_redaction_releases_locked()
-        return True
-
-    def _release_secret_state_after_destroy_locked(self) -> None:
-        self._destroy_confirmed = True
-        self._tainted_sessions.clear()
-        self._secret_tainted_sessions.clear()
-        self._drain_deferred_redaction_releases_locked()
-
-    def _drain_deferred_redaction_releases_locked(self) -> None:
-        callbacks, self._deferred_redaction_releases = self._deferred_redaction_releases, []
+    @staticmethod
+    def _run_redaction_releases(callbacks: list[Callable[[], Any]]) -> None:
         for cb in callbacks:
             try:
                 cb()
             except Exception:  # noqa: BLE001
                 pass
+
+    def defer_redaction_release(self, callback: Callable[[], Any]) -> None:
+        if not callable(callback):
+            return
+        with self._launch_lock:
+            self._deferred_redaction_releases.append(callback)
+            _, callbacks = self._try_reclaim_secret_taint_locked()
+        self._run_redaction_releases(callbacks)
+
+    def try_reclaim_secret_taint(self) -> bool:
+        with self._launch_lock:
+            reclaimed, callbacks = self._try_reclaim_secret_taint_locked()
+        self._run_redaction_releases(callbacks)
+        return reclaimed
+
+    def _try_reclaim_secret_taint_locked(self) -> tuple[bool, list[Callable[[], Any]]]:
+        if not self._deferred_redaction_releases and not self._secret_tainted_sessions:
+            return True, []
+        if self._destroy_confirmed:
+            return True, self._release_secret_state_after_destroy_locked()
+        if self.lost_reason is not None or not self.alive or not self.verify_pid_namespace_idle():
+            return False, []
+        self._tainted_sessions.clear()
+        self._secret_tainted_sessions.clear()
+        return True, self._take_deferred_redaction_releases_locked()
+
+    def _release_secret_state_after_destroy_locked(self) -> list[Callable[[], Any]]:
+        self._destroy_confirmed = True
+        self._tainted_sessions.clear()
+        self._secret_tainted_sessions.clear()
+        return self._take_deferred_redaction_releases_locked()
+
+    def _take_deferred_redaction_releases_locked(self) -> list[Callable[[], Any]]:
+        callbacks, self._deferred_redaction_releases = self._deferred_redaction_releases, []
+        return callbacks
 
     def verify_pid_namespace_idle(self, *, timeout: float = 2.0) -> bool:
         """Ask Worker PID 1 whether /proc contains zero non-Worker processes (fail-closed)."""
@@ -395,46 +408,52 @@ class PersistentSandbox:
         stdin_mode: str, env: dict[str, str] | None, build_session: Callable[[RemoteCommand], Any],
     ) -> Any:
         """Atomically enforce cross-session /proc isolation, start process, and register session."""
-        with self._launch_lock:
-            other_active = pool.executions.has_active_other_root_session(self.id, root_session_id)
-            other_active_secrets = pool.executions.has_active_other_root_session(self.id, root_session_id, require_secrets=True)
-            other_tainted = any(sid != root_session_id for sid in self._tainted_sessions)
-            other_secret_tainted = any(sid != root_session_id for sid in self._secret_tainted_sessions)
-            if has_secrets and other_active:
-                raise SandboxIsolationError(
-                    "cannot inject sandbox credentials while another session has an active "
-                    "process in the shared sandbox (same PID namespace /proc boundary)"
-                )
-            if other_active_secrets:
-                raise SandboxIsolationError(
-                    "cannot start a command in the shared sandbox while another session's "
-                    "credential-bearing process is still running (same PID namespace /proc boundary)"
-                )
-            if (has_secrets and other_tainted) or other_secret_tainted:
-                if not self.verify_pid_namespace_idle():
+        callbacks_to_run: list[Callable[[], Any]] = []
+        try:
+            with self._launch_lock:
+                other_active = pool.executions.has_active_other_root_session(self.id, root_session_id)
+                other_active_secrets = pool.executions.has_active_other_root_session(self.id, root_session_id, require_secrets=True)
+                other_tainted = any(sid != root_session_id for sid in self._tainted_sessions)
+                other_secret_tainted = any(sid != root_session_id for sid in self._secret_tainted_sessions)
+                if has_secrets and other_active:
                     raise SandboxIsolationError(
-                        "cannot share sandbox across sessions while surviving background "
-                        "processes remain or PID namespace isolation cannot be confirmed "
-                        "(same PID namespace /proc boundary)"
+                        "cannot inject sandbox credentials while another session has an active "
+                        "process in the shared sandbox (same PID namespace /proc boundary)"
                     )
-                self._tainted_sessions.clear()
-                self._secret_tainted_sessions.clear()
-                self._drain_deferred_redaction_releases_locked()
-            elif self._deferred_redaction_releases:
-                self._try_reclaim_secret_taint_locked()
+                if other_active_secrets:
+                    raise SandboxIsolationError(
+                        "cannot start a command in the shared sandbox while another session's "
+                        "credential-bearing process is still running (same PID namespace /proc boundary)"
+                    )
+                if (has_secrets and other_tainted) or other_secret_tainted:
+                    if not self.verify_pid_namespace_idle():
+                        raise SandboxIsolationError(
+                            "cannot share sandbox across sessions while surviving background "
+                            "processes remain or PID namespace isolation cannot be confirmed "
+                            "(same PID namespace /proc boundary)"
+                        )
+                    self._tainted_sessions.clear()
+                    self._secret_tainted_sessions.clear()
+                    callbacks_to_run.extend(self._take_deferred_redaction_releases_locked())
+                elif self._deferred_redaction_releases:
+                    _, reclaimed = self._try_reclaim_secret_taint_locked()
+                    callbacks_to_run.extend(reclaimed)
 
-            handle = self.start_command(command, stdin_mode=stdin_mode, env=env)
-            self._tainted_sessions.add(root_session_id)
-            if has_secrets:
-                self._secret_tainted_sessions.add(root_session_id)
-            try:
-                session = build_session(handle)
-                pool.executions.register(session)
-            except BaseException:
-                handle.kill()
-                handle.release()
-                raise
-            return session
+                handle = self.start_command(command, stdin_mode=stdin_mode, env=env)
+                self._tainted_sessions.add(root_session_id)
+                if has_secrets:
+                    self._secret_tainted_sessions.add(root_session_id)
+                try:
+                    session = build_session(handle)
+                    pool.executions.register(session)
+                except BaseException:
+                    handle.kill()
+                    handle.release()
+                    raise
+                return session
+        finally:
+            if callbacks_to_run:
+                self._run_redaction_releases(callbacks_to_run)
 
     def start_command(self, command: str, *, stdin_mode: str = "none", env: dict[str, str] | None = None) -> RemoteCommand:
         mode = stdin_mode if stdin_mode in _STDIN_MODES else "none"
@@ -459,13 +478,14 @@ class PersistentSandbox:
             raise
         return handle
 
-    def stop(self, reason: str = "sandbox stopped", timeout: float = STOP_TIMEOUT_SECONDS) -> None:
+    def stop(self, reason: str = "sandbox stopped", timeout: float = STOP_TIMEOUT_SECONDS) -> bool:
         self._mark_lost(reason)
         process = self.process
         if process is None:
             with self._launch_lock:
-                self._release_secret_state_after_destroy_locked()
-            return
+                callbacks = self._release_secret_state_after_destroy_locked()
+            self._run_redaction_releases(callbacks)
+            return True
         _close_stream(process.stdin)
         try:
             process.wait(timeout=timeout)
@@ -478,6 +498,10 @@ class PersistentSandbox:
                 LOG.warning("sandbox %s did not exit after SIGKILL", self.id)
         if process.poll() is None:
             _killpg(process.pid)
+            try:
+                process.wait(timeout=min(0.5, max(0.0, timeout)))
+            except subprocess.TimeoutExpired:
+                pass
         for thread in self._threads:
             if thread is not threading.current_thread():
                 thread.join(timeout=timeout)
@@ -485,12 +509,15 @@ class PersistentSandbox:
         _close_stream(process.stderr)
         if process.poll() is not None:
             with self._launch_lock:
-                self._release_secret_state_after_destroy_locked()
-        else:
-            LOG.warning("sandbox %s exit unconfirmed; retaining secret taint and redaction holds", self.id)
+                callbacks = self._release_secret_state_after_destroy_locked()
+            self._run_redaction_releases(callbacks)
+            return True
+        LOG.warning("sandbox %s exit unconfirmed; retaining secret taint and redaction holds", self.id)
+        return False
 
     def stderr_text(self) -> str:
-        return b"".join(self._stderr).decode("utf-8", errors="replace")
+        with self._lock:
+            return b"".join(self._stderr).decode("utf-8", errors="replace")
 
     def _send(self, message: dict[str, Any]) -> None:
         data = (json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8")
@@ -590,10 +617,11 @@ class PersistentSandbox:
         stderr = self.process.stderr
         try:
             for chunk in iter(lambda: stderr.read1(4096), b""):
-                self._stderr.append(chunk)
-                self._stderr_size += len(chunk)
-                while self._stderr_size > _STDERR_LIMIT and len(self._stderr) > 1:
-                    self._stderr_size -= len(self._stderr.popleft())
+                with self._lock:
+                    self._stderr.append(chunk)
+                    self._stderr_size += len(chunk)
+                    while self._stderr_size > _STDERR_LIMIT and len(self._stderr) > 1:
+                        self._stderr_size -= len(self._stderr.popleft())
         except (OSError, ValueError):
             pass
 
@@ -633,25 +661,29 @@ class SandboxPool:
             self._lock.release()
         return fn(sandbox)
 
-    def discard(self, sandbox: PersistentSandbox, reason: str) -> None:
+    def discard(self, sandbox: PersistentSandbox, reason: str) -> bool:
         with self._lock:
             if self._sandboxes.get(sandbox.network) is sandbox:
                 del self._sandboxes[sandbox.network]
-        sandbox.stop(reason)
+        return bool(sandbox.stop(reason))
 
-    def stop(self, network: bool, reason: str) -> None:
+    def stop(self, network: bool, reason: str) -> bool:
         with self._lock:
             sandbox = self._sandboxes.pop(network, None)
         if sandbox is not None:
-            sandbox.stop(reason)
+            return bool(sandbox.stop(reason))
+        return True
 
-    def shutdown(self, reason: str = "agent session ended") -> None:
+    def shutdown(self, reason: str = "agent session ended") -> bool:
         self.executions.shutdown()
         with self._lock:
             sandboxes = list(self._sandboxes.values())
             self._sandboxes.clear()
+        confirmed = True
         for sandbox in sandboxes:
-            sandbox.stop(reason)
+            if not sandbox.stop(reason):
+                confirmed = False
+        return confirmed
 
     def _acquire(self, network: bool, *, deadline: float | None = None) -> PersistentSandbox:
         current = self._sandboxes.get(network)

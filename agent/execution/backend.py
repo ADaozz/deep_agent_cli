@@ -87,7 +87,8 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         self._redaction_hold_hooks = redaction_hold_hooks
 
     def reconfigure(self, config: SandboxConfig, skills: Path | None, environment: dict[str, str]) -> None:
-        self.pool.shutdown("sandbox mode changed")
+        if not self.pool.shutdown("sandbox mode changed"):
+            raise RuntimeError("previous sandbox did not confirm termination")
         self.config = config
         self.skills_dir = skills
         self._env = environment

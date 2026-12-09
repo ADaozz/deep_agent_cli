@@ -64,6 +64,7 @@ _stdin_modes: dict[int, str] = {}
 _pty_masters: dict[int, int] = {}
 _inputs: dict[int, _InputQueue] = {}
 _killed_before_start: set[int] = set()
+_max_seen_run_id = 0
 _control_out = -1
 _baseline_pids: frozenset[int] = frozenset()
 _EXTRA_OPS: dict[str, object] = {}
@@ -170,8 +171,11 @@ def _kill_group(pid):
 
 
 def _register_input_queue(request_id: int, stdin_mode: str) -> _InputQueue:
+    global _max_seen_run_id
     mode = stdin_mode if stdin_mode in _STDIN_MODES else "none"
     with _running_lock:
+        if request_id > _max_seen_run_id:
+            _max_seen_run_id = request_id
         state = _InputQueue(mode)
         if request_id in _killed_before_start:
             _killed_before_start.discard(request_id)
@@ -537,7 +541,7 @@ def _kill(request_id):
             state.close_error = "process killed"
             state.wake()
         if process is None:
-            if state is None:
+            if state is None and request_id > _max_seen_run_id:
                 _killed_before_start.add(request_id)
             return
         _kill_group(process.pid)

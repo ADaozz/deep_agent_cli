@@ -59,8 +59,9 @@ class RunController:
     def register_child(self, child: RunController) -> None:
         with self._lock:
             self._children.add(child)
-            if self.cancel_requested:
-                child.cancel()
+            cancelled = self.cancel_requested
+        if cancelled:
+            child.cancel()
 
     def unregister_child(self, child: RunController) -> None:
         with self._lock:

@@ -92,6 +92,11 @@ class CommandSession:
             return self._done
 
     @property
+    def terminal_confirmed(self) -> bool:
+        with self._cv:
+            return self._terminal_confirmed
+
+    @property
     def finished_at(self) -> float | None:
         with self._cv:
             return self._finished_at
@@ -203,11 +208,19 @@ class CommandSession:
             with self._cv:
                 self._terminal_confirmed = True
             return
+        destroyed = False
         try:
-            self.pool.discard(handle.sandbox, lost_reason or "sandbox worker did not confirm a command kill")
+            destroyed = bool(
+                self.pool.discard(handle.sandbox, lost_reason or "sandbox worker did not confirm a command kill")
+            )
         finally:
             with self._cv:
-                self._terminal_confirmed = True
+                self._terminal_confirmed = destroyed
+                if not destroyed:
+                    self._failure = (
+                        "Sandbox worker did not confirm termination and sandbox teardown could not be confirmed; "
+                        "processes may still be running"
+                    )
 
     def join_pump(self, timeout: float | None = 2.0) -> None:
         if (pump := self._pump) is not None and pump is not threading.current_thread():
@@ -293,11 +306,17 @@ class CommandSession:
         if kill_handle is not None:
             kill_handle.kill()
         if discard_sandbox is not None:
+            destroyed = False
             try:
-                self.pool.discard(discard_sandbox, "sandbox worker did not confirm a command kill")
+                destroyed = bool(self.pool.discard(discard_sandbox, "sandbox worker did not confirm a command kill"))
             finally:
                 with self._cv:
-                    self._terminal_confirmed = True
+                    self._terminal_confirmed = destroyed
+                    if not destroyed:
+                        self._failure = (
+                            "Sandbox worker did not confirm a command kill and sandbox teardown could not be "
+                            "confirmed; processes may still be running"
+                        )
             return True
         assert handle is not None
         if (event := handle.next_event(wait)) is None:
@@ -322,11 +341,19 @@ class CommandSession:
                 f"Sandbox worker stopped while this command was running ({payload}). "
                 "The command was not retried; the next execute starts a fresh sandbox."
             )
-            self._exit_code, self._terminal_confirmed = 125, True
+            self._exit_code = 125
+        destroyed = False
         try:
             self.collector.flush()
         finally:
-            self.pool.discard(handle.sandbox, str(payload))
+            destroyed = bool(self.pool.discard(handle.sandbox, str(payload)))
+            with self._cv:
+                self._terminal_confirmed = destroyed
+                if not destroyed:
+                    self._failure = (
+                        f"Sandbox worker stopped while this command was running ({payload}) and sandbox teardown "
+                        "could not be confirmed; processes may still be running."
+                    )
         return True
 
     def _release_resources(self) -> None:
@@ -537,12 +564,24 @@ class ExecutionRegistry:
         with self._lock:
             self._items.pop(execution_id, None)
 
-    def _cancel_and_join(self, sessions: list[CommandSession], *, timeout: float) -> None:
+    def _cancel_and_join(self, sessions: list[CommandSession], *, timeout: float) -> list[CommandSession]:
         for s in sessions:
             if not s.is_done:
                 s.cancel()
+        deadline = time.monotonic() + max(0.0, timeout)
         for s in sessions:
-            s.join_pump(timeout=timeout)
+            s.join_pump(timeout=max(0.0, deadline - time.monotonic()))
+        unconfirmed = [
+            s for s in sessions
+            if not s.is_done or not s.terminal_confirmed or (s._pump is not None and s._pump.is_alive())
+        ]
+        if unconfirmed:
+            LOG.warning(
+                "Execution cleanup did not confirm termination for %d command(s): %s",
+                len(unconfirmed),
+                ", ".join(s.execution_id for s in unconfirmed[:5]),
+            )
+        return unconfirmed
 
     def cleanup_owner(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
         with self._lock:
@@ -552,11 +591,12 @@ class ExecutionRegistry:
         self._cancel_and_join([s for _, s in owned], timeout=join_timeout)
         return len(owned)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         with self._lock:
             items = list(self._items.values())
             self._items.clear()
-        self._cancel_and_join(items, timeout=2.0)
+        unconfirmed = self._cancel_and_join(items, timeout=2.0)
+        return not unconfirmed
 
 
 def interact(

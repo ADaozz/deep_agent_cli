@@ -43,10 +43,11 @@ class ToolCancelContext:
 
     def register_callback(self, callback: CancelCallback) -> None:
         with self._lock:
-            if self.cancelled:
-                callback()
-                return
-            self._callbacks.append(callback)
+            cancelled = self.cancelled
+            if not cancelled:
+                self._callbacks.append(callback)
+        if cancelled:
+            callback()
 
     def register_process(self, process: Any) -> None:
         with self._lock:
