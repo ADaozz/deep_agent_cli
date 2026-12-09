@@ -134,3 +134,52 @@ def test_core_modules_load_prompts_without_companion():
     assert policy.read_prompt is prompts.read_prompt
     assert tasks.read_prompt is prompts.read_prompt
     assert not hasattr(companion_config, "read_prompt")
+
+
+def test_global_agents_md_seeded_and_composed_before_project_instructions(tmp_path, monkeypatch):
+    from agent.bootstrap.setup import initialize_user_files
+
+    home = tmp_path / "home"
+    work = tmp_path / "work"
+    home.mkdir()
+    work.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("DEEP_AGENT_CONFIG", raising=False)
+
+    # Built-in system.md no longer embeds the Chinese engineering standards block.
+    raw_system = read_prompt(
+        __import__("pathlib").Path("agent/bootstrap/prompts/system.md")
+    )
+    assert "你是一个能力极强的 AI 助手" not in raw_system
+
+    # First launch seeds ~/.deep-agent/AGENTS.md (0600) with the default engineering standards.
+    initialize_user_files(workspace=work)
+    global_agents = home / ".deep-agent" / "AGENTS.md"
+    assert global_agents.is_file()
+    assert (global_agents.stat().st_mode & 0o777) == 0o600
+    assert "你是一个能力极强的 AI 助手" in global_agents.read_text(encoding="utf-8")
+    assert "采用整洁架构" in global_agents.read_text(encoding="utf-8")
+
+    # User edits to ~/.deep-agent/AGENTS.md are preserved on subsequent launches.
+    global_agents.write_text("全局自定义规范。", encoding="utf-8")
+    initialize_user_files(workspace=work)
+    assert global_agents.read_text(encoding="utf-8") == "全局自定义规范。"
+
+    # compose_system_prompt injects Global instructions BEFORE Project instructions for both root & subagent.
+    (work / "AGENTS.md").write_text("项目局部规范。", encoding="utf-8")
+    spec = AgentSpec(sandbox=SandboxConfig(workspace=work, protected_config_dir=home / ".deep-agent"))
+    root = compose_system_prompt(spec, work)
+    child = compose_system_prompt(replace(spec, role="subagent"), work)
+    for text in (root, child):
+        assert "## Global instructions\n全局自定义规范。" in text
+        assert "## Project instructions\n项目局部规范。" in text
+        assert text.index("## Global instructions") < text.index("## Project instructions")
+
+    # Empty global AGENTS.md or symlinked global AGENTS.md is skipped safely.
+    global_agents.write_text("   \n", encoding="utf-8")
+    assert "## Global instructions" not in compose_system_prompt(spec, work)
+    target = tmp_path / "outside.md"
+    target.write_text("外链内容", encoding="utf-8")
+    global_agents.unlink()
+    global_agents.symlink_to(target)
+    assert "## Global instructions" not in compose_system_prompt(spec, work)

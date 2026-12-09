@@ -24,14 +24,23 @@ def initialize_user_files(*, workspace: Path | None = None) -> Path | None:
     skills.mkdir(mode=0o700, exist_ok=True)
     if os.environ.get("DEEP_AGENT_CONFIG"):
         return None
-    # Creating config.yaml and filling missing companion prompts are independent.
+    # Creating config.yaml and filling missing companion / global AGENTS.md prompts are independent.
     initialize_companion_files(root)
+    initialize_global_agents_file(root)
     if config.exists() or config.is_symlink():
         if not config.is_file():
             raise ValueError(f"configuration path must be a file: {config}")
         return None
     template = files("agent").joinpath("config.example.yaml")
     return config if _write_default(config, template) else None
+
+
+def initialize_global_agents_file(config_dir: Path) -> bool:
+    """Seed the default global ~/.deep-agent/AGENTS.md when absent without overwriting user edits."""
+    return _write_default(
+        config_dir / "AGENTS.md",
+        files("agent.bootstrap.prompts").joinpath("AGENTS.md"),
+    )
 
 
 def initialize_companion_files(config_dir: Path) -> None:

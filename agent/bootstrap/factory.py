@@ -157,13 +157,26 @@ class PreparedAgent:
     approval_guard: bool = False
 
 
+def _global_agents_path(spec: AgentSpec) -> Path:
+    if spec.sandbox is not None and spec.sandbox.protected_config_dir is not None:
+        return spec.sandbox.protected_config_dir.expanduser().resolve() / "AGENTS.md"
+    if spec.settings is not None and spec.settings.config_dir is not None:
+        return spec.settings.config_dir.expanduser().resolve() / "AGENTS.md"
+    return (Path.home() / ".deep-agent").resolve() / "AGENTS.md"
+
+
 def compose_system_prompt(spec: AgentSpec, workspace: Path) -> str:
     sections = [read_prompt(_PROMPT_DIR / "system.md")]
     if spec.role == "subagent":
         sections.append(read_prompt(_PROMPT_DIR / "subagent.md"))
     if spec.instructions and spec.instructions.strip():
         sections.append(f"## User instructions\n{spec.instructions.strip()}")
-    if (project_doc := workspace.expanduser().resolve() / "AGENTS.md").is_file():
+    project_doc = workspace.expanduser().resolve() / "AGENTS.md"
+    global_doc = _global_agents_path(spec)
+    if global_doc != project_doc and global_doc.is_file() and not global_doc.is_symlink():
+        if (global_text := global_doc.read_text(encoding="utf-8").strip()):
+            sections.append(f"## Global instructions\n{global_text}")
+    if project_doc.is_file():
         sections.append(f"## Project instructions\n{project_doc.read_text(encoding='utf-8')}")
     return "\n\n".join(sections)
 
