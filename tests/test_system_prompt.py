@@ -136,8 +136,13 @@ def test_core_modules_load_prompts_without_companion():
     assert not hasattr(companion_config, "read_prompt")
 
 
-def test_global_agents_md_seeded_and_composed_before_project_instructions(tmp_path, monkeypatch):
+def test_global_agents_md_seeded_and_local_overrides_global_with_status_display(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
     from agent.bootstrap.setup import initialize_user_files
+    from agent.cli.ui_context import format_status_panel
+    from agent.prompts import resolve_agents_md
+    from agent.runtime.permissions import PermissionMode
 
     home = tmp_path / "home"
     work = tmp_path / "work"
@@ -165,21 +170,55 @@ def test_global_agents_md_seeded_and_composed_before_project_instructions(tmp_pa
     initialize_user_files(workspace=work)
     assert global_agents.read_text(encoding="utf-8") == "全局自定义规范。"
 
-    # compose_system_prompt injects Global instructions BEFORE Project instructions for both root & subagent.
-    (work / "AGENTS.md").write_text("项目局部规范。", encoding="utf-8")
-    spec = AgentSpec(sandbox=SandboxConfig(workspace=work, protected_config_dir=home / ".deep-agent"))
-    root = compose_system_prompt(spec, work)
-    child = compose_system_prompt(replace(spec, role="subagent"), work)
-    for text in (root, child):
-        assert "## Global instructions\n全局自定义规范。" in text
-        assert "## Project instructions\n项目局部规范。" in text
-        assert text.index("## Global instructions") < text.index("## Project instructions")
+    cfg_dir = home / ".deep-agent"
+    spec = AgentSpec(sandbox=SandboxConfig(workspace=work, protected_config_dir=cfg_dir))
+    fake_runner = SimpleNamespace(
+        current_model=lambda: None,
+        thread_id="s1",
+        sandbox_mode=lambda: "restricted",
+        permission_mode=lambda: PermissionMode.ASK,
+        ssh_status=lambda: {"active": False},
+        reasoning_effort=lambda: "default",
+        context_window=lambda: 128_000,
+        settings=SimpleNamespace(config_dir=cfg_dir),
+    )
+    fake_state = SimpleNamespace(usage=None, context_pristine=True, running=False)
 
-    # Empty global AGENTS.md or symlinked global AGENTS.md is skipped safely.
+    # 1. Workspace has no AGENTS.md -> falls back to global; /status shows "(global)".
+    assert resolve_agents_md(work, config_dir=cfg_dir) == ("global", global_agents.resolve(), "全局自定义规范。")
+    for text in (compose_system_prompt(spec, work), compose_system_prompt(replace(spec, role="subagent"), work)):
+        assert "## Global instructions\n全局自定义规范。" in text
+        assert "## Project instructions" not in text
+    status_global, _ = format_status_panel(fake_runner, fake_state, work, "")
+    assert "(global)" in status_global and "AGENTS.md:" in status_global
+
+    # 2. Workspace AGENTS.md exists but is empty/whitespace -> still falls back to global!
+    local_agents = work / "AGENTS.md"
+    local_agents.write_text("   \n\t\n", encoding="utf-8")
+    assert resolve_agents_md(work, config_dir=cfg_dir) == ("global", global_agents.resolve(), "全局自定义规范。")
+    assert "## Global instructions\n全局自定义规范。" in compose_system_prompt(spec, work)
+    status_empty_local, _ = format_status_panel(fake_runner, fake_state, work, "")
+    assert "(global)" in status_empty_local
+
+    # 3. Workspace AGENTS.md has content -> OVERRIDES global (local only); /status shows "(local)".
+    local_agents.write_text("项目局部规范。", encoding="utf-8")
+    assert resolve_agents_md(work, config_dir=cfg_dir) == ("local", local_agents.resolve(), "项目局部规范。")
+    for text in (compose_system_prompt(spec, work), compose_system_prompt(replace(spec, role="subagent"), work)):
+        assert "## Project instructions\n项目局部规范。" in text
+        assert "## Global instructions" not in text
+        assert "全局自定义规范。" not in text
+    status_local, _ = format_status_panel(fake_runner, fake_state, work, "")
+    assert "(local)" in status_local and "(global)" not in status_local
+
+    # 4. Neither local nor global has content (or global is symlink) -> None & /status shows "<none>".
+    local_agents.unlink()
     global_agents.write_text("   \n", encoding="utf-8")
+    assert resolve_agents_md(work, config_dir=cfg_dir) is None
     assert "## Global instructions" not in compose_system_prompt(spec, work)
+    status_none, _ = format_status_panel(fake_runner, fake_state, work, "")
+    assert "AGENTS.md:           <none>" in status_none
     target = tmp_path / "outside.md"
     target.write_text("外链内容", encoding="utf-8")
     global_agents.unlink()
     global_agents.symlink_to(target)
-    assert "## Global instructions" not in compose_system_prompt(spec, work)
+    assert resolve_agents_md(work, config_dir=cfg_dir) is None

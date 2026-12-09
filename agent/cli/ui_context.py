@@ -19,6 +19,7 @@ from prompt_toolkit.utils import get_cwidth
 from agent.cli.completion import model_display_name
 from agent.cli.formatting import _truncate_cells, format_context_meter, format_workspace_path
 from agent.cli.lifecycle import TaskStop
+from agent.prompts import resolve_agents_md
 from agent.runtime.metrics import model_metric_groups, tool_usage_by_model
 from agent.version import package_version
 
@@ -275,7 +276,13 @@ def format_help_panel(commands: Iterable[Any]) -> str:
 
 def format_status_panel(runner: Any, state: Any, workspace: Path, title: str) -> tuple[str, tuple[tuple[int, int, str], ...]]:
     model, sid = runner.current_model(), runner.thread_id
-    instructions, perms, ssh = workspace / "AGENTS.md", f"{runner.sandbox_mode()}/{runner.permission_mode().value}", runner.ssh_status()
+    perms, ssh = f"{runner.sandbox_mode()}/{runner.permission_mode().value}", runner.ssh_status()
+    cfg_dir = (
+        (runner.settings.config_dir if getattr(runner, "settings", None) is not None else None)
+        or getattr(getattr(runner, "_sandbox_config", None), "protected_config_dir", None)
+    )
+    agents_md = resolve_agents_md(workspace, config_dir=cfg_dir)
+    agents_lbl = f"{format_workspace_path(agents_md[1])} ({agents_md[0]})" if agents_md is not None else "<none>"
     if ssh.get("active"):
         server_lbl = f"SSH · {ssh['alias']} ({ssh['target']}){'' if ssh.get('connected') else ' [DISCONNECTED]'}"
         dir_lbl, perm_lbl = f"{ssh['remote_dir']} (local: {format_workspace_path(workspace)})", f"{perms} (ssh-scope/permission, no bwrap)"
@@ -285,7 +292,7 @@ def format_status_panel(runner: Any, state: Any, workspace: Path, title: str) ->
         ("Model", f"{model.model if model else 'fixed model'} (reasoning {runner.reasoning_effort()})"),
         ("Model provider", model.source if model and model.source else "<unknown>"),
         ("Directory", dir_lbl), ("Permissions", perm_lbl),
-        ("AGENTS.md", format_workspace_path(instructions) if instructions.is_file() else "<none>"),
+        ("AGENTS.md", agents_lbl),
         ("Thread name", title if title and title != sid else "<none>"), ("Session", sid or "<none>"),
     ]
     if ssh.get("active") and ssh.get("forwards"):

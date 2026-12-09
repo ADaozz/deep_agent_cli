@@ -51,7 +51,7 @@ from agent.middleware.workspace_filesystem import (
     WorkspaceFilesystemMiddleware,
 )
 from agent.models.client import ProtocolChatOpenAI, build_chat_model
-from agent.prompts import read_prompt
+from agent.prompts import read_prompt, resolve_agents_md
 from agent.redaction import known_secret_refs
 from agent.runtime.control import RunController
 from agent.runtime.permissions import (
@@ -157,12 +157,12 @@ class PreparedAgent:
     approval_guard: bool = False
 
 
-def _global_agents_path(spec: AgentSpec) -> Path:
+def _global_config_dir(spec: AgentSpec) -> Path | None:
     if spec.sandbox is not None and spec.sandbox.protected_config_dir is not None:
-        return spec.sandbox.protected_config_dir.expanduser().resolve() / "AGENTS.md"
+        return spec.sandbox.protected_config_dir
     if spec.settings is not None and spec.settings.config_dir is not None:
-        return spec.settings.config_dir.expanduser().resolve() / "AGENTS.md"
-    return (Path.home() / ".deep-agent").resolve() / "AGENTS.md"
+        return spec.settings.config_dir
+    return None
 
 
 def compose_system_prompt(spec: AgentSpec, workspace: Path) -> str:
@@ -171,13 +171,12 @@ def compose_system_prompt(spec: AgentSpec, workspace: Path) -> str:
         sections.append(read_prompt(_PROMPT_DIR / "subagent.md"))
     if spec.instructions and spec.instructions.strip():
         sections.append(f"## User instructions\n{spec.instructions.strip()}")
-    project_doc = workspace.expanduser().resolve() / "AGENTS.md"
-    global_doc = _global_agents_path(spec)
-    if global_doc != project_doc and global_doc.is_file() and not global_doc.is_symlink():
-        if (global_text := global_doc.read_text(encoding="utf-8").strip()):
-            sections.append(f"## Global instructions\n{global_text}")
-    if project_doc.is_file():
-        sections.append(f"## Project instructions\n{project_doc.read_text(encoding='utf-8')}")
+    if (resolved := resolve_agents_md(workspace, config_dir=_global_config_dir(spec))) is not None:
+        source, _path, content = resolved
+        if source == "local":
+            sections.append(f"## Project instructions\n{content}")
+        else:
+            sections.append(f"## Global instructions\n{content.strip()}")
     return "\n\n".join(sections)
 
 
