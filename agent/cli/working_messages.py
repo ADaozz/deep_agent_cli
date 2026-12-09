@@ -33,18 +33,36 @@ class WorkingMessageConfig:
     warning: str = ""
 
     @property
+    def quotes(self) -> tuple[WorkingMessage, ...]:
+        return self.fgo
+
+    @property
     def messages(self) -> tuple[WorkingMessage, ...]:
         if not self.fgo:
             return self.jokes
         if not self.jokes:
             return self.fgo
-        mixed: list[WorkingMessage] = []
-        for index, pair in enumerate(zip_longest(self.jokes[::2], self.jokes[1::2])):
-            mixed.extend(message for message in pair if message is not None)
-            mixed.append(self.fgo[index % len(self.fgo)])
-        # Keep all FGO lines reachable even when the joke list is very short.
         pairs = (len(self.jokes) + 1) // 2
-        mixed.extend(self.fgo[pairs:])
+        if len(self.fgo) <= pairs:
+            mixed: list[WorkingMessage] = []
+            for index, pair in enumerate(zip_longest(self.jokes[::2], self.jokes[1::2])):
+                mixed.extend(message for message in pair if message is not None)
+                mixed.append(self.fgo[index % len(self.fgo)])
+            return tuple(mixed)
+        # Keep the opening (joke, joke, quote) cadence, then evenly interleave
+        # the remaining jokes and quotes so neither category clumps at the tail.
+        mixed = [*self.jokes[:2], self.fgo[0]]
+        rem_j = list(self.jokes[2:])
+        rem_q = list(self.fgo[1:])
+        j_idx = q_idx = 0
+        total_j, total_q = len(rem_j), len(rem_q)
+        while j_idx < total_j or q_idx < total_q:
+            if j_idx < total_j and (q_idx >= total_q or (j_idx + 1) * total_q <= (q_idx + 1) * total_j):
+                mixed.append(rem_j[j_idx])
+                j_idx += 1
+            else:
+                mixed.append(rem_q[q_idx])
+                q_idx += 1
         return tuple(mixed)
 
 
@@ -64,8 +82,10 @@ def _parse_entries(raw: object, name: str) -> tuple[WorkingMessage, ...]:
             if not isinstance(field, str) or any(ord(char) < 32 or ord(char) == 127 for char in field):
                 raise ValueError(f"{name} 第 {index} 条的 {key} 必须是单行字符串")
         entries.append(WorkingMessage(
-            text=text.strip(), speaker=item.get("speaker", "").strip() if name != "fgo" else "",
-            source_url=item.get("source_url", ""), published_on=item.get("published_on"),
+            text=text.strip(),
+            speaker=item.get("speaker", "").strip() if name not in {"fgo", "quotes"} else "",
+            source_url=item.get("source_url", ""),
+            published_on=item.get("published_on"),
         ))
     return tuple(entries)
 
@@ -77,10 +97,12 @@ def _read_config(path: Path) -> WorkingMessageConfig:
     interval = raw.get("interval_seconds", 8)
     if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval <= 0:
         raise ValueError("interval_seconds 必须是大于零的有限数字")
+    quotes = _parse_entries(raw.get("quotes", []), "quotes")
+    legacy_fgo = _parse_entries(raw.get("fgo", []), "fgo")
     return WorkingMessageConfig(
         interval_seconds=float(interval),
         jokes=_parse_entries(raw.get("jokes", []), "jokes"),
-        fgo=_parse_entries(raw.get("fgo", []), "fgo"),
+        fgo=(*quotes, *legacy_fgo),
     )
 
 

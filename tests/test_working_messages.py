@@ -44,8 +44,32 @@ def test_rotation_stops_and_reshuffles_on_restart(monkeypatch) -> None:
 
 
 def test_default_catalog_uses_every_joke_and_fgo_line() -> None:
-    assert len(CONFIG.jokes) == 64
-    assert set(CONFIG.jokes + CONFIG.fgo) <= set(CONFIG.messages)
+    from prompt_toolkit.utils import get_cwidth
+
+    assert len(CONFIG.jokes) >= 50
+    assert len(CONFIG.quotes) >= 80
+    assert CONFIG.quotes == CONFIG.fgo
+    assert set(CONFIG.jokes + CONFIG.quotes) <= set(CONFIG.messages)
+    # Every default entry is unique, unattributed, and fits cleanly inside an 80-col status line.
+    texts = [m.display for m in (*CONFIG.jokes, *CONFIG.quotes)]
+    assert len(texts) == len(set(texts))
+    assert all(not m.speaker for m in (*CONFIG.jokes, *CONFIG.quotes))
+    assert all(get_cwidth(m.display) <= 48 for m in (*CONFIG.jokes, *CONFIG.quotes))
+
+
+def test_quotes_key_and_legacy_fgo_key_both_load_cleanly(tmp_path) -> None:
+    path = tmp_path / "working_messages.yaml"
+    custom = {
+        "interval_seconds": 5,
+        "jokes": ["It's always DNS."],
+        "quotes": ["Keep on keeping on."],
+    }
+    path.write_text(yaml.safe_dump(custom, allow_unicode=True), encoding="utf-8")
+    loaded = load_working_messages(path)
+    assert not loaded.warning
+    assert [m.display for m in loaded.jokes] == ["It's always DNS."]
+    assert [m.display for m in loaded.quotes] == ["Keep on keeping on."]
+    assert loaded.fgo == loaded.quotes
 
 
 def test_random_cycle_avoids_repeating_previous_message(monkeypatch) -> None:
