@@ -304,3 +304,55 @@ def test_live_two_stage_slash_completion_arrows_clamp_and_second_tab():
                 await asyncio.wait_for(task, timeout=3)
 
     asyncio.run(scenario())
+
+
+def test_live_exact_slash_command_keeps_completion_menu_and_supports_enter_tab_esc():
+    """Typing a full command like '/model' or '/help' keeps its completion menu visible; Enter runs immediately, Tab opens subcommands, Esc dismisses."""
+    async def wait_until(predicate):
+        for _ in range(200):
+            if predicate():
+                return
+            await asyncio.sleep(0.01)
+        raise TimeoutError("completion state did not settle")
+
+    async def scenario():
+        runner = AgentRunner(model=scripted_model([AIMessage(content="unused")]), backend=StateBackend())
+        with create_pipe_input() as pipe:
+            app = CliApplication(runner, input=pipe, output=DummyOutput())
+            task = asyncio.create_task(app.run_async())
+            try:
+                await asyncio.sleep(0.03)
+                # 1. Typing full '/mcp' keeps the menu open with '/mcp' visible.
+                pipe.send_text("/mcp")
+                await wait_until(
+                    lambda: app.buffer.text == "/mcp"
+                    and app.buffer.complete_state is not None
+                    and [c.text for c in app.buffer.complete_state.completions] == ["/mcp"]
+                )
+
+                # 2. Pressing Tab on exact '/mcp' jumps straight into Stage 2 subcommands.
+                pipe.send_text("\t")
+                await wait_until(
+                    lambda: app.buffer.text == "/mcp "
+                    and app.buffer.complete_state is not None
+                    and "enable" in [c.text for c in app.buffer.complete_state.completions]
+                )
+
+                # 3. Pressing Esc dismisses completion cleanly.
+                pipe.send_text("\x1b")
+                await wait_until(lambda: app.buffer.complete_state is None)
+
+                # 4. Typing full '/help' keeps '/help' visible; single Enter executes it immediately.
+                pipe.send_text("\x15/help")
+                await wait_until(
+                    lambda: app.buffer.text == "/help"
+                    and app.buffer.complete_state is not None
+                    and [c.text for c in app.buffer.complete_state.completions] == ["/help"]
+                )
+                pipe.send_text("\r")
+                await wait_until(lambda: any(b.command_title == "/help" for b in app.state.blocks))
+            finally:
+                app.exit()
+                await asyncio.wait_for(task, timeout=3)
+
+    asyncio.run(scenario())

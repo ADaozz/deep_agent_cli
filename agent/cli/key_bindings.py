@@ -55,8 +55,14 @@ def create_bindings(
     @bind("submit")
     def submit(event) -> None:  # type: ignore[no-untyped-def]
         if self.dialogs.current is None and event.current_buffer.text.strip() == "/skill":
+            self.slash_completer.clear_pending_exact()
             event.current_buffer.cancel_completion()
             self.run_dispatch._submit_buffer("steer")
+            return
+        if self.run_dispatch._selected_completion_is_exact(event.current_buffer):
+            self.slash_completer.clear_pending_exact()
+            event.current_buffer.cancel_completion()
+            self.run_dispatch.submit_enter(clock())
             return
         if self.run_dispatch._accept_command_completion(event.current_buffer):
             return
@@ -107,9 +113,17 @@ def create_bindings(
 
     @kb.add("tab", filter=completion_active | slash_line_active)
     def completion_tab(event) -> None:  # type: ignore[no-untyped-def]
-        if self.run_dispatch._accept_command_completion(event.current_buffer):
+        buf = event.current_buffer
+        if self.run_dispatch._selected_completion_is_exact(buf):
+            before = buf.document.text_before_cursor
+            if before.startswith("/") and " " not in before and self.slash_completer.has_subcommands(before[1:]):
+                self.slash_completer.clear_pending_exact()
+                buf.cancel_completion()
+                self.run_dispatch._trigger_subcommand_completion(buf)
+                return
+        if self.run_dispatch._accept_command_completion(buf):
             return
-        self.run_dispatch._trigger_subcommand_completion(event.current_buffer)
+        self.run_dispatch._trigger_subcommand_completion(buf)
 
     @bind("newline")
     def newline(event) -> None:  # type: ignore[no-untyped-def]

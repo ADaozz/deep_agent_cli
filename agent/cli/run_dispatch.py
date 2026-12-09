@@ -82,11 +82,21 @@ class RunDispatch:
         self._call_in_run_epoch = _call_in_run_epoch
 
 
+    def _selected_completion_is_exact(self, buffer: Buffer) -> bool:
+        state = buffer.complete_state
+        if self.dialogs.current is not None or state is None or not state.completions:
+            return False
+        completion = state.current_completion or state.completions[0]
+        before = buffer.document.text_before_cursor
+        replaced = before[len(before) + completion.start_position :]
+        return replaced == completion.text
+
     def _accept_command_completion(self, buffer: Buffer) -> bool:
         state = buffer.complete_state
         if self.dialogs.current is not None or state is None or not state.completions:
             return False
         completion = state.current_completion or state.completions[0]
+        self.slash_completer.clear_pending_exact()
         buffer.apply_completion(completion)
         self.slash_completer.accepted_text = buffer.document.text_before_cursor
         self.slash_completer.subcommand_command = None

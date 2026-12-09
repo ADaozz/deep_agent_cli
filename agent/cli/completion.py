@@ -44,6 +44,22 @@ class SlashCompleter(Completer):
         # Subcommand completions are not opened automatically while typing;
         # they activate only when explicitly requested via Tab for this command.
         self.subcommand_command: str | None = None
+        # Single exact-match completion preserved across prompt_toolkit's
+        # completion_does_nothing() filter so typing "/model" keeps its menu visible.
+        self._pending_exact: tuple[str, Completion] | None = None
+
+    def clear_pending_exact(self) -> None:
+        self._pending_exact = None
+
+    def consume_pending_exact(self, document) -> Completion | None:  # type: ignore[no-untyped-def]
+        pending = self._pending_exact
+        self._pending_exact = None
+        if pending is None:
+            return None
+        before = document.text_before_cursor
+        if before == self.accepted_text or before != pending[0]:
+            return None
+        return pending[1]
 
     @staticmethod
     def _rank(name: str, query: str) -> tuple[int, int, int] | None:
@@ -61,6 +77,7 @@ class SlashCompleter(Completer):
         return any(True for _ in self._argument_completions(name, arg))
 
     def get_completions(self, document, complete_event):  # type: ignore[no-untyped-def]
+        self._pending_exact = None
         before = document.text_before_cursor
         if "\n" in before or not before.startswith("/"):
             self.subcommand_command = None
@@ -79,7 +96,10 @@ class SlashCompleter(Completer):
                 and self.subcommand_command != name
             ):
                 return
-            yield from self._argument_completions(name, arg)
+            items = list(self._argument_completions(name, arg))
+            if len(items) == 1 and items[0].text == arg:
+                self._pending_exact = (before, items[0])
+            yield from items
             return
         self.subcommand_command = None
         prefix = before[1:].lower()
@@ -88,12 +108,17 @@ class SlashCompleter(Completer):
             rank = self._rank(command.name.lower(), prefix)
             if rank is not None:
                 candidates.append((rank, index, command))
-        for _, _, command in sorted(candidates):
-            yield Completion(
+        items = [
+            Completion(
                 f"/{command.name}",
                 start_position=-len(before),
                 display_meta=command.description,
             )
+            for _, _, command in sorted(candidates)
+        ]
+        if len(items) == 1 and items[0].text == before:
+            self._pending_exact = (before, items[0])
+        yield from items
 
     def _argument_completions(self, name: str, arg: str) -> Iterator[Completion]:
         candidates: list[tuple[str, str]] = []

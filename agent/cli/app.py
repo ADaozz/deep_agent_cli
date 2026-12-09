@@ -227,6 +227,17 @@ class CliApplication:
             watch_entries=self._watch_completion_entries,
         )
         self.buffer = Buffer(multiline=True, history=InMemoryHistory(), completer=self.slash_completer, complete_while_typing=True)
+
+        def _restore_exact_slash_completion(_buf: Buffer) -> None:
+            if self.buffer.complete_state is None and (
+                exact := self.slash_completer.consume_pending_exact(self.buffer.document)
+            ) is not None:
+                from prompt_toolkit.buffer import CompletionState
+
+                self.buffer.complete_state = CompletionState(self.buffer.document, [exact])
+                inv()
+
+        self.buffer.on_completions_changed += _restore_exact_slash_completion
         self.secret_buffer = Buffer(multiline=False, history=DummyHistory(), complete_while_typing=False)
         self.modals = self.dialogs = ModalHost(
             buffer=self.buffer, drafts=self.drafts, invalidate=inv,
@@ -849,9 +860,11 @@ class CliApplication:
         if action is InputAction.NONE:
             return
         if action is InputAction.DISMISS_COMPLETION:
+            self.slash_completer.clear_pending_exact()
             buffer.complete_state = None
             self.slash_completer.subcommand_command = None
         elif action is InputAction.CLEAR_SLASH_LINE:
+            self.slash_completer.clear_pending_exact()
             self.slash_completer.accepted_text = self.slash_completer.subcommand_command = None
             buffer.reset()
             self.drafts.pasted.clear()
@@ -860,6 +873,7 @@ class CliApplication:
             self.transcript.follow_transcript()
             return
         elif action is InputAction.CANCEL_COMPLETION:
+            self.slash_completer.clear_pending_exact()
             self.slash_completer.subcommand_command = None
             buffer.cancel_completion()
             return
