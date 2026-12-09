@@ -1,16 +1,4 @@
-"""Expose an async model stream as a sync iterator that another thread can cancel.
-
-The synchronous LangGraph runner consumes model output on a worker thread. A
-blocking ``httpx`` read cannot be interrupted from outside that thread, so the
-request itself runs as an ``asyncio`` task on one managed loop thread, and the
-worker iterates the chunks through a bounded hand-off queue. Cancelling the
-task interrupts the pending read, lets the SDK close the HTTP response, and
-wakes the worker.
-
-Every bridged request uses the same loop, so a model's ``httpx.AsyncClient``
-never crosses loops. The loop starts on first use and stops at interpreter
-exit (or ``shutdown_stream_loop``), cancelling any task still running.
-"""
+"""Expose an async model stream as a sync iterator that another thread can cancel."""
 
 from __future__ import annotations
 
@@ -21,30 +9,27 @@ import os
 import queue
 import threading
 from typing import Any, AsyncIterator, Callable, Generic, Iterator, Protocol, TypeVar
+
 from tenacity import RetryCallState
 
-
 T = TypeVar("T")
-
-# Upper bound for waiting until a cancelled request has released its HTTP
-# response. Cancellation interrupts a pending read immediately; this only
-# bounds a misbehaving transport, after which the stream is reported unclosed.
 CANCEL_CLOSE_SECONDS = 5.0
 MAX_BUFFERED_CHUNKS = 64
 
 
 class ModelStreamCancelled(Exception):
-    """The model request was cancelled by the run that owns it."""
-
     def __init__(self, message: str = "Model stream cancelled", *, closed: bool = True) -> None:
         super().__init__(message)
         self.closed = closed
 
 
-class StreamOwner(Protocol):
-    def register_model_stream(self, stream: "CancellableStreamBridge[Any]") -> bool: ...
+class ModelStreamInterrupted(Exception):
+    """Retryable request or body failure within a streaming LLM call."""
 
-    def unregister_model_stream(self, stream: "CancellableStreamBridge[Any]") -> None: ...
+
+class StreamOwner(Protocol):
+    def register_model_stream(self, stream: CancellableStreamBridge[Any]) -> bool: ...
+    def unregister_model_stream(self, stream: CancellableStreamBridge[Any]) -> None: ...
 
 
 _OWNER: ContextVar[StreamOwner | None] = ContextVar("deep_agent_model_stream_owner", default=None)
@@ -63,8 +48,6 @@ def current_stream_owner() -> StreamOwner | None:
 
 
 class _StreamLoop:
-    """The single daemon thread that owns the event loop for bridged streams."""
-
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -73,16 +56,10 @@ class _StreamLoop:
 
     def get(self) -> asyncio.AbstractEventLoop:
         with self._lock:
-            if (
-                self._loop is not None and self._thread is not None
-                and self._thread.is_alive() and self._pid == os.getpid()
-            ):
+            if self._loop is not None and self._thread is not None and self._thread.is_alive() and self._pid == os.getpid():
                 return self._loop
-            loop = asyncio.new_event_loop()
-            ready = threading.Event()
-            thread = threading.Thread(
-                target=self._run, args=(loop, ready), name="deep-agent-model-stream", daemon=True,
-            )
+            loop, ready = asyncio.new_event_loop(), threading.Event()
+            thread = threading.Thread(target=self._run, args=(loop, ready), name="deep-agent-model-stream", daemon=True)
             thread.start()
             ready.wait()
             self._loop, self._thread, self._pid = loop, thread, os.getpid()
@@ -95,17 +72,16 @@ class _StreamLoop:
         try:
             loop.run_forever()
         finally:
-            pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
-            for task in pending:
-                task.cancel()
+            pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+            for t in pending:
+                t.cancel()
             if pending:
                 loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
             loop.run_until_complete(loop.shutdown_asyncgens())
             loop.close()
 
     def in_loop_thread(self) -> bool:
-        thread = self._thread
-        return thread is not None and thread is threading.current_thread()
+        return self._thread is not None and self._thread is threading.current_thread()
 
     def shutdown(self, timeout: float = CANCEL_CLOSE_SECONDS) -> bool:
         with self._lock:
@@ -120,13 +96,12 @@ class _StreamLoop:
 
 _LOOP = _StreamLoop()
 atexit.register(_LOOP.shutdown)
-
 _LIVE_LOCK = threading.Lock()
-_LIVE: set["CancellableStreamBridge[Any]"] = set()
+_LIVE: set[CancellableStreamBridge[Any]] = set()
+_CHUNK, _DONE, _ERROR, _CANCELLED, _WAKE = "chunk", "done", "error", "cancelled", "wake"
 
 
 def live_stream_count() -> int:
-    """Bridged requests whose async task has not finished yet."""
     with _LIVE_LOCK:
         return len(_LIVE)
 
@@ -136,41 +111,27 @@ def in_stream_loop_thread() -> bool:
 
 
 def shutdown_stream_loop(timeout: float = CANCEL_CLOSE_SECONDS) -> bool:
-    """Stop the shared loop; tasks still running are cancelled first."""
     return _LOOP.shutdown(timeout)
 
 
-_CHUNK = "chunk"
-_DONE = "done"
-_ERROR = "error"
-_CANCELLED = "cancelled"
-_WAKE = "wake"
-
-
 class CancellableStreamBridge(Generic[T]):
-    """Run one async iterator on the stream loop and hand its items to one consumer."""
+    """Run one async iterator on the stream loop and hand its items to one sync consumer."""
 
     def __init__(
-        self,
-        factory: Callable[[], AsyncIterator[T]],
-        *,
-        max_buffered: int = MAX_BUFFERED_CHUNKS,
-        close_timeout: float = CANCEL_CLOSE_SECONDS,
+        self, factory: Callable[[], AsyncIterator[T]], *,
+        max_buffered: int = MAX_BUFFERED_CHUNKS, close_timeout: float = CANCEL_CLOSE_SECONDS,
     ) -> None:
         if max_buffered < 1:
             raise ValueError("max_buffered must be positive")
-        self._factory = factory
-        self._max_buffered = max_buffered
-        self._close_timeout = close_timeout
+        self._factory, self._max_buffered, self._close_timeout = factory, max_buffered, close_timeout
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._lock = threading.Lock()
-        self._state = "new"  # new -> running -> finished
+        self._state = "new"
         self._cancel_requested = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
         self._slots: asyncio.Semaphore | None = None
         self._closed = threading.Event()
-        # Optional close hook (e.g. RunController reclaim); set by register_model_stream.
         self.on_closed: Callable[[], None] | None = None
 
     @property
@@ -179,14 +140,12 @@ class CancellableStreamBridge(Generic[T]):
 
     @property
     def closed(self) -> bool:
-        """True once the async request has fully finished, or never started."""
         return self._closed.is_set()
 
     def wait_closed(self, timeout: float) -> bool:
         return self._closed.wait(timeout)
 
     def cancel(self) -> None:
-        """Request cancellation from any thread; never waits for network I/O."""
         with self._lock:
             if self._cancel_requested:
                 return
@@ -197,11 +156,9 @@ class CancellableStreamBridge(Generic[T]):
             try:
                 loop.call_soon_threadsafe(self._cancel_task)
             except RuntimeError:
-                # The loop is gone, and its shutdown already cancelled the task.
                 pass
 
     def close(self) -> bool:
-        """Cancel an unfinished request and wait (bounded) until it released its response."""
         with self._lock:
             unfinished = self._state == "running" and not self._closed.is_set()
         if unfinished:
@@ -221,17 +178,20 @@ class CancellableStreamBridge(Generic[T]):
                     raise value
                 if self._cancel_requested or kind in (_CANCELLED, _ERROR, _WAKE):
                     closed = self._closed.wait(self._close_timeout)
-                    raise ModelStreamCancelled(
-                        "Model stream cancelled" if closed
-                        else "Model stream cancelled, but the HTTP request did not confirm it closed",
-                        closed=closed,
-                    )
+                    msg = "Model stream cancelled" if closed else "Model stream cancelled, but the HTTP request did not confirm it closed"
+                    raise ModelStreamCancelled(msg, closed=closed)
                 self._release_slot()
                 yield value
         finally:
             self.close()
 
-    # -- internals --------------------------------------------------------------------
+    def _run_close_hook(self) -> None:
+        if self.on_closed is not None:
+            try:
+                self.on_closed()
+            except Exception:
+                pass
+
     def _start(self) -> None:
         with self._lock:
             if self._state != "new":
@@ -239,22 +199,15 @@ class CancellableStreamBridge(Generic[T]):
             if self._cancel_requested:
                 self._state = "finished"
                 self._closed.set()
-                hook = self.on_closed
-                if hook is not None:
-                    try:
-                        hook()
-                    except Exception:
-                        pass
+                self._run_close_hook()
                 self._queue.put((_CANCELLED, None))
                 return
-            loop = _LOOP.get()
-            self._loop = loop
+            self._loop = loop = _LOOP.get()
             self._state = "running"
             with _LIVE_LOCK:
                 _LIVE.add(self)
-            context = copy_context()
             try:
-                loop.call_soon_threadsafe(self._create_task, context)
+                loop.call_soon_threadsafe(self._create_task, copy_context())
             except RuntimeError as exc:
                 self._finish()
                 self._queue.put((_ERROR, exc))
@@ -267,18 +220,16 @@ class CancellableStreamBridge(Generic[T]):
             return
         self._slots = asyncio.Semaphore(self._max_buffered)
         self._task = self._loop.create_task(self._pump(), context=context)
-        self._task.add_done_callback(lambda _task: self._finish())
+        self._task.add_done_callback(lambda _: self._finish())
 
     def _cancel_task(self) -> None:
-        task = self._task
-        if task is not None and not task.done():
-            task.cancel()
+        if self._task is not None and not self._task.done():
+            self._task.cancel()
 
     def _release_slot(self) -> None:
-        loop, slots = self._loop, self._slots
-        if loop is not None and slots is not None:
+        if self._loop is not None and self._slots is not None:
             try:
-                loop.call_soon_threadsafe(slots.release)
+                self._loop.call_soon_threadsafe(self._slots.release)
             except RuntimeError:
                 pass
 
@@ -288,12 +239,7 @@ class CancellableStreamBridge(Generic[T]):
         with _LIVE_LOCK:
             _LIVE.discard(self)
         self._closed.set()
-        hook = self.on_closed
-        if hook is not None:
-            try:
-                hook()
-            except Exception:
-                pass
+        self._run_close_hook()
 
     async def _pump(self) -> None:
         assert self._slots is not None
@@ -306,20 +252,15 @@ class CancellableStreamBridge(Generic[T]):
                 self._queue.put((_CHUNK, item))
         except asyncio.CancelledError:
             outcome = (_CANCELLED, None)
-        except BaseException as exc:  # noqa: BLE001 - every failure reaches the consumer
+        except BaseException as exc:  # noqa: BLE001
             outcome = (_ERROR, exc)
         finally:
-            aclose = getattr(iterator, "aclose", None)
-            if aclose is not None:
+            if (aclose := getattr(iterator, "aclose", None)) is not None:
                 try:
                     await aclose()
                 except BaseException:  # noqa: BLE001
                     pass
             self._queue.put(outcome)
-
-
-class ModelStreamInterrupted(Exception):
-    """Retryable request or body failure within a streaming LLM call."""
 
 
 def stream_retry_state(error: Exception, attempt: int) -> RetryCallState:
@@ -330,13 +271,11 @@ def stream_retry_state(error: Exception, attempt: int) -> RetryCallState:
 
 
 def wait_for_stream_retry(attempt: int) -> None:
-    """Back off on the managed loop, keeping Esc effective between requests."""
     async def wait() -> AsyncIterator[None]:
         await asyncio.sleep(stream_retry_delay(attempt))
         yield None
 
-    bridge = CancellableStreamBridge(wait)
-    owner = current_stream_owner()
+    bridge, owner = CancellableStreamBridge(wait), current_stream_owner()
     if owner is not None and not owner.register_model_stream(bridge):
         raise ModelStreamCancelled()
     try:
@@ -351,10 +290,18 @@ def stream_retry_delay(attempt: int) -> float:
 
 
 def close_model_http_clients(model: Any, timeout: float = CANCEL_CLOSE_SECONDS) -> None:
-    """Close clients owned by a short-lived model on the stream's own loop."""
-    client = getattr(model, "http_client", None)
-    if client is not None:
-        client.close()
-    async_client = getattr(model, "http_async_client", None)
-    if async_client is not None:
+    if (client := getattr(model, "http_client", None)) is not None:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001
+            pass
+    if (async_client := getattr(model, "http_async_client", None)) is None:
+        return
+    if in_stream_loop_thread():
+        if (loop := _LOOP._loop) is not None and not loop.is_closed():
+            loop.create_task(async_client.aclose())
+        return
+    try:
         asyncio.run_coroutine_threadsafe(async_client.aclose(), _LOOP.get()).result(timeout)
+    except Exception:  # noqa: BLE001
+        pass

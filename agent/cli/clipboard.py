@@ -83,10 +83,9 @@ if ([Windows.Forms.Clipboard]::ContainsImage()) {
         powershell = _wsl_powershell()
         if powershell is None:
             raise ClipboardError("WSL PowerShell clipboard is unavailable")
-        fd, name = tempfile.mkstemp(prefix="deep-agent-clipboard-", suffix=".png")
-        os.close(fd)
-        path = Path(name)
-        path.unlink(missing_ok=True)
+        temp_dir = Path(tempfile.mkdtemp(prefix="deep-agent-clipboard-"))
+        os.chmod(temp_dir, 0o700)
+        path = temp_dir / "clipboard.png"
         windows_path = _wslpath(path, to_windows=True)
         escaped = windows_path.replace("'", "''")
         script = rf"""
@@ -103,23 +102,42 @@ try {{ $image.Save('{escaped}', [Drawing.Imaging.ImageFormat]::Png) }} finally {
                 raise ClipboardError("PowerShell did not export the clipboard image")
             return path
         except Exception:
-            path.unlink(missing_ok=True)
+            shutil.rmtree(temp_dir, ignore_errors=True)
             raise
+
+
+def write_osc52(text: str, output: Any) -> str:
+    """Write text to the terminal clipboard via OSC 52 (must be called on the UI thread)."""
+    if not text:
+        raise ClipboardError("Nothing selected")
+    if output is None or not hasattr(output, "write_raw"):
+        raise ClipboardError("OSC 52 output is unavailable")
+    try:
+        encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
+        output.write_raw(f"\x1b]52;c;{encoded}\x07")
+        output.flush()
+        return "OSC 52"
+    except (OSError, ValueError) as exc:
+        raise ClipboardError(f"OSC 52 clipboard failed: {exc}") from exc
 
 
 def copy_to_clipboard(text: str, *, output: Any | None = None) -> str:
     """Copy text and return the backend name used.
 
     WSL's ``clip.exe`` expects UTF-16LE on stdin. Other native helpers accept
-    UTF-8. OSC 52 is the final fallback for terminals without a local helper.
+    UTF-8. Headless failures fall through to the next helper and finally OSC 52.
     """
     if not text:
         raise ClipboardError("Nothing selected")
 
+    last_error: ClipboardError | None = None
     clip = _wsl_clipboard()
     if clip is not None:
-        _run([clip], text.encode("utf-16le"))
-        return "clip.exe"
+        try:
+            _run([clip], text.encode("utf-16le"))
+            return "clip.exe"
+        except ClipboardError as exc:
+            last_error = exc
 
     candidates = (
         (["pbcopy"], "pbcopy"),
@@ -131,18 +149,18 @@ def copy_to_clipboard(text: str, *, output: Any | None = None) -> str:
         executable = shutil.which(command[0])
         if executable is None:
             continue
-        _run([executable, *command[1:]], text.encode("utf-8"))
-        return name
+        try:
+            _run([executable, *command[1:]], text.encode("utf-8"))
+            return name
+        except ClipboardError as exc:
+            last_error = exc
+            continue
 
     if output is not None and hasattr(output, "write_raw"):
-        try:
-            encoded = base64.b64encode(text.encode("utf-8")).decode("ascii")
-            output.write_raw(f"\x1b]52;c;{encoded}\x07")
-            output.flush()
-            return "OSC 52"
-        except (OSError, ValueError) as exc:
-            raise ClipboardError(f"OSC 52 clipboard failed: {exc}") from exc
+        return write_osc52(text, output)
 
+    if last_error is not None:
+        raise last_error
     raise ClipboardError("No system clipboard helper is available")
 
 

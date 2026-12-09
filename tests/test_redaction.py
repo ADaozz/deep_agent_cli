@@ -33,7 +33,7 @@ def test_known_secret_refs_config_keys_and_replacements(tmp_path):
         env_set={"APP_SECRET": "env-set-secret", "FLAG": "1"},
         env_allowlist=("APP_TOKEN", "PATH", "MISSING"),
     )
-    refs = known_secret_refs(settings, "deepseek-key", sandbox, min_length=8)
+    refs = known_secret_refs(settings, "deepseek-key", min_length=8)
     by_value = {ref.value: ref.placeholder for ref in refs}
     assert by_value["profile-key"] == "$llm.models.openai.models.mock.api_key"
     assert by_value["deepseek-key"] == "$llm.models.deepseek.api_key"

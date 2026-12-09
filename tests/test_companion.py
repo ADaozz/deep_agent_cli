@@ -20,11 +20,17 @@ import pytest
 
 from agent.cli.app import CliApplication
 from agent.companion import STATES
-from agent.companion.theme import ACCENT
-from agent.companion.animation import ASSETS, frames
+from agent.companion.config import ACCENT
 from agent.companion.controller import Companion
-from agent.companion.monitor import Service, services
-from agent.execution.process import _run_process
+from agent.companion.monitor import Service, ServiceMonitor, _GpuSnapshot, format_bytes, format_rate, services, sparkline
+from agent.companion.pixel_icon import (
+    ICON_HEIGHT,
+    ICON_WIDTH,
+    PIXEL_ICONS,
+    icon_for_target,
+    render_pixel_icon,
+)
+from tests.host_command import _run_process
 from agent.runtime.contracts import RunEvent
 from agent.runtime.runner import AgentRunner
 from tests.cli_support import paint
@@ -40,7 +46,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
     from prompt_toolkit.output.vt100 import Vt100_Output
 
     from agent.cli.gitinfo import GitSummary
-    from agent.companion.theme import MUTED
+    from agent.companion.config import MUTED
 
     class Clock(datetime):
         @classmethod
@@ -99,7 +105,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     main_cell = screen.data_buffer[main_y][main_editor.xpos]
                     lain_cell = screen.data_buffer[lain_y][lain_editor.xpos]
                     for cell in (main_cell, lain_cell):
-                        assert app.application.style.get_attrs_for_style_str(cell.style).bgcolor == "303030"
+                        assert app.application.style.get_attrs_for_style_str(cell.style).bgcolor == "1c1526"
                 assert screen.data_buffer[lain_editor.ypos - 1][lain_editor.xpos].char == " "
                 assert screen.data_buffer[lain_editor.ypos + 1][lain_editor.xpos].char == " "
                 assert all(screen.data_buffer[y][width].char == "│" for y in range(2, rows))
@@ -107,7 +113,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                                   for y in range(rows))
                 for label in (
                     "CPU", "GPU", "RAM", "DISK", "GIT", "SERVICES",
-                    "Talk TO Lain", "Tool Health",
+                    "Talk To Companion", "Tool Health",
                 ):
                     assert label in right
                 assert "Ctrl←/→" not in right
@@ -120,32 +126,33 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     assert panel[1].endswith("Ubuntu 24.04  ")
                 title = panel[0].split(timestamp, 1)[0].strip()
                 assert title == (
-                    "Companion Agent [ Lain Iwakura ]" if columns >= 240 else
+                    "Companion [ Lain Iwakura ]" if columns >= 240 else
                     "Lain Iwakura" if columns >= 160 else "Lain"
                 )
+                git_idx = next(i for i, row in enumerate(panel) if row.strip().startswith("GIT"))
+                assert ("master · clean" if count else "No repository") in panel[git_idx]
                 heading = next(i for i, row in enumerate(panel) if "SERVICES" in row)
-                assert [text.strip() for text in panel[heading].split("│")] == ["GIT", "SERVICES"]
-                assert [text.strip() for text in panel[heading + 1].split("│")] == [
-                    "master · clean" if count else "No repository", f"{count} running",
-                ]
+                assert heading == git_idx + 2
+                assert f"{count} running" in panel[heading]
                 chart_heading = next(i for i, row in enumerate(panel) if "Tool Health" in row)
-                assert chart_heading == heading + 3 + count
+                expected_svc_rows = max(2, 1 + count)
+                assert chart_heading == heading + expected_svc_rows + 1
                 assert set(panel[chart_heading - 1].strip()) == {"─"}
                 assert panel[chart_heading + 1].strip() == "No tool calls yet"
                 assert panel[chart_heading + 2].strip() == "─" * (columns - width - 5)
-                assert panel[chart_heading + 3].strip().startswith("Talk TO Lain")
+                assert panel[chart_heading + 3].strip().startswith("Talk To Companion")
                 watching = chart_heading + 4
                 assert panel[watching].strip() == "Watching current session..."
                 assert MUTED in screen.data_buffer[watching + 2][width + 3].style
                 editor_positions[columns] = lain_editor.ypos
                 assert all(row.startswith("  ") and row.endswith("  ") for row in panel)
                 assert columns - width - 1 == round(columns * .28)
-                assert any(row.strip() == "IDLE" for row in panel)
+                assert any("NAVI // STANDBY" in row for row in panel)
+                inner_w = columns - width - 5
+                if inner_w < 40 or rows - 4 < 36:
+                    assert any("(・_・)" in row for row in panel)
                 resources = next(i for i, row in enumerate(panel) if "CPU" in row)
                 assert panel[resources].count(" │ ") == 3
-                resource_dividers = [i for i, char in enumerate(panel[resources]) if char == "│"]
-                assert panel[heading].index("│") == resource_dividers[1]
-                assert panel[heading + 1].index("│") == resource_dividers[1]
                 title_divider = 1 if suffix else 2
                 for divider in (
                     title_divider, resources - 1, resources + 2,
@@ -154,7 +161,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     assert panel[divider].strip() == "─" * (columns - width - 5)
                     assert ACCENT in screen.data_buffer[divider + 2][width + 3].style
                 for service in app.companion.services:
-                    assert f"{service.pid}" in right
+                    assert service.name in right
                     assert f":{service.ports[0]}" in right
                 assert "tool output" not in right
             chart_y = chart_heading + 2
@@ -166,14 +173,14 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     return "".join(screen.data_buffer[y][x].char for x in range(app._width(), 180))
 
                 assert expected_rate in side_row(chart_y)
-                assert expected_glyph in side_row(chart_y + 2)
+                assert expected_glyph in side_row(chart_y + 1)
 
             app.companion.event(RunEvent("tool_started", tool_call_id="live", name="read"), "fixed model")
             app.companion.event(RunEvent("tool_completed", tool_call_id="live"), "fixed model")
-            assert_live_cell("100% success", "■")
+            assert_live_cell("1 call · 100% success", "■")
             app.companion.event(RunEvent("tool_started", tool_call_id="live-failed", name="read"), "fixed model")
             app.companion.event(RunEvent("tool_completed", tool_call_id="live-failed", is_error=True), "fixed model")
-            assert_live_cell("50% success", "×")
+            assert_live_cell("2 calls · 50% success", "×")
             for i, name in enumerate(("read", "write", "execute", "search", "grep")):
                 app.companion.event(RunEvent("tool_started", tool_call_id=str(i), name=name), "fixed model")
                 app.companion.event(RunEvent("tool_completed", tool_call_id=str(i), is_error=i == 0), "fixed model")
@@ -192,9 +199,9 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 width = app._width()
                 side_rows = ["".join(screen.data_buffer[y][x].char for x in range(width + 1, columns))
                              for y in range(rows)]
-                chat_y = next(y for y, row in enumerate(side_rows) if "Talk TO Lain" in row)
+                chat_y = next(y for y, row in enumerate(side_rows) if "Talk To Companion" in row)
                 assert set(side_rows[chat_y - 1].strip()) == {"─"}
-                assert side_rows[chat_y - 2].strip().endswith("failed")
+                assert side_rows[chat_y - 2].strip().endswith("× Failed")
                 assert side_rows[chat_y + 1].strip() == "Watching current session..."
                 editor = next(pos for window, pos in screen.visible_windows_to_write_positions.items()
                               if window.content is app.lain_editor)
@@ -244,7 +251,7 @@ def test_mouse_drag_copies_lain_chat_and_preserves_scroll_and_input_focus(monkey
             first_y, first_cells = find_line("玲音 alpha line")
             last_y, last_cells = find_line("下一行 beta")
             assert first_y < last_y
-            _, talk_cells = find_line("Talk TO Lain")
+            _, talk_cells = find_line("Talk To Companion")
             talk_start = next(x for x in range(side_x, 180) if talk_cells[x].char == "T")
             _, user_cells = find_line("你 · ")
             user_start = next(x for x in range(side_x, 180) if user_cells[x].char == "你")
@@ -298,44 +305,91 @@ def test_mouse_drag_copies_lain_chat_and_preserves_scroll_and_input_focus(monkey
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("behavior", STATES)
-def test_each_supplied_gif_animates_inside_a_fixed_viewport(behavior):
-    assert json.loads((ASSETS / "manifest.json").read_text())["states"][behavior]["file"] == f"lain_{behavior}.gif"
-    rendered = []
-    for fragments, delay in frames(behavior, 64, 16):
-        assert delay > 0
-        text = "".join(s for _, s in fragments)
-        assert [len(row) for row in text.splitlines()] == [64] * 16
-        assert all(color == ACCENT for color, _ in fragments)
-        assert all(c in " \n" or 0x2801 <= ord(c) <= 0x28ff for c in text)
-        assert all(row[:6].isspace() for row in text.splitlines())
-        rendered.append(text)
-    assert len(set(rendered)) > 1
-    assert len({tuple(text.splitlines()[-5:]) for text in rendered}) > 1
-    # Each clip loops on its own first/last frame. Non-idle sprites use a
-    # 418x418 canvas and do not share idle's 400x412 neutral frame.
-    assert rendered[0] == rendered[-1]
+@pytest.mark.parametrize("name", ("lain", "aoi"))
+def test_pixel_icons_render_truecolor_half_blocks_without_braille(name):
+    rows = render_pixel_icon(name, bg="#16111e")
+    assert len(rows) == ICON_HEIGHT
+    for row in rows:
+        text = "".join(ch for _, ch in row)
+        assert len(text) == ICON_WIDTH
+        assert all(ch in (" ", "▀", "▄") for ch in text)
+        assert all(not (0x2800 <= ord(ch) <= 0x28FF) for ch in text)
+    # Corners are transparent and inherit the active theme background.
+    assert "bg:#16111e" in rows[0][0][0]
+    assert set(PIXEL_ICONS) == {"lain", "aoi"}
 
 
-@pytest.mark.parametrize(
-    ("source_size", "expected"),
-    [((60, 20), (24, 4)), ((20, 40), (12, 12)), ((400, 412), (23, 12))],
-)
-def test_animation_fits_source_aspect_and_centers_it(tmp_path, monkeypatch, source_size, expected):
-    from PIL import Image
+def test_local_shows_lain_and_ssh_switches_panel_to_muko_aoi(tmp_path):
+    from prompt_toolkit.buffer import Buffer
+    from prompt_toolkit.layout import Window
+    from prompt_toolkit.layout.controls import BufferControl
 
-    Image.new("RGB", source_size, "white").save(tmp_path / "lain_idle.gif")
-    monkeypatch.setattr("agent.companion.animation.ASSETS", tmp_path)
-    width, height = 24, 12
-    fragments, _ = next(frames("idle", width, height))
-    cols, rows = expected
-    left = (width - cols) // 2
-    top = (height - rows) // 2
-    content = (" " * left + "⣿" * cols).ljust(width)
-    assert fragments[0][1].splitlines() == [
-        " " * width if row < top or row >= top + rows else content
-        for row in range(height)
-    ]
+    from agent.cli.gitinfo import GitSummary
+    from agent.companion.panel import build_panel
+
+    assert icon_for_target(is_ssh=False) == "lain"
+    assert icon_for_target(is_ssh=True) == "aoi"
+
+    c = companion(tmp_path, lambda: "session")
+    assert c.active_icon_name() == "lain"
+    assert c.persona_name() == "玲音"
+
+    c.telemetry_target = "ssh:gpu-a100"
+    assert c.active_icon_name() == "aoi"
+    assert c.persona_name() == "Muko Aoi"
+    c.log("显存负载正常。", speaker="Lain")
+
+    class _Chart:
+        def draw(self, w, h):
+            return [[("", "Tool Health")]]
+
+    panel = build_panel(
+        c,
+        lambda: GitSummary(branch="main", available=True),
+        _Chart(),
+        Window(BufferControl(Buffer()), height=1),
+        footer_rows=2,
+    )
+    content = panel.children[1]
+    header_ui = content.children[0].content.create_content(46, 2)
+    header_text = "\n".join("".join(t for _, t in header_ui.get_line(i)) for i in range(header_ui.line_count))
+    assert "Muko Aoi" in header_text
+    assert "Lain" not in header_text
+
+    banner_ui = content.children[2].content.create_content(46, 12)
+    banner_text = "\n".join("".join(t for _, t in banner_ui.get_line(i)) for i in range(banner_ui.line_count))
+    assert "AOI // STANDBY" in banner_text
+    assert "Lain" not in banner_text and "NAVI" not in banner_text
+
+    chat_hdr_ui = content.children[12].content.create_content(46, 1)
+    assert "".join(t for _, t in chat_hdr_ui.get_line(0)) == "Talk To Companion"
+
+    chat_lines = panel.chat_rows.visible_lines(46, 6)
+    chat_text = "\n".join("".join(t for _, t in line) for line in chat_lines)
+    assert "Muko Aoi" in chat_text
+    assert "玲音" not in chat_text and "Lain" not in chat_text
+
+
+def test_cli_detects_truecolor_on_wsl_and_modern_terminals(monkeypatch):
+    from prompt_toolkit.output.color_depth import ColorDepth
+
+    for key in ("NO_COLOR", "PROMPT_TOOLKIT_COLOR_DEPTH", "COLORTERM", "WT_SESSION", "WSL_DISTRO_NAME", "TERM_PROGRAM", "TERM"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TERM", "xterm-256color")
+    assert CliApplication._detect_color_depth(None) is None
+
+    monkeypatch.setenv("WSL_DISTRO_NAME", "Ubuntu")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_24_BIT
+
+    monkeypatch.delenv("WSL_DISTRO_NAME")
+    monkeypatch.setenv("COLORTERM", "truecolor")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_24_BIT
+
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert CliApplication._detect_color_depth(None) is ColorDepth.DEPTH_1_BIT
+
+    monkeypatch.delenv("NO_COLOR")
+    assert CliApplication._detect_color_depth(DummyOutput()) is None
 
 
 def companion(tmp_path, session):
@@ -521,7 +575,7 @@ def test_chat_rows_render_markdown_like_main_transcript(tmp_path):
 
 def test_status_rows_render_as_muted_logs(tmp_path):
     from agent.companion.panel import ChatRows
-    from agent.companion.theme import MUTED
+    from agent.companion.config import MUTED
 
     c = companion(tmp_path, lambda: "session")
     c.log("服务已启动：demo（PID 1）", "Status")
@@ -547,94 +601,207 @@ def test_status_rows_render_as_muted_logs(tmp_path):
     )
 
 
-def test_broken_clip_is_local_and_other_behavior_recovers(tmp_path, monkeypatch):
-    from agent.companion.config import CompanionConfig
+def test_behavior_updates_immediately_and_temporary_states_expire(tmp_path):
+    c = companion(tmp_path, lambda: "session")
+    assert c.behavior == "idle"
+    c.event(RunEvent("run_started"), "model")
+    assert c.behavior == "focused"
+    c.event(RunEvent("tool_started", name="read", tool_call_id="a"), "model")
+    assert c.behavior == "observing"
+    c.event(RunEvent("run_completed"), "model")
+    assert c.behavior == "relieved"
+    assert c.until > 0
+    c.until = 1.0  # force expired monotonic deadline
+    assert c._advance_behavior() is True
+    assert c.behavior == "idle"
+    assert c.until == 0
+
+
+def _write_fake_proc(
+    proc_root: Path,
+    pid: int,
+    *,
+    ppid: int,
+    comm: str,
+    cmdline: str,
+    started: str = "100",
+    utime: int = 0,
+    stime: int = 0,
+    rss_pages: int = 1000,
+    env: bytes = b"",
+    io_read: int | None = None,
+    io_write: int | None = None,
+) -> Path:
+    pdir = proc_root / str(pid)
+    pdir.mkdir(parents=True, exist_ok=True)
+    # Build valid /proc/<pid>/stat with 22 fields after ")":
+    # [0]=state, [1]=ppid, ..., [11]=utime, [12]=stime, ..., [19]=starttime, ..., [21]=rss
+    fields = ["S", str(ppid)] + ["0"] * 9 + [str(utime), str(stime)] + ["0"] * 6 + [started, "0", str(rss_pages)]
+    (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields) + "\n")
+    (pdir / "comm").write_text(comm + "\n")
+    (pdir / "cmdline").write_bytes(cmdline.replace(" ", "\0").encode() + b"\0")
+    (pdir / "environ").write_bytes(env)
+    (pdir / "status").write_text(f"Name:\t{comm}\nNSpid:\t{pid}\n")
+    (pdir / "fd").mkdir(exist_ok=True)
+    if io_read is not None or io_write is not None:
+        (pdir / "io").write_text(f"read_bytes: {io_read or 0}\nwrite_bytes: {io_write or 0}\n")
+    return pdir
+
+
+def test_service_monitor_aggregates_process_tree_and_four_dim_metrics(tmp_path):
+    from agent.execution.service_observation import OWNER, OWNER_VARIABLE
+
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    # 64 GiB MemTotal
+    (proc / "meminfo").write_text(f"MemTotal:       {64 * 1024 * 1024} kB\n")
+    owner_env = f"{OWNER_VARIABLE}={OWNER}:cmd-llm\0".encode()
+    clock_now = [100.0]
+    gpu = _GpuSnapshot(
+        vram_by_pid={
+            2001: (10 * 1024**3, {"GPU-0"}),
+            2002: (8 * 1024**3, {"GPU-0"}),
+        },
+        sm_by_pid={2001: 88, 2002: 94},
+        gpu_totals={"GPU-0": 24 * 1024**3},
+    )
+
+    # Master + 2 workers forming 1 process tree.
+    _write_fake_proc(proc, 2000, ppid=1, comm="python3", cmdline="python3 -m vllm.api", started="50",
+                     utime=100, stime=20, rss_pages=262144, env=owner_env, io_read=1024**3, io_write=1024**2)
+    _write_fake_proc(proc, 2001, ppid=2000, comm="python3", cmdline="python3 -m vllm.worker", started="51",
+                     utime=200, stime=50, rss_pages=524288, env=owner_env, io_read=2 * 1024**3, io_write=2 * 1024**2)
+    _write_fake_proc(proc, 2002, ppid=2000, comm="python3", cmdline="python3 -m vllm.worker", started="52",
+                     utime=200, stime=50, rss_pages=524288, env=owner_env, io_read=2 * 1024**3, io_write=2 * 1024**2)
+
+    # External non-CLI service (master + child) watched via /watch ollama.
+    _write_fake_proc(proc, 3000, ppid=1, comm="ollama", cmdline="/usr/bin/ollama serve", started="60",
+                     utime=50, stime=10, rss_pages=131072, env=b"", io_read=500 * 1024**2, io_write=1024**2)
+    _write_fake_proc(proc, 3001, ppid=3000, comm="ollama", cmdline="/usr/bin/ollama runner", started="61",
+                     utime=100, stime=10, rss_pages=262144, env=b"", io_read=100 * 1024**2, io_write=0)
+
+    mon = ServiceMonitor(proc, gpu_sampler=lambda: gpu, clock=lambda: clock_now[0])
+    first = mon.sample(watches=("ollama",))
+    assert len(first) == 2
+    vllm0 = next(r for r in first if not r.external)
+    ext0 = next(r for r in first if r.external)
+    assert vllm0.proc_count == 3
+    assert vllm0.name == "vllm.api"
+    assert vllm0.cpu_pct is None  # first sample has no delta yet
+    assert vllm0.vram_bytes == 18 * 1024**3
+    assert vllm0.vram_total_bytes == 24 * 1024**3
+    assert vllm0.gpu_pct == 94
+    assert ext0.proc_count == 2
+    assert ext0.name == "ollama"
+
+    # Advance clock by 2.0s and bump CPU ticks + Disk I/O.
+    clock_now[0] = 102.0
+    clk = int(os.sysconf("SC_CLK_TCK")) or 100
+    _write_fake_proc(proc, 2000, ppid=1, comm="python3", cmdline="python3 -m vllm.api", started="50",
+                     utime=100 + clk, stime=20, rss_pages=262144, env=owner_env,
+                     io_read=1024**3 + 200 * 1024**2, io_write=1024**2 + 2 * 1024**2)
+    _write_fake_proc(proc, 2001, ppid=2000, comm="python3", cmdline="python3 -m vllm.worker", started="51",
+                     utime=200 + 2 * clk, stime=50, rss_pages=524288, env=owner_env,
+                     io_read=2 * 1024**3 + 400 * 1024**2, io_write=2 * 1024**2)
+    _write_fake_proc(proc, 2002, ppid=2000, comm="python3", cmdline="python3 -m vllm.worker", started="52",
+                     utime=200 + clk, stime=50, rss_pages=524288, env=owner_env,
+                     io_read=2 * 1024**3, io_write=2 * 1024**2)
+
+    second = mon.sample(watches=("ollama",))
+    vllm1 = next(r for r in second if not r.external)
+    # 4 * clk ticks across 2.0s = 200% CPU (2 cores active across tree).
+    assert vllm1.cpu_pct == pytest.approx(200.0, abs=1.0)
+    assert vllm1.io_read_bps == pytest.approx(300 * 1024**2, rel=0.02)
+    assert vllm1.io_write_bps == pytest.approx(1024**2, rel=0.02)
+    assert vllm1.io_read_total == 5 * 1024**3 + 600 * 1024**2
+    assert vllm1.ram_bytes == (262144 + 524288 + 524288) * (int(os.sysconf("SC_PAGE_SIZE")) or 4096)
+    assert vllm1.ram_pct is not None and vllm1.ram_pct > 0
+
+
+def test_service_rows_click_expand_cap_two_and_sparkline(tmp_path):
+    from prompt_toolkit.data_structures import Point
+    from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
+
+    from agent.companion.panel import ServiceRows
 
     c = companion(tmp_path, lambda: "session")
-    custom_idle = tmp_path / "custom-idle.gif"
-    c.config = CompanionConfig(gifs={"idle": custom_idle})
+    s1 = Service(101, "1", 101, "vllm", False, (8000,), proc_count=5, cpu_pct=42.0,
+                 ram_bytes=4 * 1024**3, ram_pct=6.2, gpu_pct=92, vram_bytes=18 * 1024**3,
+                 vram_total_bytes=24 * 1024**3, io_read_bps=50 * 1024**2, io_write_bps=0.0,
+                 io_read_total=14 * 1024**3, io_write_total=12 * 1024**2)
+    s2 = Service(102, "2", 102, "redis", False, (6379,), cpu_pct=3.0, ram_bytes=128 * 1024**2,
+                 ram_pct=0.2, io_read_bps=0.0, io_write_bps=1024.0, io_read_total=0, io_write_total=4096)
+    s3 = Service(103, "3", 103, "ollama", False, (11434,), external=True, cpu_pct=15.0,
+                 ram_bytes=2 * 1024**3, ram_pct=3.1)
+    c.services = (s1, s2, s3)
+    c._record_service_history(c.services)
+    c._record_service_history(c.services)
 
-    def clips(state, width, height, *, path=None):
-        if state == "idle":
-            assert path == custom_idle
-            raise ValueError("corrupt GIF")
-        assert path is None
-        yield [("", "frame")], .12
+    rows_ctrl = ServiceRows(c)
+    # Compact by default: 1 header + 3 compact rows = 4 lines.
+    assert rows_ctrl.desired_height() == 4
+    compact_lines = rows_ctrl.draw(44, 12)
+    assert len(compact_lines) == 4
+    assert "▸ " in "".join(t for _, t in compact_lines[1])
 
-    monkeypatch.setattr("agent.companion.controller._frames", clips)
+    # Click row 1 (s1) -> expands to 4-line card with CPU / GPU / RAM / I/O + sparkline.
+    rows_ctrl.mouse_handler(MouseEvent(Point(2, 1), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset()))
+    assert c.expanded_service_keys() == (s1.key,)
+    assert rows_ctrl.desired_height() == 1 + 4 + 1 + 1
+    expanded = rows_ctrl.draw(44, 12)
+    card_text = "\n".join("".join(t for _, t in line) for line in expanded[1:5])
+    assert "[PIN]" in card_text
+    assert "CPU" in card_text and "RAM" in card_text
+    assert "GPU" in card_text and "VRM" in card_text and "18.0G/24.0G" in card_text
+    assert "I/O" in card_text and "14.0G/12M" in card_text
+
+    # Expand s2 and s3 -> cap at 2 (FIFO evicts s1).
+    c.toggle_expand(s2.key)
+    assert c.expanded_service_keys() == (s1.key, s2.key)
+    c.toggle_expand(s3.key)
+    assert c.expanded_service_keys() == (s2.key, s3.key)
+
+    # Click expanded card row to collapse s2.
+    rows_ctrl.draw(44, 12)
+    rows_ctrl.mouse_handler(MouseEvent(Point(2, 2), MouseEventType.MOUSE_UP, MouseButton.LEFT, frozenset()))
+    assert c.expanded_service_keys() == (s3.key,)
+
+    # Helpers smoke check.
+    assert format_bytes(18 * 1024**3) == "18.0G"
+    assert format_rate(1.5 * 1024**3) == "1.5G/s"
+    assert len(sparkline([10, 50, 100], 6)) == 6
+
+
+def test_watch_slash_command_and_lain_has_no_icon_switch(tmp_path):
+    from prompt_toolkit.document import Document
 
     async def run():
-        task = asyncio.create_task(c.animate())
-        try:
-            async with asyncio.timeout(5):
-                while not c.frame:
-                    await asyncio.sleep(.02)
-                assert c.frame[0][1] == "Animation unavailable"
-                c.event(RunEvent("run_started"), "model")
-                while c.frame != [("", "frame")]:
-                    await asyncio.sleep(.02)
-        finally:
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        runner = AgentRunner(model=scripted_model([]), backend=StateBackend())
+        with create_pipe_input() as pipe:
+            app = CliApplication(runner, input=pipe, output=DummyOutput())
+            s1 = Service(777, "1", 777, "vllm-server", False, (8000,), cpu_pct=25.0, ram_bytes=512 * 1024**2)
+            app.companion.services = (s1,)
 
-    asyncio.run(run())
+            # /watch <name> pins active service; /watch <external> adds external watch rule.
+            await app.command_by_name["watch"].handler(app, "vllm")
+            assert app.companion.expanded_service_keys() == (s1.key,)
+            await app.command_by_name["watch"].handler(app, "ollama")
+            assert "ollama" in app.companion.watches
+            await app.command_by_name["watch"].handler(app, "list")
+            assert any("vllm-server" in b.content and "ollama" in b.content for b in app.state.blocks)
+            await app.command_by_name["watch"].handler(app, "off ollama")
+            assert "ollama" not in app.companion.watches
+            await app.command_by_name["watch"].handler(app, "off")
+            assert not app.companion.pinned_keys and not app.companion.watches
 
-
-def test_companion_finishes_each_animation_before_playing_queued_states(tmp_path, monkeypatch):
-    c = companion(tmp_path, lambda: "session")
-    decoding_focused = Event()
-    allow_focused = Event()
-
-    def clips(state, width, height, *, path=None):
-        if state == "focused":
-            decoding_focused.set()
-            assert allow_focused.wait(2)
-        for frame in (1, 2):
-            yield [(ACCENT, f"{state}:{frame}")], .04
-
-    monkeypatch.setattr("agent.companion.controller._frames", clips)
-
-    async def run():
-        displayed = []
-        first_frame = asyncio.Event()
-        finished = asyncio.Event()
-
-        def invalidate():
-            if not c.frame:
-                return
-            frame = c.frame[0][1]
-            if not displayed or displayed[-1] != frame:
-                displayed.append(frame)
-            first_frame.set()
-            if frame == "relieved:1":
-                finished.set()
-
-        c.invalidate = invalidate
-        task = asyncio.create_task(c.animate())
-        try:
-            async with asyncio.timeout(3):
-                await first_frame.wait()
-                c.event(RunEvent("run_started"), "model")
-                c.event(RunEvent("tool_started", name="read", tool_call_id="a"), "model")
-                c.event(RunEvent("tool_started", name="edit", tool_call_id="b"), "model")
-                c.event(RunEvent("run_completed"), "model")
-                assert c.behavior == "idle"
-                while not decoding_focused.is_set():
-                    await asyncio.sleep(.01)
-                assert c.frame == [(ACCENT, "idle:2")]
-                allow_focused.set()
-                await finished.wait()
-            assert displayed == [
-                "idle:1", "idle:2",
-                "focused:1", "focused:2",
-                "observing:1", "observing:2",
-                "relieved:1",
-            ]
-            assert not c.behavior_queue
-        finally:
-            allow_focused.set()
-            task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            # Tab completion exposes /watch subcommands; /lain only exposes stats (no icon switch).
+            app.slash_completer.subcommand_command = "watch"
+            watch_comps = [item.text for item in app.slash_completer.get_completions(Document("/watch "), None)]
+            assert "list" in watch_comps and "off" in watch_comps and "vllm-server" in watch_comps
+            app.slash_completer.subcommand_command = "lain"
+            lain_comps = [item.text for item in app.slash_completer.get_completions(Document("/lain "), None)]
+            assert lain_comps == ["stats"]
+        runner.close()
 
     asyncio.run(run())
 
@@ -797,7 +964,9 @@ def test_missing_key_keeps_local_evidence_and_chart(tmp_path, monkeypatch):
         assert await c.worker_session() == "no key"
         c.event(RunEvent("tool_started", name="read", tool_call_id="id"),"fixed model")
         c.event(RunEvent("tool_completed", tool_call_id="id", is_error=True),"fixed model")
-        assert "1 call · 0 success · 1 failed" in str(ActivityHeatmap(c).draw(46, 9))
+        rendered = str(ActivityHeatmap(c).draw(46, 9))
+        assert "1 call · 0% success" in rendered
+        assert "0 success · 1 failed" not in rendered
         assert c.request_version == 0
         await c.finish()
     asyncio.run(run())

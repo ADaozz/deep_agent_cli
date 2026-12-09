@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+from collections import OrderedDict
+from collections.abc import Callable
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -11,6 +14,8 @@ import tempfile
 import threading
 from typing import Any, Iterable, Iterator
 from uuid import uuid4
+
+from agent.core.io_atomic import atomic_write_bytes
 
 from agent.sessions.images import (
     MAX_IMAGE_BYTES,
@@ -46,6 +51,7 @@ class AttachmentStore:
         self._lock_path = self.root / ".workspace.lock"
         self._runtime_lock: Any | None = None
         self._mutex = threading.RLock()
+        self._b64_cache: OrderedDict[str, tuple[tuple[int, int, int], str, str]] = OrderedDict()
 
     @classmethod
     def beside_database(cls, database: Path) -> "AttachmentStore":
@@ -77,19 +83,7 @@ class AttachmentStore:
         target = self._path_for_key(storage_key)
         with self._mutex:
             if not target.exists():
-                fd, temp_name = tempfile.mkstemp(prefix=".upload-", dir=self.root)
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(attachment.data)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.chmod(temp_name, 0o600)
-                    os.replace(temp_name, target)
-                finally:
-                    try:
-                        os.unlink(temp_name)
-                    except FileNotFoundError:
-                        pass
+                atomic_write_bytes(target, attachment.data, mode=0o600)
         return ImageAttachmentRef(
             id=f"img_{uuid4().hex}",
             filename=Path(attachment.filename).name or f"image.{_MIME_TO_EXTENSION[detected]}",
@@ -111,17 +105,53 @@ class AttachmentStore:
             raise ValueError(f"Attachment checksum mismatch: {ref.filename}")
         return attachment
 
+    def read_base64(self, ref: ImageAttachmentRef) -> tuple[str, str]:
+        """Read and base64-encode an attachment with stat-validated LRU caching."""
+        path = self._path_for_key(ref.storage_key)
+        try:
+            st = path.stat()
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Attachment is missing: {ref.filename} ({ref.storage_key})") from exc
+        with self._mutex:
+            cached = self._b64_cache.get(ref.storage_key)
+            if cached is not None and cached[0] == sig and cached[2] == ref.mime_type and st.st_size == ref.size:
+                self._b64_cache.move_to_end(ref.storage_key)
+                return cached[1], cached[2]
+        attachment = self.read(ref)
+        encoded = base64.b64encode(attachment.data).decode("ascii")
+        with self._mutex:
+            self._b64_cache[ref.storage_key] = (sig, encoded, attachment.mime_type)
+            self._b64_cache.move_to_end(ref.storage_key)
+            while len(self._b64_cache) > 16:
+                self._b64_cache.popitem(last=False)
+        return encoded, attachment.mime_type
+
     def cleanup(
         self,
-        live_storage_keys: set[str],
+        live_storage_keys: set[str] | Callable[[], set[str]],
         *,
         protected_storage_keys: Iterable[str] = (),
         release_runtime_lease: bool = False,
     ) -> AttachmentCleanupResult:
-        """Delete unreferenced files while holding the exclusive workspace lock."""
+        """Delete unreferenced files atomically while holding the exclusive workspace lock.
+
+        Accepts a callable provider so ``live_storage_keys`` is computed ONLY after
+        verifying attachment files exist on disk AND after acquiring the exclusive
+        maintenance lock (preventing both startup full-DB deserialization and TOCTOU loss).
+        """
         protected = set(protected_storage_keys)
-        live = live_storage_keys | protected
         with self._mutex:
+            # Fast-path O(1) short-circuit when no attachment files exist on disk.
+            try:
+                has_any = any(
+                    entry.is_file() and _STORAGE_KEY.fullmatch(entry.name)
+                    for entry in os.scandir(self.root)
+                )
+            except FileNotFoundError:
+                has_any = False
+            if not has_any and callable(live_storage_keys):
+                return AttachmentCleanupResult(0, 0, 0, 0)
             had_runtime = release_runtime_lease and self._runtime_lock is not None
             if had_runtime:
                 self.close()
@@ -130,6 +160,10 @@ class AttachmentStore:
                     if not locked:
                         return AttachmentCleanupResult(0, 0, 0, 0, skipped_busy=True)
                     files = [path for path in self.root.iterdir() if path.is_file() and _STORAGE_KEY.fullmatch(path.name)]
+                    if not files:
+                        return AttachmentCleanupResult(0, 0, 0, 0)
+                    resolved_live = live_storage_keys() if callable(live_storage_keys) else live_storage_keys
+                    live = resolved_live | protected
                     deleted = 0
                     freed = 0
                     kept = 0
@@ -137,10 +171,13 @@ class AttachmentStore:
                         if path.name in live:
                             kept += 1
                             continue
-                        size = path.stat().st_size
-                        path.unlink()
-                        deleted += 1
-                        freed += size
+                        try:
+                            size = path.stat().st_size
+                            path.unlink()
+                            deleted += 1
+                            freed += size
+                        except FileNotFoundError:
+                            continue
                     return AttachmentCleanupResult(len(files), kept, deleted, freed)
             finally:
                 if had_runtime:

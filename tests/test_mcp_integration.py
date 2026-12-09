@@ -494,8 +494,8 @@ def test_official_graph_astream_calls_mcp_after_host_approval(tmp_path, http_mcp
     from langchain.agents.middleware import HumanInTheLoopMiddleware
     from langchain_core.messages import HumanMessage
     from langgraph.types import Command
-    from agent.mcp.middleware import MCPMiddleware
-    from agent.mcp.names import host_interrupt_on
+    from agent.mcp.manager import MCPMiddleware
+    from agent.mcp.contracts import host_interrupt_on
 
     manager = MCPManager(tmp_path / "mcp.json", connect_timeout=5)
     try:
@@ -536,7 +536,7 @@ def test_official_graph_astream_calls_mcp_after_host_approval(tmp_path, http_mcp
 
 
 def test_checkpoint_pending_alias_survives_manager_restart(tmp_path):
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
     from tests.mcp_fixture import build_compat_server
 
     fixture = HttpFixture(server_factory=build_compat_server)

@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from agent.sessions.contracts import SessionInfo
+from agent.sessions.contracts import SessionInfo, SessionRepository
 from agent.sessions.snapshots import SessionSnapshot
-from agent.sessions.ports import SessionRepository
 from agent.sessions.transcript import messages_to_transcript, settle_restored_tools
 from agent.runtime.contracts import InterruptKind
 from agent.runtime.events import classify_interrupt
@@ -26,6 +25,23 @@ def read_snapshot(
     )
 
 
+def _slice_tail_preserving_turns(messages: list[Any], max_messages: int) -> list[Any]:
+    """Slice at most the trailing window while keeping complete Turn / ToolCall pairs."""
+    if max_messages <= 0 or len(messages) <= max_messages:
+        return messages
+    start = len(messages) - max_messages
+    # Prefer advancing to a HumanMessage boundary inside the window so we never
+    # sever an AIMessage/ToolMessage or execute/write_stdin pair.
+    for idx in range(start, len(messages)):
+        if getattr(messages[idx], "type", None) == "human":
+            return messages[idx:]
+    # Single huge turn longer than max_messages: walk back past orphaned ToolMessages
+    # to include the invoking AIMessage so tool cards remain matched.
+    while start > 0 and getattr(messages[start], "type", None) == "tool":
+        start -= 1
+    return messages[start:]
+
+
 def read_transcript(
     graph, thread_id, *, repository=None, max_messages=None, include_thinking=True,
 ):
@@ -39,7 +55,7 @@ def read_transcript(
     interrupt = classify_interrupt(interrupts, graph, config, state=state) if interrupts else None
     truncated = max_messages is not None and len(messages) > max_messages
     if truncated:
-        messages = messages[-max_messages:]
+        messages = _slice_tail_preserving_turns(messages, max_messages)
     transcript = messages_to_transcript(
         messages, include_thinking=include_thinking,
         turn_timings=repository.turn_timings(thread_id) if repository is not None else None,
@@ -53,3 +69,49 @@ def read_transcript(
         waiting_human=interrupt is not None and interrupt.kind is InterruptKind.WAITING_HUMAN,
     )
     return transcript, interrupt, truncated
+
+
+def read_readonly_transcript(
+    db_path: Any,
+    serde: Any,
+    graph: Any,
+    thread_id: str,
+    *,
+    budget: Any = None,
+    max_messages: int = 400,
+    include_thinking: bool = False,
+) -> tuple[list[Any], bool]:
+    """Read a session transcript via a private read-only SQLite connection without locking the live saver."""
+    import sqlite3
+    from pathlib import Path
+    from langgraph.checkpoint.sqlite import SqliteSaver
+
+    if budget is not None:
+        budget.check()
+    path = Path(db_path)
+    if not path.is_file():
+        return [], False
+    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25)
+    try:
+        if budget is not None:
+            conn.set_progress_handler(budget.expired, 1000)
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(writes)")}
+        if not columns:
+            return [], False
+        saver = SqliteSaver(conn, serde=serde)
+        saver.is_setup = True
+        saver._has_task_path = "task_path" in columns
+        blocks, _, truncated = read_transcript(
+            graph.copy({"checkpointer": saver}),
+            thread_id,
+            max_messages=max_messages,
+            include_thinking=include_thinking,
+        )
+        return blocks, truncated
+    except sqlite3.Error:
+        if budget is not None:
+            budget.check()
+        raise
+    finally:
+        conn.close()

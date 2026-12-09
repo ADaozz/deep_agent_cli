@@ -63,7 +63,7 @@ def test_begin_switch_to_busy_target_detaches(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match="owns no session"):
         waiter.invoke("blocked")
     with pytest.raises(RuntimeError, match="owns no session"):
-        waiter.set_permission_mode("ask")
+        waiter.request_permission_change("ask")
     # The old thread is free for another window to take.
     assert store.try_acquire_session(old_thread) is not None
     holder.close()
@@ -409,7 +409,7 @@ def test_switch_restore_failure_rolls_back_model_and_keeps_old_session(
     def broken_apply(plan: object, **kwargs: object) -> None:
         raise RuntimeError("rebuild failed")
 
-    monkeypatch.setattr(waiter, "_apply_restore_plan", broken_apply)
+    monkeypatch.setattr("agent.runtime.reconciler.apply_restore_plan", lambda _runner, plan, **kw: broken_apply(plan, **kw))
     with pytest.raises(RuntimeError, match="rebuild failed"):
         waiter.begin_session_switch(target)
 

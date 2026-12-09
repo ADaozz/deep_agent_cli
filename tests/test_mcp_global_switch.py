@@ -14,14 +14,14 @@ from types import SimpleNamespace
 from langchain_core.messages import AIMessage, ToolMessage
 from deepagents.backends import StateBackend
 
-from agent.cli.mcp_controller import MCPController
+from agent.cli.mcp_ui import MCPController
 from agent.cli.mcp_ui import handle_mcp_command
 from agent.cli.state import CliState
 from agent.mcp.adapter import LoadedServer
 from agent.mcp.config import atomic_write_text
 from agent.mcp.manager import MCPManager
 from agent.mcp.contracts import MCPResult, ServerStatus
-from agent.mcp.middleware import MCP_HOST_PROMPT
+from agent.mcp.manager import MCP_HOST_PROMPT
 from agent.runtime.permissions import PermissionMode
 from agent.runtime.runner import AgentRunner
 from agent.runtime.contracts import InterruptKind
@@ -659,7 +659,7 @@ def test_disable_cancels_oauth_wait_and_enable_starts_a_new_attempt(tmp_path: Pa
     from fastmcp.server.auth.auth import ClientRegistrationOptions
     from fastmcp.server.auth.providers.in_memory import InMemoryOAuthProvider
 
-    from agent.mcp.oauth import ManagedOAuth
+    from agent.mcp.adapter import ManagedOAuth
 
     started, cancelled = threading.Event(), threading.Event()
     opened: list[str] = []

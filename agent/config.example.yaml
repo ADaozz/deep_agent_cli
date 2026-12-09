@@ -12,6 +12,10 @@
 # 修改后重启生效；不会开启 execute 的沙箱网络权限。
 trust_env: false
 
+# inherit（默认）沿用 trust_env。auto 让模型 API 和 HTTP MCP 按端点在直连和环境代理间切换。
+# auto 可在 trust_env: false 时使用代理，仍遵守 NO_PROXY；CA 设置继续由 trust_env 控制。
+http_proxy_mode: inherit
+
 agent:
   # 长期用户指令，追加在内置身份说明之后。
   # instructions: |
@@ -58,23 +62,15 @@ ui:
   # 简略列表显示的条目数，按条目计数，不按屏幕换行计数。
   explore_preview_items: 5
   explore_failure_items: 3
-  create_preview_items: 5
   # 编辑器和菜单的最大行数；实际高度可能因终端尺寸而缩小。
   editor_max_lines: 5
   completion_menu_lines: 8
 
-# 首次启动会在配置目录下创建这些可编辑的 Lain 文件。
+# 首次启动会在配置目录下创建这些可编辑的 Lain 提示词文件。
 # 路径相对于本配置文件，也可填写绝对路径。null 使用内置文件。
 companion:
   persona_prompt: companion/prompts/persona.md
   chat_prompt: companion/prompts/chat.md
-  gifs:
-    idle: companion/gifs/lain_idle.gif
-    observing: companion/gifs/lain_observing.gif
-    curious: companion/gifs/lain_curious.gif
-    focused: companion/gifs/lain_focused.gif
-    concerned: companion/gifs/lain_concerned.gif
-    relieved: companion/gifs/lain_relieved.gif
 
 llm:
   default: deepseek/deepseek-flash
@@ -117,6 +113,21 @@ llm:
     #       input: [text, image]
     #       context_window: 262144
     #
+    # --- OpenCode Go：OpenAI 兼容端点 ---
+    # https://opencode.ai/docs/console/go/#where-can-i-use-it
+    # Go 要求客户端发送自己的 User-Agent，并为每段对话提供稳定的 x-opencode-session。
+    # headers 是通用能力，不是 OpenCode 专用 Provider；模型 ID 和可用协议请按官方列表调整。
+    # opencode-go:
+    #   base_url: https://opencode.ai/inference/go/openai/v1
+    #   api_key: ${OPENCODE_API_KEY}
+    #   api: chat_completions
+    #   headers:
+    #     User-Agent: deep-agent/0.4.0
+    #     x-opencode-session: "{session_id}"
+    #   models:
+    #     kimi-k3: {}
+    #     qwen3.8-max: {}
+    #
     # --- DeepSeek 官方：Chat Completions API ---
     # https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/
     deepseek:
@@ -143,6 +154,8 @@ llm:
     # reasoning_efforts 列表不要包含 default；命令行始终提供该选项。
     # 子智能体的 subagents.reasoning_effort 可单独填写 default。
     # Responses 使用 reasoning.effort 参数；Chat Completions 使用 reasoning_effort 参数。
+    # headers 同样可在来源级或模型级声明；模型级写了就整表替换，null 或 {} 清除继承。
+    # 值中的 {session_id} 会替换为当前会话 ID（Root 用 thread_id，SubAgent 用自己的 run_id）。
 
 
 sandbox:

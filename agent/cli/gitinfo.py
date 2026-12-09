@@ -7,65 +7,41 @@ background and the UI only ever reads the last known summary.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 import os
 import subprocess
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
+
+from agent.core.repo_search import GitSummary, parse_git_status as parse_status
 
 
 REFRESH_SECONDS = 5.0
 TIMEOUT_SECONDS = 10.0
 
-_NO_BRANCH_PREFIX = "No commits yet on "
-
-
-@dataclass(frozen=True)
-class GitSummary:
-    """Branch name plus changed tracked-path count; empty when this is not a repository."""
-
-    branch: str = ""
-    changed: int = 0
-    available: bool = False
-    error: str = ""
-
-    def label(self) -> str:
-        if self.error:
-            detail = f"{self.branch} · {self.error}" if self.available else self.error
-            return f"⎇ {detail}"
-        if not self.available:
-            return ""
-        state = f"{self.changed} changed" if self.changed else "clean"
-        return f"⎇ {self.branch} · {state}"
-
-
-def parse_status(output: str) -> GitSummary:
-    """Parse `git status --porcelain --branch` output."""
-    lines = output.splitlines()
-    branch = ""
-    if lines and lines[0].startswith("## "):
-        head = lines[0][3:].strip()
-        lines = lines[1:]
-        if head.startswith(_NO_BRANCH_PREFIX):
-            branch = head.removeprefix(_NO_BRANCH_PREFIX).strip()
-        elif "no branch" in head or head.startswith("HEAD"):
-            branch = "detached"
-        else:
-            branch = head.split("...", 1)[0].strip()
-    return GitSummary(
-        branch=branch or "unknown",
-        changed=sum(1 for line in lines if line.strip() and not line.startswith("??")),
-        available=True,
-    )
-
 
 class GitProbe:
     """Background `git status` whose last result is safe to read from a render pass."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        remote_provider: Callable[[], GitSummary | None] | None = None,
+    ) -> None:
         self.workspace = workspace
+        self.remote_provider = remote_provider
         self.summary = GitSummary(error="checking git")
 
     async def refresh(self) -> GitSummary:
+        if self.remote_provider is not None:
+            try:
+                remote = await asyncio.to_thread(self.remote_provider)
+            except Exception:  # noqa: BLE001
+                remote = GitSummary(error="git error")
+            if remote is not None:
+                self.summary = remote
+                return self.summary
         process: asyncio.subprocess.Process | None = None
         spawn: asyncio.Task[asyncio.subprocess.Process] | None = None
         try:

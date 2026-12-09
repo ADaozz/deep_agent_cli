@@ -87,7 +87,7 @@ def test_pending_model_switch_unlocks_image_input() -> None:
     )
     assert not runner.supports_input("image")
     assert not runner.supports_next_input("image")
-    runner.switch_model("vision")
+    runner.request_model_change("vision")
     assert not runner.supports_input("image")
     assert runner.supports_next_input("image")
     ref = runner.store_image(_image())

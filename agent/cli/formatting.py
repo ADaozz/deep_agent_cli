@@ -66,7 +66,8 @@ def _fit_footer_parts(left: str, right: str, width: int) -> tuple[str, str, str]
     right_fit = _truncate_cells(right, available)
     remaining = max(0, available - get_cwidth(right_fit) - 1)
     left_fit = _truncate_cells(left, remaining)
-    gap = " " * max(1, available - get_cwidth(left_fit) - get_cwidth(right_fit))
+    gap_min = 1 if left_fit else 0
+    gap = " " * max(gap_min, available - get_cwidth(left_fit) - get_cwidth(right_fit))
     return left_fit, gap, right_fit
 
 
@@ -79,9 +80,15 @@ def _truncate_cells(value: str, width: int) -> str:
         return "…"
     result: list[str] = []
     used = 0
+    budget = width - 1
     for char in value:
-        char_width = get_cwidth(char)
-        if used + char_width > width - 1:
+        char_width = max(0, get_cwidth(char))
+        if char_width == 0:
+            # Keep zero-width combining marks attached to their preceding base character.
+            if result:
+                result.append(char)
+            continue
+        if used + char_width > budget:
             break
         result.append(char)
         used += char_width

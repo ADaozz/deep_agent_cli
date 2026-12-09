@@ -352,7 +352,7 @@ def test_close_during_real_stdio_handshake_reaps_child(tmp_path):
 
 
 def test_remote_aliases_route_independently_and_survive_reconnect_and_restart(tmp_path):
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
     from tests.mcp_fixture import COMPAT_TOOL_NAMES, build_compat_server
 
     fixture = HttpFixture(server_factory=build_compat_server)

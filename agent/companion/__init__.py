@@ -1,3 +1,3 @@
-"""Lain companion presentation and isolated observer."""
+"""Companion presentation and isolated observer."""
 
 STATES = ("idle", "observing", "curious", "focused", "concerned", "relieved")

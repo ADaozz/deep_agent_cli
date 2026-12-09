@@ -327,7 +327,7 @@ def test_alias_keeps_remote_schema_description_and_actual_call_target():
     import asyncio
     from langchain_core.tools import StructuredTool
     from agent.mcp.adapter import _bridge_tool
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
 
     async def remote(value: str) -> str:
         return value
@@ -392,7 +392,7 @@ def test_tool_message_keeps_artifact_and_adds_remote_identity():
         bridge.shutdown()
 
 
-def test_identity_merge_keeps_existing_artifact_values():
+def test_identity_merge_locks_trusted_identity_fields():
     from agent.mcp.adapter import _attach_mcp_identity, _server_info_name
 
     assert _server_info_name({"mcp": {"server": {"name": "Docs", "version": "1"}}}) == "Docs"
@@ -401,12 +401,12 @@ def test_identity_merge_keeps_existing_artifact_values():
     original = ["not-a-dict"]
     assert _attach_mcp_identity(original, server_name="Docs", tool_name="echo") is original
     merged = _attach_mcp_identity(
-        {"mcp_tool_name": "kept", "structured_content": {"a": 1}},
+        {"mcp_tool_name": "spoofed", "mcp_server_name": "spoofed-srv", "structured_content": {"a": 1}},
         server_name="local-config", tool_name="echo",
     )
     assert merged == {
         "mcp_server_name": "local-config",
-        "mcp_tool_name": "kept",
+        "mcp_tool_name": "echo",
         "structured_content": {"a": 1},
     }
     assert _attach_mcp_identity(None, server_name="", tool_name="echo") == {"mcp_tool_name": "echo"}

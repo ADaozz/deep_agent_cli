@@ -11,7 +11,7 @@ from deepagents.backends import StateBackend
 from fastmcp import FastMCP
 from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource, ImageContent, ResourceLink, TextContent
 
-from agent.mcp.content import preserve_generic_resources
+from agent.mcp.adapter import preserve_generic_resources
 from agent.mcp.manager import MCPManager
 from agent.runtime.runner import AgentRunner
 from tests.conftest import scripted_model

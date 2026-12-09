@@ -114,6 +114,8 @@ class InputActionRouter:
 
     def decide_ctrl_d(self, view: InputView) -> InputAction:
         if view.buffer_empty:
+            if view.has_interaction or view.running:
+                return InputAction.NONE
             return InputAction.REQUEST_EXIT
         return InputAction.DELETE_AFTER_CURSOR
 

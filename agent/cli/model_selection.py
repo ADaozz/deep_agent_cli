@@ -1,27 +1,27 @@
-"""CLI model selection workflow."""
+"""CLI model selection workflow built on ModalHost."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from agent.cli.completion import model_display_name
-from agent.cli.interactions import InteractionController
+from agent.cli.modal_host import ModalResult
 from agent.models.profile import ModelProfile
 from agent.runtime.contracts import InterruptKind, RunEvent
 
-
 if TYPE_CHECKING:
-    from agent.runtime.runner import AgentRunner
-    from agent.cli.state import CliState
-    from agent.cli.view_state import DialogState
+    from agent.cli.modal_host import ModalHost
     from agent.cli.run_events_controller import RunEventsController
     from agent.cli.session_controller import SessionController
+    from agent.cli.state import CliState
+    from agent.runtime.runner import AgentRunner
 
 
 class ModelSelection:
     def __init__(
-        self, *,
-        dialogs: DialogState,
+        self,
+        *,
+        dialogs: ModalHost,
         run_events: Callable[[], RunEventsController],
         runner: AgentRunner,
         sessions: Callable[[], SessionController],
@@ -37,7 +37,6 @@ class ModelSelection:
         self.state = state
         self.invalidate = invalidate
 
-
     def _switch_model(self, id_or_prefix: str, *, reasoning_effort: str | None = None) -> ModelProfile:
         profile = self.runner.request_model_change(id_or_prefix, reasoning_effort=reasoning_effort)
         interrupt = self.runner.current_interrupt()
@@ -50,48 +49,52 @@ class ModelSelection:
             if any(event.type == "runtime_config_failed" for event in events):
                 self.set_status("Model switch failed")
                 return profile
-        if self.runner.pending_model() is None and self.runner.pending_reasoning_effort() is None:
+        pending_eff = self.runner.pending_reasoning_effort()
+        if self.runner.pending_model() is None and pending_eff is None:
             notice = f"Model: {model_display_name(profile)} · {self.runner.reasoning_effort()}"
         else:
-            notice = f"Model queued: {model_display_name(profile)} · {self.runner.pending_reasoning_effort() or self.runner.reasoning_effort()}"
+            notice = f"Model queued: {model_display_name(profile)} · {pending_eff or self.runner.reasoning_effort()}"
         if interrupt is not None and interrupt.kind is InterruptKind.WAITING_CONFIRMATION:
             notice += " · F2: pending approval"
         self.set_status(notice)
         return profile
 
-    async def select_model(self, arg: str = "") -> None:
+    def _check_gate(self) -> list[ModelProfile] | None:
         if self.sessions().waiting:
             self.set_status(self.sessions().wait_status(), transient=False)
-            return
+            return None
         if self.dialogs.current is not None:
             self.set_status("Finish the current interaction before switching models")
-            return
+            return None
         if self.state.attachments:
             self.set_status("Clear pending images before switching models")
+            return None
+        return self.runner.list_models()
+
+    async def select_model(self, arg: str = "") -> None:
+        profiles = self._check_gate()
+        if profiles is None:
             return
-        profiles = self.runner.list_models()
         if not profiles:
-            self.state.add_system(
-                "/model is unavailable: configure llm.models in the agent config",
-                error=True,
-            )
+            self.state.add_system("/model is unavailable: configure llm.models in the agent config", error=True)
+            return
+        if self.state.running:
+            self.set_status("Finish the current run before selecting a model")
             return
         try:
-            if self.state.running:
-                self.set_status("Finish the current run before selecting a model")
-                return
-            if arg.strip():
+            query = arg.strip()
+            if query:
                 groups = {item.id.split("/", 1)[0] for item in profiles if "/" in item.id}
-                if arg.strip() in groups:
-                    self._show_model_choices(arg.strip(), profiles)
+                if query in groups:
+                    self._show_model_choices(query, profiles)
                     return
-                profile = self.runner.settings.get_profile(arg.strip())
-                self._show_reasoning_choices(profile, profile.source)
+                profile = self.runner.settings.get_profile(query)
+                self._show_reasoning_choices(profile, profile.source if "/" in profile.id else "")
                 return
             if any("/" in item.id for item in profiles):
                 self._show_model_sources(profiles)
-                return
-            self._show_model_choices("", profiles)
+            else:
+                self._show_model_choices("", profiles)
         except (KeyError, RuntimeError, ValueError) as exc:
             self.state.add_system(str(exc), error=True)
 
@@ -100,44 +103,65 @@ class ModelSelection:
         current_source = current.id.split("/", 1)[0] if current and "/" in current.id else ""
         sources = list(dict.fromkeys(item.id.split("/", 1)[0] for item in profiles))
         options = [
-            {"value": source, "label": source + (" · current" if source == current_source else "")}
-            for source in sources
+            {"value": src, "label": src + (" · current" if src == current_source else "")}
+            for src in sources
         ]
-        self.dialogs.current = InteractionController(
-            kind="model_source", title="Select model source", question="",
-            fields=[{"id": "source", "type": "single_select", "label": "Source", "required": True, "options": options}],
-        )
-        if current_source in sources:
-            self.dialogs.current.option_index = sources.index(current_source)
-        self.set_status("Select a source · Enter confirm · Esc cancel", transient=False)
-        self.invalidate()
+        initial = sources.index(current_source) if current_source in sources else 0
 
-    def _show_model_choices(self, source: str, profiles: list[ModelProfile]) -> None:
-        if source:
-            profiles = [item for item in profiles if item.id.startswith(f"{source}/")]
-        if not profiles:
+        def _on_finish(_ctrl: Any, res: ModalResult[Any]) -> None:
+            if not res.submitted:
+                self.set_status("Model switch cancelled")
+                return
+            try:
+                self._show_model_choices(str(res.value or ""), self.runner.list_models())
+            except KeyError as exc:
+                self.state.add_system(str(exc), error=True)
+
+        self.dialogs.show_select(
+            "Select model source", options,
+            kind="model_source", field_id="source", label="Source",
+            initial=initial, on_finish=_on_finish,
+        )
+
+    def _show_model_choices(self, source: str, profiles: list[ModelProfile], *, highlight_id: str | None = None) -> None:
+        filtered = [item for item in profiles if item.id.startswith(f"{source}/")] if source else profiles
+        if not filtered:
             raise KeyError(f"Unknown model source: {source}")
         current = self.runner.current_model()
         current_id = current.id if current else ""
-        options = []
-        for item in profiles:
-            name = item.model if source else model_display_name(item)
-            options.append({
+        options = [
+            {
                 "value": item.id,
-                "label": name + (" · current" if item.id == current_id else ""),
+                "label": (item.model if source else model_display_name(item)) + (" · current" if item.id == current_id else ""),
                 "description": "",
-            })
-        self.dialogs.current = InteractionController(
-            kind="model", title=f"Select model · {source}" if source else "Select model",
-            question="", values={"source": source} if source else {},
-            fields=[{"id": "model", "type": "single_select", "label": "Model", "required": True, "options": options}],
+            }
+            for item in filtered
+        ]
+        target_id = highlight_id or current_id
+        initial = next((i for i, opt in enumerate(options) if opt["value"] == target_id), 0)
+
+        def _on_finish(_ctrl: Any, res: ModalResult[Any]) -> None:
+            if not res.submitted:
+                if source:
+                    self._show_model_sources(self.runner.list_models())
+                else:
+                    self.set_status("Model switch cancelled")
+                return
+            model_id = str(res.value or "")
+            if not model_id:
+                self.state.add_system("No model selected", error=True)
+                return
+            try:
+                self._show_reasoning_choices(self.runner.settings.get_profile(model_id), source)
+            except (KeyError, RuntimeError, ValueError) as exc:
+                self.state.add_system(str(exc), error=True)
+
+        self.dialogs.show_select(
+            f"Select model · {source}" if source else "Select model", options,
+            kind="model", field_id="model", label="Model",
+            initial=initial, values={"source": source} if source else {},
+            on_finish=_on_finish,
         )
-        for index, option in enumerate(options):
-            if option["value"] == current_id:
-                self.dialogs.current.option_index = index
-                break
-        self.set_status("Select a model · Enter confirm · Esc back" if source else "Select a model · Enter confirm · Esc cancel", transient=False)
-        self.invalidate()
 
     def _show_reasoning_choices(self, profile: ModelProfile, source: str = "") -> None:
         current = self.runner.current_model()
@@ -146,104 +170,52 @@ class ModelSelection:
         pending = self.runner.pending_model() or current
         if pending and pending.id == profile.id and self.runner.pending_reasoning_effort() is not None:
             selected = self.runner.pending_reasoning_effort()
-        efforts = ["default", *(effort for effort in profile.reasoning_efforts if effort != "default")]
-        self.dialogs.current = InteractionController(
-            kind="model_reasoning", title=f"Reasoning effort · {model_display_name(profile)}",
-            question="",
-            values={"model": profile.id, "source": source},
-            fields=[{"id": "effort", "type": "single_select", "label": "Reasoning effort",
-                     "required": True, "options": [
-                         {"value": effort, "label": effort + (" · current" if effort == current_effort else ""),
-                          "description": ""}
-                         for effort in efforts
-                     ]}],
+        efforts = ["default", *(e for e in profile.reasoning_efforts if e != "default")]
+        options = [
+            {"value": e, "label": e + (" · current" if e == current_effort else ""), "description": ""}
+            for e in efforts
+        ]
+        initial = efforts.index(selected) if selected in efforts else 0
+
+        def _on_finish(_ctrl: Any, res: ModalResult[Any]) -> None:
+            if not res.submitted:
+                profiles = self.runner.list_models()
+                try:
+                    self._show_model_choices(source, profiles, highlight_id=profile.id)
+                except KeyError:
+                    try:
+                        self._show_model_choices("", profiles, highlight_id=profile.id)
+                    except KeyError:
+                        self.set_status("Model switch cancelled")
+                return
+            try:
+                self._switch_model(profile.id, reasoning_effort=str(res.value or "default"))
+            except (KeyError, RuntimeError, ValueError) as exc:
+                self.state.add_system(str(exc), error=True)
+
+        self.dialogs.show_select(
+            f"Reasoning effort · {model_display_name(profile)}", options,
+            kind="model_reasoning", field_id="effort", label="Reasoning effort",
+            initial=initial, values={"model": profile.id, "source": source},
+            on_finish=_on_finish,
         )
-        self.dialogs.current.option_index = efforts.index(selected) if selected in efforts else 0
-        self.set_status("Select reasoning effort · Enter confirm · Esc back", transient=False)
-        self.invalidate()
 
     def cycle_model(self, *, delta: int = 1) -> None:
-        if self.sessions().waiting:
-            self.set_status(self.sessions().wait_status(), transient=False)
+        profiles = self._check_gate()
+        if profiles is None:
             return
-        if self.dialogs.current is not None:
-            self.set_status("Finish the current interaction before switching models")
-            return
-        if self.state.attachments:
-            self.set_status("Clear pending images before switching models")
-            return
-        profiles = self.runner.list_models()
         if len(profiles) < 2:
             if not profiles:
                 self.set_status("No models configured in the agent config")
             else:
-                current = self.runner.current_model()
-                label = model_display_name(current or profiles[0])
-                self.set_status(f"Only one model configured: {label}")
+                self.set_status(f"Only one model configured: {model_display_name(self.runner.current_model() or profiles[0])}")
             return
         current = self.runner.pending_model() or self.runner.current_model()
         current_id = current.id if current else profiles[0].id
         index = next((i for i, item in enumerate(profiles) if item.id == current_id), 0)
-        nxt = profiles[(index + delta) % len(profiles)]
         try:
-            self._switch_model(nxt.id)
+            self._switch_model(profiles[(index + delta) % len(profiles)].id)
         except (KeyError, RuntimeError) as exc:
             self.state.add_system(str(exc), error=True)
             return
         self.invalidate()
-
-
-    def finish_interaction(self, interaction: InteractionController, *, cancelled: bool) -> None:
-        if interaction.kind == "model_source":
-            if cancelled:
-                self.dialogs.current = None
-                self.set_status("Model switch cancelled")
-                return
-            source = str(interaction.values.get("source") or "")
-            try:
-                self._show_model_choices(source, self.runner.list_models())
-            except KeyError as exc:
-                self.dialogs.current = None
-                self.state.add_system(str(exc), error=True)
-            return
-        if interaction.kind == "model":
-            if cancelled:
-                source = str(interaction.values.get("source") or "")
-                if source:
-                    self._show_model_sources(self.runner.list_models())
-                    return
-                self.dialogs.current = None
-                self.set_status("Model switch cancelled")
-                return
-            model_id = str(interaction.values.get("model") or "")
-            self.dialogs.current = None
-            if not model_id:
-                self.state.add_system("No model selected", error=True)
-                return
-            try:
-                self._show_reasoning_choices(
-                    self.runner.settings.get_profile(model_id),
-                    str(interaction.values.get("source") or ""),
-                )
-            except (KeyError, RuntimeError, ValueError) as exc:
-                self.state.add_system(str(exc), error=True)
-            return
-        if interaction.kind == "model_reasoning":
-            source = str(interaction.values.get("source") or "")
-            if cancelled:
-                self._show_model_choices(source, self.runner.list_models())
-                model_id = interaction.values["model"]
-                for index, option in enumerate(self.dialogs.current.fields[0]["options"]):
-                    if option["value"] == model_id:
-                        self.dialogs.current.option_index = index
-                        break
-                return
-            self.dialogs.current = None
-            try:
-                self._switch_model(
-                    str(interaction.values["model"]),
-                    reasoning_effort=str(interaction.values.get("effort") or "default"),
-                )
-            except (KeyError, RuntimeError, ValueError) as exc:
-                self.state.add_system(str(exc), error=True)
-            return

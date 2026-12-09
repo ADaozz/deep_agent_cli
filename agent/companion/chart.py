@@ -2,13 +2,14 @@
 
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
+import inspect
 from typing import Any
 
 from prompt_toolkit.utils import get_cwidth
 
 from agent.cli.formatting import _fit_footer_parts, _truncate_cells
-from agent.cli.previews import mcp_preview_title
-from agent.companion.theme import ACCENT, MUTED, TEXT
+from agent.cli.previews import format_mcp_display_name
+from agent.companion.config import ACCENT, MUTED, TEXT
 
 
 ACTIVITY_HEIGHT = 9
@@ -19,58 +20,102 @@ FAILED_CELL = ("#FF5585 bold", "×")
 
 
 class ActivityHeatmap:
-    def __init__(self, companion, artifacts: Callable[[], Mapping[str, Any]] | None = None):
+    def __init__(
+        self,
+        companion,
+        artifacts: Callable[..., Mapping[str, Any]] | None = None,
+        theme_provider: Callable[[], Any] | None = None,
+    ):
         self.companion = companion
         # Checkpoint artifacts already loaded for the cards. Not stored again.
         self.artifacts = artifacts
+        self._theme_provider = theme_provider
+        self._artifacts_accepts_ids = False
+        if artifacts is not None:
+            try:
+                self._artifacts_accepts_ids = bool(inspect.signature(artifacts).parameters)
+            except (TypeError, ValueError):
+                self._artifacts_accepts_ids = False
         self.cache_key = None
         self.rows = []
 
+    def _palette(self) -> tuple[str, str, str, tuple[tuple[str, str], ...], tuple[str, str]]:
+        if self._theme_provider is None:
+            return ACCENT, MUTED, TEXT, ACTIVITY_CELLS, FAILED_CELL
+        pal = self._theme_provider()
+        cells = tuple((color, "■") for color in pal.heatmap)
+        failed = (f"{pal.failed} bold" if pal.failed else "bold", "×")
+        return pal.accent, pal.muted, pal.text, cells, failed
+
+    def invalidate_theme(self) -> None:
+        self.cache_key = None
+
     def draw(self, width, height):
         state = self.companion.timeline
-        recorded = self.artifacts() if self.artifacts is not None else {}
+        recent = state.recent_tool_calls
+        if not recent or self.artifacts is None:
+            recorded: Mapping[str, Any] = {}
+        elif self._artifacts_accepts_ids:
+            recorded = self.artifacts([getattr(obs, "tool_call_id", "") for obs in recent])
+        else:
+            recorded = self.artifacts()
         signature = tuple(
             (getattr(obs, "tool_call_id", ""), id(recorded.get(getattr(obs, "tool_call_id", ""))))
-            for obs in state.recent_tool_calls
+            for obs in recent
         )
-        key = (state, state.activity_version, width, height, signature)
+        palette = self._palette()
+        key = (state, state.activity_version, width, height, signature, palette)
         if key != self.cache_key:
-            self.rows = self._render(state.recent_tool_calls, width, recorded)[:height]
+            self.rows = self._render(recent, width, recorded, palette=palette)[:height]
             self.cache_key = key
         return self.rows
 
     @staticmethod
-    def _render(calls, width, artifacts=None):
+    def _render(calls, width, artifacts=None, *, palette=None):
+        if palette is None:
+            accent, muted, text_color, activity_cells, failed_cell = ACCENT, MUTED, TEXT, ACTIVITY_CELLS, FAILED_CELL
+        else:
+            accent, muted, text_color, activity_cells, failed_cell = palette
         if not calls:
             return [
-                [(ACCENT, _truncate_cells("Tool Health", width))],
-                [(MUTED, _truncate_cells("No tool calls yet", width))],
+                [(accent, _truncate_cells("Tool Health", width))],
+                [(muted, _truncate_cells("No tool calls yet", width))],
             ]
 
         total = len(calls)
         failed = sum(obs.outcome == "failed" for obs in calls)
         success = total - failed
         rate = f"{100 * success / total:.1f}".rstrip("0").rstrip(".")
-        title, gap, percent = _fit_footer_parts("Tool Health", f"{rate}% success", width)
-        name_width = max(1, min(24, width // 2))
-        columns = max(1, (width - name_width - 1) // 2)
-        groups = [calls[i:i + CALLS_PER_GROUP] for i in range(0, total, CALLS_PER_GROUP)][-columns:]
-        matrix_width = name_width + 2 + 2 * len(groups) - 1
-        margin = " " * max(0, (width - matrix_width) // 2)
-        shown = sum(map(len, groups))
         calls_label = "call" if total == 1 else "calls"
-        window_label = f"Last {total} {calls_label}"
-        if shown < total:
-            window_label += f" · {shown} shown"
+        title, gap, stats = _fit_footer_parts("Tool Health", f"{total} {calls_label} · {rate}% success", width)
+        max_name_width = max(1, min(24, width // 2))
+        columns = max(1, (width - max_name_width - 1) // 2)
+        groups = [calls[i:i + CALLS_PER_GROUP] for i in range(0, total, CALLS_PER_GROUP)][-columns:]
+        shown = sum(map(len, groups))
         rows = [
-            [(ACCENT, title), ("", gap), (ACCENT, percent)],
-            [(MUTED, _truncate_cells(window_label, width))],
+            [(accent, title), ("", gap), (accent, stats)],
         ]
+        if shown < total:
+            window_label = f"Last {total} {calls_label} · {shown} shown"
+            rows.append([(muted, _truncate_cells(window_label, width))])
 
         frequency = Counter(obs.tool_name for obs in calls)
         top = sorted(frequency, key=lambda name: (-frequency[name], name))[:TOOL_ROWS]
         has_other = len(frequency) > len(top)
-        labels = tool_health_labels(calls, name_width, artifacts)
+        labels = tool_health_labels(calls, max_name_width, artifacts)
+        row_names = [*top, None] if has_other else top
+        row_labels: list[tuple[str | None, str]] = []
+        for name in row_names:
+            if name is None:
+                label = _truncate_cells("other", max_name_width)
+            elif name == "other" and has_other:
+                label = _truncate_cells("other tool", max_name_width)
+            else:
+                label = labels.get(name, _truncate_cells(name, max_name_width))
+            row_labels.append((name, label))
+        label_width = max((get_cwidth(label) for _, label in row_labels), default=1)
+        matrix_width = label_width + 2 + 2 * len(groups) - 1
+        margin = " " * max(0, (width - matrix_width) // 2)
         counts = []
         for group in groups:
             buckets = [(obs.tool_name if obs.tool_name in top else None, obs.outcome) for obs in group]
@@ -78,23 +123,16 @@ class ActivityHeatmap:
                 Counter(name for name, _ in buckets),
                 {name for name, outcome in buckets if outcome == "failed"},
             ))
-        for name in [*top, None] if has_other else top:
-            label = "other" if name is None else labels.get(name, name)
-            if name == "other" and has_other:
-                label = "other tool"
-            if name is None:
-                label = _truncate_cells(label, name_width)
-            row = [(TEXT, margin + label + " " * (name_width - get_cwidth(label) + 2))]
+        for name, label in row_labels:
+            pad = " " * (label_width - get_cwidth(label))
+            row = [(text_color, f"{margin}{pad}{label}  ")]
             for i, (activity, failures) in enumerate(counts):
                 if i:
                     row.append(("", " "))
-                row.append(FAILED_CELL if name in failures else ACTIVITY_CELLS[activity[name]])
+                row.append(failed_cell if name in failures else activity_cells[activity[name]])
             rows.append(row)
 
-        summary = f"{total} {calls_label} · {success} success · {failed} failed"
-        if get_cwidth(summary) > width:
-            summary = summary.replace(" · ", "·")
-        rows.extend((_legend(width), [(MUTED, _truncate_cells(summary, width))]))
+        rows.append(_legend(width, muted=muted, activity_cells=activity_cells, failed_cell=failed_cell))
         return rows
 
 
@@ -103,8 +141,9 @@ def tool_health_labels(
 ) -> dict[str, str]:
     """Row labels for Tool Health. Counts stay keyed by the registered name.
 
-    MCP rows use the same title as the tool card. The artifact is the checkpoint
-    copy already in memory; identical titles are left as they are and clipped.
+    MCP rows use the shared identity formatter without server names
+    (``MCP · <tool_name>``), falling back to the full registered name when
+    original tool metadata is unavailable.
     """
     recorded = artifacts or {}
     labels: dict[str, str] = {}
@@ -113,19 +152,24 @@ def tool_health_labels(
         if not name:
             continue
         artifact = recorded.get(str(getattr(obs, "tool_call_id", "") or ""))
-        title = mcp_preview_title(name, artifact)
+        title = format_mcp_display_name(
+            name,
+            artifact=artifact,
+            include_server=False,
+            prefix="MCP",
+        )
         if name not in labels or (labels[name] == name and title != name):
             labels[name] = title
     return {name: _truncate_cells(title, width) for name, title in labels.items()}
 
 
-def _legend(width):
-    colors = [(MUTED, "Less ")]
-    for i, cell in enumerate(ACTIVITY_CELLS):
+def _legend(width, *, muted=MUTED, activity_cells=ACTIVITY_CELLS, failed_cell=FAILED_CELL):
+    colors = [(muted, "Less ")]
+    for i, cell in enumerate(activity_cells):
         if i:
             colors.append(("", " "))
         colors.append(cell)
-    colors.append((MUTED, " More"))
+    colors.append((muted, " More"))
     legend_width = sum(get_cwidth(text) for _, text in colors)
     gap = max(1, width - legend_width - get_cwidth("× Failed"))
-    return [*colors, ("", " " * gap), FAILED_CELL, (MUTED, " Failed")]
+    return [*colors, ("", " " * gap), failed_cell, (muted, " Failed")]

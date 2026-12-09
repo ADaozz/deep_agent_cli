@@ -18,11 +18,48 @@ from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.layout.processors import Processor, Transformation, TransformationInput
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent, MouseEventType
 
+from agent.cli.completion import format_completion_menu
 from agent.cli.pasted_content import PastedContentDraft
 from agent.cli.skills import SkillDraft
 from agent.cli.formatting import _truncate_cells
-from agent.cli.rendering import render_interaction_viewport
+from agent.cli.rendering import render_interaction_viewport_lines
 from agent.cli.text_selection import TextSelection
+from agent.cli.theme import DEFAULT_THEME, TuiTheme, to_ptk_style
+
+
+def interaction_render_key(
+    controller: Any,
+    width: int,
+    height: int | None = None,
+    offset: int = 0,
+    *,
+    theme_key: Any = None,
+) -> tuple[Any, ...]:
+    """Safe display-only cache key for InteractionController (never reads secrets)."""
+    fields = getattr(controller, "fields", ())
+    current = controller.current if fields else {}
+    field_id = str(current.get("id") or "")
+    values = getattr(controller, "values", None)
+    selected = values.get(field_id) if isinstance(values, dict) else None
+    if isinstance(selected, (list, set)):
+        selected = tuple(selected)
+    custom_values = getattr(controller, "custom_values", None)
+    custom_val = custom_values.get(field_id) if isinstance(custom_values, dict) else None
+    return (
+        id(controller),
+        len(fields),
+        getattr(controller, "index", 0),
+        getattr(controller, "option_index", 0),
+        getattr(controller, "custom_entry", False),
+        getattr(controller, "error", ""),
+        getattr(controller, "body_scroll", 0),
+        selected,
+        custom_val,
+        width,
+        height,
+        offset,
+        theme_key,
+    )
 
 
 EDITOR_PROMPT = "› "
@@ -30,17 +67,29 @@ EDITOR_PADDING_LINES = 1
 
 
 def build_input_editor(
-    editor: BufferControl, *, height: AnyDimension, prompt_style: str = "", wrap_lines: bool = True,
+    editor: BufferControl,
+    *,
+    height: AnyDimension,
+    prompt_style: str | Callable[[], str] = "",
+    wrap_lines: bool = True,
+    box_style: str = "class:editor",
+    border_style: str | None = None,
 ) -> HSplit:
-    style = "class:editor"
+    pad_char = "─" if border_style else " "
+    pad_style = border_style or box_style
+    prompt_text: Any = (
+        (lambda: [(prompt_style(), EDITOR_PROMPT)])
+        if callable(prompt_style)
+        else [(prompt_style, EDITOR_PROMPT)]
+    )
     return HSplit([
-        Window(height=EDITOR_PADDING_LINES, char=" ", style=style),
+        Window(height=EDITOR_PADDING_LINES, char=pad_char, style=pad_style),
         VSplit([
-            Window(FormattedTextControl([(prompt_style, EDITOR_PROMPT)]),
-                   width=get_cwidth(EDITOR_PROMPT), style=style),
-            Window(editor, height=height, wrap_lines=wrap_lines, dont_extend_height=True, style=style),
+            Window(FormattedTextControl(prompt_text),
+                   width=get_cwidth(EDITOR_PROMPT), style=box_style),
+            Window(editor, height=height, wrap_lines=wrap_lines, dont_extend_height=True, style=box_style),
         ]),
-        Window(height=EDITOR_PADDING_LINES, char=" ", style=style),
+        Window(height=EDITOR_PADDING_LINES, char=pad_char, style=pad_style),
     ])
 
 
@@ -141,23 +190,65 @@ class _ScrollableTextControl(FormattedTextControl):
 class _InteractionControl(_ScrollableTextControl):
     """A fixed heading and footer around a selection-following option list."""
 
-    def __init__(self, *args: Any, controller: Any, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        controller: Any,
+        on_body_scroll: Any = None,
+        theme_provider: Callable[[], TuiTheme] | None = None,
+        **kwargs: Any,
+    ) -> None:
         self._controller = controller
+        self._on_body_scroll = on_body_scroll
+        self._theme_provider = theme_provider
         self._option_offset = 0
         self._selection_context: Any = None
+        self._render_cache: tuple[tuple[Any, ...], list[Any], int] | None = None
         super().__init__(*args, **kwargs)
+
+    def preferred_width(self, max_available_width: int) -> int | None:
+        # Layout always assigns full pane width; bypass FormattedTextControl's ANSI text() scan.
+        return None
 
     def create_content(self, width: int, height: int | None = None) -> UIContent:
         controller = self._controller()
+        if controller is None:
+            self._render_cache = None
+            return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
+        theme = self._theme_provider() if self._theme_provider is not None else DEFAULT_THEME
         context = (controller, controller.index if controller else None, width)
         if context != self._selection_context:
             self._option_offset = 0
             self._selection_context = context
-        rendered, self._option_offset = render_interaction_viewport(
-            controller, width, height or 1, self._option_offset,
-        )
-        lines = list(split_lines(to_formatted_text(ANSI(rendered))))
+        key = interaction_render_key(controller, width, height or 1, self._option_offset, theme_key=theme.key)
+        cached = self._render_cache
+        if cached is not None and cached[0] == key:
+            lines = cached[1]
+            self._option_offset = cached[2]
+        else:
+            lines, self._option_offset = render_interaction_viewport_lines(
+                controller, width, height or 1, self._option_offset, theme=theme,
+            )
+            final_key = interaction_render_key(controller, width, height or 1, self._option_offset, theme_key=theme.key)
+            self._render_cache = (final_key, lines, self._option_offset)
         return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
+
+    def mouse_handler(self, mouse_event):  # type: ignore[no-untyped-def]
+        controller = self._controller()
+        if controller is not None and getattr(controller, "has_body_overflow", False):
+            if mouse_event.event_type is MouseEventType.SCROLL_UP:
+                if self._on_body_scroll is not None:
+                    self._on_body_scroll(-3)
+                else:
+                    controller.scroll_body(-3)
+                return None
+            if mouse_event.event_type is MouseEventType.SCROLL_DOWN:
+                if self._on_body_scroll is not None:
+                    self._on_body_scroll(3)
+                else:
+                    controller.scroll_body(3)
+                return None
+        return super().mouse_handler(mouse_event)
 
 
 class _BackToBottomControl(_ScrollableTextControl):
@@ -174,6 +265,132 @@ class _BackToBottomControl(_ScrollableTextControl):
         return super().mouse_handler(mouse_event)
 
 
+class _InlineCompletionControl(UIControl):
+    """Borderless two-column inline slash command completion list rendered under the editor."""
+
+    def __init__(
+        self,
+        *,
+        buffer: Any,
+        max_visible: int,
+        on_accept: Callable[[], None],
+        invalidate: Callable[[], None],
+        terminal_rows: Callable[[], int],
+        on_select_outside: Callable[[Any], bool] | None = None,
+    ) -> None:
+        self._buffer = buffer
+        self.max_visible = max(1, int(max_visible))
+        self._on_accept = on_accept
+        self._invalidate = invalidate
+        self._terminal_rows = terminal_rows
+        self._on_select_outside = on_select_outside
+        self._scroll_top = 0
+        self._last_state: Any = None
+
+    def _sync_state(self, state: Any) -> None:
+        if state is not self._last_state:
+            self._last_state = state
+            self._scroll_top = 0
+
+    def effective_limit(self) -> int:
+        try:
+            rows = int(self._terminal_rows())
+        except Exception:  # noqa: BLE001
+            rows = 30
+        return min(self.max_visible, max(1, rows - 10))
+
+    def move(self, delta: int) -> bool:
+        """Move completion highlight clamped at list boundaries without mutating buffer text."""
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return False
+        self._sync_state(state)
+        total = len(state.completions)
+        current = 0 if state.complete_index is None else state.complete_index
+        nxt = max(0, min(total - 1, current + delta))
+        state.go_to_index(nxt)
+        limit = min(total, self.effective_limit())
+        if nxt < self._scroll_top:
+            self._scroll_top = nxt
+        elif nxt >= self._scroll_top + limit:
+            self._scroll_top = nxt - limit + 1
+        self._invalidate()
+        return True
+
+    def preferred_height(
+        self,
+        width: int,
+        max_available_height: int,
+        wrap_lines: bool,
+        get_line_prefix: Any,
+    ) -> int:
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return 0
+        total = len(state.completions)
+        limit = min(total, self.effective_limit())
+        rows = limit + (1 if total > limit else 0)
+        return min(max_available_height, rows)
+
+    def preferred_width(self, max_available_width: int) -> int | None:
+        # Layout always assigns full pane width; bypass FormattedTextControl's ANSI text() scan.
+        return None
+
+    def create_content(self, width: int, height: int | None = None) -> UIContent:
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            self._last_state = None
+            self._scroll_top = 0
+            return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
+        self._sync_state(state)
+        selected = 0 if state.complete_index is None else state.complete_index
+        limit = self.effective_limit()
+        if height is not None and height > 0:
+            total = len(state.completions)
+            if height == 1:
+                limit = 1
+            elif total > height:
+                limit = min(limit, max(1, height - 1))
+            else:
+                limit = min(limit, height)
+        lines, self._scroll_top = format_completion_menu(
+            state.completions,
+            selected_index=selected,
+            scroll_top=self._scroll_top,
+            max_visible=limit,
+            width=width,
+        )
+        if height is not None and height > 0 and len(lines) > height:
+            lines = lines[:height]
+        return UIContent(get_line=lines.__getitem__, line_count=len(lines), show_cursor=False)
+
+    def mouse_handler(self, mouse_event):  # type: ignore[no-untyped-def]
+        if self._on_select_outside is not None and self._on_select_outside(mouse_event):
+            return None
+        state = self._buffer.complete_state
+        if state is None or not state.completions:
+            return None
+        if mouse_event.event_type is MouseEventType.SCROLL_UP:
+            self.move(-1)
+            return None
+        if mouse_event.event_type is MouseEventType.SCROLL_DOWN:
+            self.move(1)
+            return None
+        if mouse_event.event_type is MouseEventType.MOUSE_DOWN and mouse_event.button is MouseButton.LEFT:
+            self._sync_state(state)
+            total = len(state.completions)
+            limit = min(total, self.effective_limit())
+            row = mouse_event.position.y
+            if 0 <= row < limit and self._scroll_top + row < total:
+                state.go_to_index(self._scroll_top + row)
+                self._on_accept()
+            elif row == limit and total > limit:
+                below = total - (self._scroll_top + limit)
+                self.move(1 if below > 0 else -1)
+            return None
+        return None
+
+
 class _TranscriptControl(UIControl):
     """Expose cached transcript lines to prompt_toolkit without splitting them again."""
 
@@ -186,8 +403,16 @@ class _TranscriptControl(UIControl):
 
     def create_content(self, width: int, height: int) -> UIContent:
         document = self._document()
+
+        def get_line(row: int):
+            # Lazy layout can shrink the document while prompt_toolkit is
+            # still painting with the line count captured in this UIContent.
+            if not 0 <= row < document.line_count:
+                return []
+            return self._selected_line(row, document.get_line(row))
+
         return UIContent(
-            get_line=lambda row: self._selected_line(row, document.get_line(row)),
+            get_line=get_line,
             line_count=document.line_count,
             cursor_position=self._cursor(),
             show_cursor=False,
@@ -285,11 +510,14 @@ class _PastedContentProcessor(Processor):
     def apply_transformation(self, transformation_input: TransformationInput) -> Transformation:
         fragments = transformation_input.fragments
         plain = "".join(fragment[1] for fragment in fragments)
-        ranges = [
-            (index, index + len(label))
-            for label in self._draft.labels
-            if (index := plain.find(label)) >= 0
-        ]
+        ranges: list[tuple[int, int]] = []
+        for label in self._draft.labels:
+            if not label:
+                continue
+            pos = 0
+            while (index := plain.find(label, pos)) >= 0:
+                ranges.append((index, index + len(label)))
+                pos = index + len(label)
         if not ranges:
             return Transformation(fragments)
         styled = []
@@ -334,29 +562,42 @@ class _TranscriptWindow(Window):
 class _TurnTranscriptWindow(_TranscriptWindow):
     """Allocate a pinned prompt using the actual viewport size on each paint."""
 
-    def __init__(self, *args: Any, document: Any, **kwargs: Any) -> None:
+    def __init__(self, *args: Any, document: Any, theme_provider: Callable[[], TuiTheme] | None = None, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._document = document
+        self._theme_provider = theme_provider
         self.preview: list[tuple[str, str]] = []
         self._preview_window = Window(
             _ScrollableTextControl(lambda: self.preview, on_scroll=self._viewport.scroll_transcript),
-            style="bg:#303030 fg:#ffffff", wrap_lines=False,
+            style="class:pinned-turn", wrap_lines=False,
         )
 
     def write_to_screen(self, screen, mouse_handlers, write_position, parent_style, erase_bg, z_index):
         pos = write_position
         document = self._document()
+        if hasattr(self._viewport, "sync_document"):
+            self._viewport.sync_document(document)
+        anchor = self._viewport.transcript_anchor
+        direction = self._viewport.consume_scroll_direction() if hasattr(self._viewport, "consume_scroll_direction") else 0
+        if hasattr(document, "ensure_viewport"):
+            delta = document.ensure_viewport(anchor, pos.height, scroll_direction=direction)
+            if anchor is not None and delta and hasattr(self._viewport, "adjust_anchor"):
+                self._viewport.adjust_anchor(delta)
+            self._viewport.transcript_line_count = document.line_count
         maximum = max(0, document.line_count - pos.height)
         anchor = self._viewport.transcript_anchor
         top = maximum if anchor is None else min(anchor, maximum)
-        index = document.turn_at(top)
+        if hasattr(self._viewport, "record_unit_anchor"):
+            self._viewport.record_unit_anchor(document, top)
         self.preview = []
-        if pos.height > 1 and index >= 0 and top >= document.turns[index].end:
-            summary = document.turns[index].preview
-            turns_before = len(document.turns) - 1 - index
+        pinned = document.pinned_turn_at(top) if (pos.height > 1 and hasattr(document, "pinned_turn_at")) else None
+        if pinned is not None:
+            summary, turns_before = pinned
             label = f"{turns_before} before" if turns_before else "current"
             line = _truncate_cells(f"{label} {EDITOR_PROMPT}{summary}", pos.width)
-            self.preview = [("ansigreen", line[:len(label)]), ("", line[len(label):])]
+            theme = self._theme_provider() if self._theme_provider is not None else DEFAULT_THEME
+            label_style = to_ptk_style(theme.tokens.pinned_turn_label)
+            self.preview = [(label_style, line[:len(label)]), ("", line[len(label):])]
             self._preview_window.write_to_screen(
                 screen, mouse_handlers, WritePosition(pos.xpos, pos.ypos, pos.width, 1),
                 parent_style, erase_bg, z_index,

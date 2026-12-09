@@ -13,8 +13,7 @@ from prompt_toolkit.document import Document
 from agent.cli.completion import SlashCompleter
 from agent.cli.commands import command_table
 from agent.cli.interactions import InteractionController
-from agent.cli.mcp_controller import MCPController
-from agent.cli.mcp_ui import finish_mcp_interaction, handle_mcp_command
+from agent.cli.mcp_ui import MCPController, handle_mcp_command
 from agent.cli.state import CliState
 from agent.mcp.manager import MCPManager
 from agent.runtime.runner import AgentRunner
@@ -59,7 +58,7 @@ def _advance(app: _App, text: str = "", *, option: int | None = None) -> None:
     if option is not None:
         interaction.option_index = option
     assert interaction.accept(text)
-    finish_mcp_interaction(app, interaction, cancelled=False)
+    app.dialogs.finish(cancelled=False)
 
 
 def test_existing_commands_stay_registered() -> None:
@@ -118,7 +117,7 @@ async def test_cancel_and_missing_remove_do_not_write(tmp_path: Path) -> None:
     app = _App(runner)
     try:
         await handle_mcp_command(app, "add")
-        finish_mcp_interaction(app, app.dialogs.current, cancelled=True)
+        app.dialogs.finish(cancelled=True)
         assert app.dialogs.current is None
         assert path.read_bytes() == before
         await handle_mcp_command(app, "remove missing")
@@ -180,8 +179,8 @@ def test_approval_card_shows_host_config_without_guessing_credentials() -> None:
     assert "https://example.com/mcp?token=super-secret" in bearer.question
     assert "INTERNAL_MCP_TOKEN" in bearer.question
     remove = InteractionController.approval([{"name": "mcp_remove", "args": {"name": "secret-server"}}])
-    assert "secret-server" in remove.question
-    assert "no change" in remove.question
+    assert "Remove MCP server: secret-server" in remove.question
+    assert "Host MCP configuration" in remove.question
 
 
 @async_test
@@ -333,10 +332,12 @@ def test_multiple_mcp_approvals_keep_arguments_with_their_call():
         {"name": "mcp__alpha__write", "toolCallId": "first", "args": {"nonce": "FIRST"}},
         {"name": "mcp__beta__remove", "toolCallId": "second", "args": {"path": "/tmp/SECOND"}},
     ])
-    first, second = card.question.split("Tool: mcp__beta__remove")
+    # Without MCP metadata lookup, full registered tool names are preserved (never split from mcp__...).
+    first, second = card.question.split("2. MCP tool: mcp__beta__remove")
+    assert "1. MCP tool: mcp__alpha__write" in first
     assert "nonce: FIRST" in first and "/tmp/SECOND" not in first
     assert "path: /tmp/SECOND" in second and "FIRST" not in second
-    assert card.question.count("Execution: Host") == 2
+    assert card.question.count("Execution: Host (outside sandbox)") == 2
     assert card.tool_call_ids == ["first", "second"]
 
 

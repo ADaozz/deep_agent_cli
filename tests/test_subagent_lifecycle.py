@@ -311,7 +311,7 @@ def test_independent_child_clients_close_if_graph_assembly_fails(api, tmp_path, 
         AIMessage(content='', tool_calls=[{'id': 'd', 'name': 'start_task', 'args': {
             'description': 'start_task'}}]), AIMessage(content='reported failure')])
     runner = AgentRunner(model=parent, settings=cfg)
-    runner.set_permission_mode('allow')
+    runner.request_permission_change('allow')
     try:
         assert runner.invoke('go').output == 'reported failure'
         assert len(created) == 1

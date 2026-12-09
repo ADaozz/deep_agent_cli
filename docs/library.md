@@ -42,7 +42,7 @@ runner.close()
 ## SubAgent 委派
 
 与 CLI 使用同一套 `settings.subagents` 配置，在 `auto` 或 `allow` 权限下提供原生同步 `start_task` 和后台委派工具（`subagents.background`）。
-`create_agent` 和 `AgentRunner` 默认使用 `ask`，此时不提供委派；需要委派时向 `create_agent` 传入 `permission_mode="auto"` 或 `"allow"`，或调用 `runner.set_permission_mode(...)`。
+`create_agent` 和 `AgentRunner` 默认使用 `ask`，此时不提供委派；需要委派时向 `create_agent` 传入 `permission_mode="auto"` 或 `"allow"`，或调用 `runner.request_permission_change(...)`。
 若只用 `create_agent` 恢复曾用过 Auto 的 Ask 会话，须传入同一 `thread_id`（及该会话的 Checkpointer），才会安装 Auto 重放防护；省略时按普通 Ask 构建。`AgentRunner` 会在绑定会话后自动对齐。
 只有问题能分解为多个独立、互不干扰的子问题时，主 Agent 才应派生 SubAgent。
 共享工作区不会自动隔离文件修改；存在依赖或修改冲突的步骤由主 Agent 顺序处理。
@@ -65,8 +65,8 @@ result = runner.invoke("...")
 followup = runner.deliver_notifications()   # 没有可送达的结果或存在待处理中断时返回 None
 ```
 
-`runner.background_task_count()` 返回仍在运行的后台任务数，`runner.cancel_background_tasks()` 只取消后台任务，
-`request_cancel()`、新建或切换会话以及 `close()` 也会取消它们。空闲时的事件通过构造 Runner 时传入的 `on_event` 送达。
+`runner.tasks.background_count` 返回仍在运行的后台任务数，`runner.tasks.cancel_all()` 只取消后台任务，`runner.secrets` 与 `runner.executions` 分别提供会话绑定的凭据与交互进程端口；
+`request_cancel()`、新建或切换会话以及 `close()` 也会取消后台任务。空闲时的事件通过构造 Runner 时传入的 `on_event` 送达。
 
 ## 处理中断
 
@@ -100,7 +100,7 @@ followup = runner.deliver_notifications()   # 没有可送达的结果或存在�
 
 `subagents_changed` 事件的 `result["count"]` 是实际运行数量（同步与后台合计）。子任务不采集 Token、TPS、TTFT 或压缩状态，思考、中间回答和内部工具调用不进入主界面。模型增量、思考和原始工具输出不写入摘要，也不转发给主 Runner 的流式回调。摘要仅记录起止、工具操作与状态、耗时及有界最终结果；正常 task 最终结果返回保持完整。
 
-`execute` 的 `tool_completed` 事件中，`result` 包含 `exit_code`、`truncated`、`host_log_path`、`agent_log_path`、`termination_reason`；`content` 是发给模型的文本。所有工具的 `ToolMessage.artifact` 原样放在 `RunEvent.artifact` 中。
+`execute` 的 `tool_completed` 事件中，`result` 包含 `exit_code`、`truncated`、`host_log_path`、`agent_log_path`、`termination_reason`；`content` 是发给模型的文本。所有工具的 `ToolMessage.artifact` 原样放在 `RunEvent.artifact` 中。`execute` / `write_stdin` 的 artifact 还包含本次调用的原始增量输出 `output` 和统一截断元数据，TUI 实时展示与历史恢复直接使用这些结构化字段，不从模型可见的 `content` 反解。
 
 ## 自定义工具与审批
 

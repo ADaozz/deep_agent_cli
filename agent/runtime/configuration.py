@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from threading import RLock
+from typing import Any
 
 from agent.models.profile import ModelProfile
 from agent.execution.policy import SandboxMode, parse_sandbox_mode
@@ -26,6 +27,7 @@ class RuntimeConfiguration:
     pending_permission_mode: PermissionMode | None = None
     pending_reasoning_effort: str | None = None
     pending_sandbox_mode: SandboxMode | None = None
+    pending_ssh_action: tuple[str, Any] | None = None
     lock: RLock = field(default_factory=RLock, repr=False, compare=False)
 
     def has_pending(self) -> bool:
@@ -33,6 +35,7 @@ class RuntimeConfiguration:
             return any(value is not None for value in (
                 self.pending_model_id, self.pending_permission_mode,
                 self.pending_reasoning_effort, self.pending_sandbox_mode,
+                self.pending_ssh_action,
             ))
 
     def request_model(self, profile: ModelProfile, reasoning_effort: str | None = None) -> None:

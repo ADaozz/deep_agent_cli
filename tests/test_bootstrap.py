@@ -38,25 +38,24 @@ def test_first_launch_creates_config_skills_and_companion_assets(
     for prompt in (companion.persona_prompt, companion.chat_prompt):
         assert prompt.is_relative_to(path.parent)
         assert prompt.read_text(encoding="utf-8").strip()
-    assert set(companion.gifs) == set(STATES)
-    for state, gif in companion.gifs.items():
-        assert gif == path.parent / "companion/gifs" / f"lain_{state}.gif"
-        with gif.open("rb") as file:
-            assert file.read(6) in (b"GIF87a", b"GIF89a")
+    assert not (path.parent / "companion/gifs").exists()
     companion.persona_prompt.write_text("Custom persona", encoding="utf-8")
     assert initialize_user_files(workspace=workspace) is None
     assert companion.persona_prompt.read_text(encoding="utf-8") == "Custom persona"
 
 
-def test_packaged_companion_gifs_match_sprite_sources() -> None:
-    root = Path(__file__).resolve().parents[1]
-    packaged = root / "agent" / "companion" / "assets"
-    sprites = root / "assets" / "lain-sprites" / "gifs"
-    for state in STATES:
-        if state == "idle":
-            continue
-        name = f"lain_{state}.gif"
-        assert (packaged / name).read_bytes() == (sprites / name).read_bytes()
+def test_baked_companion_pixel_icons_are_valid_24x24() -> None:
+    from agent.companion.pixel_icon import ICON_HEIGHT, ICON_WIDTH, PIXEL_ICONS, render_pixel_icon
+
+    assert ICON_WIDTH == 24 and ICON_HEIGHT == 12
+    assert set(PIXEL_ICONS) == {"lain", "aoi"}
+    for name, icon in PIXEL_ICONS.items():
+        assert len(icon.rows) == ICON_HEIGHT * 2
+        assert all(len(row) == ICON_WIDTH for row in icon.rows)
+        for ch, color in icon.palette.items():
+            assert len(ch) == 1 and color.startswith("#") and len(color) == 7
+        rendered = render_pixel_icon(name, bg="#111111")
+        assert len(rendered) == ICON_HEIGHT
 
 
 def test_existing_config_backfills_missing_companion_assets(
@@ -82,10 +81,7 @@ def test_existing_config_backfills_missing_companion_assets(
     for name in ("chat.md",):
         assert (prompts / name).is_file()
         assert (prompts / name).read_text(encoding="utf-8").strip()
-    for state in STATES:
-        gif = root / "companion" / "gifs" / f"lain_{state}.gif"
-        with gif.open("rb") as file:
-            assert file.read(6) in (b"GIF87a", b"GIF89a")
+    assert not (root / "companion" / "gifs").exists()
 
 
 def test_init_rejects_home_workspace_and_skills_symlink(

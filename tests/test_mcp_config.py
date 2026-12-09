@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -14,6 +15,14 @@ from agent.mcp.config import (
     server_from_fields,
 )
 from agent.mcp.manager import MCPManager
+from agent.mcp.manager import build_management_tools
+
+
+def test_mcp_add_description_scopes_persistent_credentials() -> None:
+    add = next(tool for tool in build_management_tools(MagicMock()) if tool.name == "mcp_add")
+    assert "bearer or stdio credential" in add.description
+    assert "Global MCP servers require persistent credentials" not in add.description
+    assert "OAuth" in add.description
 
 
 def test_server_fields_reject_plaintext_token_and_bad_url() -> None:
@@ -288,7 +297,7 @@ def test_invalid_utf8_catalog_is_reported_and_never_overwritten(tmp_path):
 ])
 def test_remote_alias_is_stable_and_fits_maximum_server_name(remote):
     import re
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
 
     server = "s" * 33
     config = server_from_fields(name=server, transport="stdio", command="fixture")
@@ -301,7 +310,7 @@ def test_remote_alias_is_stable_and_fits_maximum_server_name(remote):
 
 
 def test_remote_aliases_are_unique_for_normalization_and_truncation():
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
 
     names = ["read.file", "read_file", "read file", "读取文件", "read-file",
              "x" * 100 + "a", "x" * 100 + "b"]
@@ -312,6 +321,6 @@ def test_remote_aliases_are_unique_for_normalization_and_truncation():
 
 @pytest.mark.parametrize("name", ["", "\ud800"])
 def test_unsafe_remote_names_have_explicit_mapping_errors(name):
-    from agent.mcp.names import external_tool_name
+    from agent.mcp.contracts import external_tool_name
     with pytest.raises(ValueError, match="remote tool name"):
         external_tool_name("local", name)

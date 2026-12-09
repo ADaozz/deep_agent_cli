@@ -11,6 +11,7 @@ SKILLS_ROOT = "/skills"
 
 class ExecutionMode(StrEnum):
     SANDBOXED = "SANDBOXED"
+    REMOTE_SSH = "REMOTE_SSH"
     CUSTOM = "CUSTOM"
 
 

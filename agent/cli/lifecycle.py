@@ -171,6 +171,10 @@ class AppLifecycle:
             manager.cancel_pending_connections()
         if self.state.running:
             self.runner.request_cancel()
+        else:
+            tasks = getattr(self.runner, "tasks", None)
+            if tasks is not None:
+                tasks.cancel_all()
         self._owners_signalled = True
 
     async def shutdown(self, *, task_timeout: float = 2.0) -> None:
@@ -204,36 +208,15 @@ class AppLifecycle:
         for task, stop in snapshot:
             if stop is TaskStop.CANCEL and not task.done():
                 task.cancel()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + task_timeout
+        pending_tasks = [task for task, _stop in snapshot if not task.done()]
+        if pending_tasks and task_timeout > 0:
+            await asyncio.wait(pending_tasks, timeout=task_timeout)
         unfinished: list[str] = []
         failures: list[TaskCleanupFailure] = []
-        for task, stop in snapshot:
-            kind = "cancel" if stop is TaskStop.CANCEL else "observe"
+        for task, _stop in snapshot:
             if task.done():
                 self._capture_done(task)
-                continue
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                unfinished.append(task.get_name())
-                failures.append(TaskCleanupFailure(task.get_name(), "timeout"))
-                continue
-            try:
-                await asyncio.wait_for(asyncio.shield(task), remaining)
-            except asyncio.TimeoutError:
-                unfinished.append(task.get_name())
-                failures.append(TaskCleanupFailure(task.get_name(), "timeout"))
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-                if not task.done():
-                    unfinished.append(task.get_name())
-                    failures.append(TaskCleanupFailure(task.get_name(), kind))
-            except Exception:
-                self._capture_done(task)
-                if not task.done():
-                    unfinished.append(task.get_name())
             else:
-                self._capture_done(task)
+                unfinished.append(task.get_name())
+                failures.append(TaskCleanupFailure(task.get_name(), "timeout"))
         return unfinished, failures

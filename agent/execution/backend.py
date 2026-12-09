@@ -7,17 +7,19 @@ and ``full-access`` mounts are decided here; pool reuse does not change them.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
 import uuid
 
-from deepagents.backends import FilesystemBackend
 from deepagents.backends.protocol import BackendProtocol, ExecuteResponse, SandboxBackendProtocol
 
-from agent.execution.filesystem import WorkspaceCompositeBackend
+from agent.core.io_atomic import ensure_private_runtime_dir
+from agent.execution.filesystem import LineNumberedFilesystemBackend, WorkspaceCompositeBackend
 from agent.execution.layout import WORKER_SANDBOX_PATH
-from agent.execution.ports import ManagedExecutor
+from agent.execution.ports import ManagedExecutor, PooledExecutionMixin
 from agent.execution.layout import (
     FIXED_PATH,
     NETWORK_FILES,
@@ -33,13 +35,14 @@ from agent.execution.layout import (
     _validate_config,
     _validated_skills_dir,
     ensure_sandbox_state_dirs,
+    sandbox_config_dir,
     sandbox_environment,
 )
 from agent.execution.process import LocalExecuteResponse, _effective_timeout, _run_in_sandbox
 from agent.execution.policy import sandbox_workspace_root
 from agent.execution.types import ExecutionMode, SandboxUnavailableError, SKILLS_ROOT
 from agent.execution.policy import SandboxConfig
-from agent.execution.mounts import effective_user_mounts
+from agent.execution.policy import effective_user_mounts
 from agent.execution.pool import SandboxPool, SandboxStartError
 
 
@@ -55,7 +58,7 @@ class BackendSelection:
     warning: str = ""
 
 
-class BubblewrapBackend(FilesystemBackend, SandboxBackendProtocol, ManagedExecutor):
+class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, SandboxBackendProtocol, ManagedExecutor):
     """文件系统 backend，命令执行由 Bubblewrap 隔离。"""
 
     def __init__(self, config: SandboxConfig, *, executable: str) -> None:
@@ -67,10 +70,25 @@ class BubblewrapBackend(FilesystemBackend, SandboxBackendProtocol, ManagedExecut
         self.executable = executable
         self._env = sandbox_environment(self.config)
         self._sandbox_id = f"bwrap-{uuid.uuid4().hex[:8]}"
+        self._sandbox_env_provider = None
+        self._redaction_provider = None
+        self._redaction_hold_hooks = None
         self.pool = SandboxPool(lambda network: self.worker_args(network))
 
+    def set_secret_provider(
+        self,
+        sandbox_env_provider=None,
+        redaction_provider=None,
+        redaction_hold_hooks=None,
+    ) -> None:
+        """Bind store-level sandbox credential & redaction providers (not per-turn state)."""
+        self._sandbox_env_provider = sandbox_env_provider
+        self._redaction_provider = redaction_provider
+        self._redaction_hold_hooks = redaction_hold_hooks
+
     def reconfigure(self, config: SandboxConfig, skills: Path | None, environment: dict[str, str]) -> None:
-        self.pool.shutdown("sandbox mode changed")
+        if not self.pool.shutdown("sandbox mode changed"):
+            raise RuntimeError("previous sandbox did not confirm termination")
         self.config = config
         self.skills_dir = skills
         self._env = environment
@@ -108,6 +126,8 @@ class BubblewrapBackend(FilesystemBackend, SandboxBackendProtocol, ManagedExecut
         if not network:
             args.append("--unshare-net")
         if self.config.mode == "full-access":
+            ensure_sandbox_state_dirs(self.config)
+            ensure_private_runtime_dir(sandbox_config_dir(self.config))
             args += _host_root_mirror_args(
                 self.workspace_root,
                 _full_access_created_dirs(self.config, self.workspace_root, self.skills_dir),
@@ -160,24 +180,45 @@ class BubblewrapBackend(FilesystemBackend, SandboxBackendProtocol, ManagedExecut
         args += ["--chdir", self.workspace_root, "--"]
         return args
 
-    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+    def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        yield_time: float | None = None,
+        stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
+    ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
-            return ExecuteResponse("Error: Command must be a non-empty string.", 1, False)
+            return LocalExecuteResponse(
+                "Error: Command must be a non-empty string.", 1, False, termination_reason="spawn_error",
+            )
         from agent.execution.network import get_execute_network
 
         effective_timeout = _effective_timeout(timeout, self.config.timeout_seconds)
         pool = self.pool
         try:
-            return pool.run(get_execute_network(), lambda sandbox: _run_in_sandbox(
+            network = get_execute_network()
+            return pool.run(network, lambda sandbox: _run_in_sandbox(
                 pool, sandbox, command,
                 timeout=effective_timeout,
                 max_output_bytes=self.config.max_output_bytes,
                 workspace=self.config.workspace,
+                yield_time=yield_time,
+                stdin_mode=stdin_mode,
+                network=network,
+                sandbox_mode=self.config.mode,
+                secret_refs=secret_refs,
+                sandbox_env_provider=self._sandbox_env_provider,
+                redaction_provider=self._redaction_provider,
+                redaction_hold_hooks=self._redaction_hold_hooks,
             ))
         except SandboxStartError as exc:
             return LocalExecuteResponse(
                 f"Error: sandbox failed to start: {exc}", 1, False, termination_reason="spawn_error",
             )
+        except ValueError as exc:
+            return LocalExecuteResponse(f"Error: {exc}", 1, False, termination_reason="spawn_error")
 
 
 def select_backend(config: SandboxConfig, *, check: bool = True) -> BackendSelection:

@@ -8,7 +8,7 @@ from agent.tools.human_input import (
     Recommendation,
     build_human_input_tools,
 )
-from agent.tools.human_interaction import (
+from agent.tools.human_input import (
     FIELD_TYPES,
     normalize_interaction_request,
     resume_values,

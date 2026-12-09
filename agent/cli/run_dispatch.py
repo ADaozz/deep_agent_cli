@@ -52,12 +52,20 @@ class RunDispatch:
         state: CliState,
         invalidate: Callable[[], None],
         _call_in_run_epoch: Callable[..., Any],
+        secret_buffer: Buffer | None = None,
+        clear_secret_buffer: Callable[[], None] | None = None,
+        is_process_attached: Callable[[], bool] | None = None,
+        send_process_input: Callable[..., bool] | None = None,
     ) -> None:
         self.execute_command = execute_command
         self._on_event_thread = _on_event_thread
         self._run_blocking = _run_blocking
         self._working_messages = _working_messages
         self.buffer = buffer
+        self.secret_buffer = secret_buffer
+        self._clear_secret_buffer = clear_secret_buffer or (lambda: None)
+        self._is_process_attached = is_process_attached or (lambda: False)
+        self._send_process_input = send_process_input
         self.command_by_name = command_by_name
         self.dialogs = dialogs
         self.drafts = drafts
@@ -81,8 +89,48 @@ class RunDispatch:
         completion = state.current_completion or state.completions[0]
         buffer.apply_completion(completion)
         self.slash_completer.accepted_text = buffer.document.text_before_cursor
+        self.slash_completer.subcommand_command = None
         self.invalidate()
         return True
+
+    def _trigger_subcommand_completion(self, buffer: Buffer) -> bool:
+        """Explicitly open Stage 2 subcommand completions (or reopen Stage 1) on Tab."""
+        if self.dialogs.current is not None or self._is_process_attached():
+            return False
+        if buffer.complete_state is not None and buffer.complete_state.completions:
+            return False
+        doc = buffer.document
+        if doc.text_after_cursor:
+            return False
+        before = doc.text_before_cursor
+        if not before.startswith("/") or "\n" in before:
+            return False
+        if " " not in before:
+            name = before[1:]
+            if name and self.slash_completer.has_subcommands(name):
+                self.slash_completer.accepted_text = None
+                self.slash_completer.subcommand_command = name
+                buffer.insert_text(" ", fire_event=False)
+                buffer.start_completion(select_first=False)
+                self.invalidate()
+                return True
+            if not name or name not in self.command_by_name:
+                self.slash_completer.accepted_text = None
+                self.slash_completer.subcommand_command = None
+                buffer.start_completion(select_first=False)
+                self.invalidate()
+                return True
+            return False
+        name, arg = before[1:].split(" ", 1)
+        if " " in arg:
+            return False
+        if self.slash_completer.has_subcommands(name, arg):
+            self.slash_completer.accepted_text = None
+            self.slash_completer.subcommand_command = name
+            buffer.start_completion(select_first=False)
+            self.invalidate()
+            return True
+        return False
 
     def submit_enter(self, now: float) -> None:
         previous = self.run_view.last_queue_enter
@@ -110,8 +158,23 @@ class RunDispatch:
 
     def _submit_buffer(self, queue_mode: str) -> None:
         self.slash_completer.accepted_text = None
+        self.slash_completer.subcommand_command = None
         if self.sessions().waiting:
             self.set_status(self.sessions().wait_status(), transient=False)
+            return
+        if self.dialogs.current is not None and self.dialogs.current.accepts_secret:
+            raw_secret = self.secret_buffer.text if self.secret_buffer is not None else ""
+            self._clear_secret_buffer()
+            complete = self.dialogs.current.accept_secret(raw_secret)
+            if complete:
+                self.interaction_flow()._finish_interaction()
+            self.invalidate()
+            return
+        if self.dialogs.current is not None and not self.dialogs.current.accepts_text:
+            complete = self.dialogs.current.accept("")
+            if complete:
+                self.interaction_flow()._finish_interaction()
+            self.invalidate()
             return
         displayed = self.buffer.text.strip()
         if self.drafts.skill.has_invalid_marker(displayed):
@@ -146,6 +209,14 @@ class RunDispatch:
                 self._reset_submitted_buffer(text)
             if complete:
                 self.interaction_flow()._finish_interaction()
+            self.invalidate()
+            return
+        if self._is_process_attached() and self._send_process_input is not None:
+            raw_line = self.buffer.text
+            self.buffer.reset(append_to_history=False)
+            self.drafts.pasted.clear()
+            self.drafts.skill.clear()
+            self._send_process_input(chars=raw_line + "\n", action="write")
             self.invalidate()
             return
         if not text and not self.state.attachments:

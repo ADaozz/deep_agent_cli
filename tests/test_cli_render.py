@@ -8,6 +8,7 @@ from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.layout.containers import WindowAlign
+from prompt_toolkit.utils import get_cwidth
 
 import asyncio
 import logging
@@ -49,7 +50,7 @@ from agent.runtime.contracts import RunEvent, RunResult, TurnTiming
 from agent.sessions.store import SessionStore
 from agent.sessions.transcript import messages_to_transcript
 from agent.sessions.contracts import TranscriptBlock
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from agent.bootstrap.factory import DEFAULT_FS_TOOLS, create_agent
 from tests.cli_support import (
     paint as _paint,
@@ -80,6 +81,20 @@ def test_interaction_keeps_user_context() -> None:
     assert "Deployment requires a target" in rendered
 
 
+def test_warning_emoji_variation_selector_is_normalized_for_display_only() -> None:
+    content = "⚠️ Warning: disk usage is above the configured threshold"
+    block = MessageBlock(kind="assistant", content=content)
+    rendered = _plain(render_transcript(CliState(blocks=[block]), 40))
+
+    assert "⚠️" not in rendered
+    assert "⚠ Warning" in rendered
+    assert block.content == content
+    for line in rendered.splitlines():
+        # Rich and prompt_toolkit must agree on every visible cell.
+        assert cell_len(line) == get_cwidth(line)
+    assert _capture(Text("⚠️"), 40) == "⚠"
+
+
 def test_user_bubble_has_prefix_and_colored_blank_rows(monkeypatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
     rendered = _capture(_message(MessageBlock(kind="user", content="hello"), False)[0], 30)
@@ -87,11 +102,11 @@ def test_user_bubble_has_prefix_and_colored_blank_rows(monkeypatch) -> None:
     assert len(lines) == 5
     assert _plain(lines[0]).strip() == ""
     assert _plain(lines[-1]).strip() == ""
-    assert "48;2;48;48;48" not in lines[0] + lines[-1]
+    assert "48;2;35;25;48" not in lines[0] + lines[-1]
     assert _plain(lines[1]).strip() == ""
     assert _plain(lines[2]).lstrip().startswith("› hello")
     assert _plain(lines[3]).strip() == ""
-    assert all("48;2;48;48;48" in line for line in lines[1:-1])
+    assert all("48;2;35;25;48" in line for line in lines[1:-1])
 
 
 def test_user_bubbles_have_one_external_blank_row_between_messages() -> None:
@@ -101,7 +116,7 @@ def test_user_bubbles_have_one_external_blank_row_between_messages() -> None:
     state.add_user("second")
     state.blocks.append(MessageBlock(kind="assistant", content="after"))
     lines = render_transcript(state, 40).splitlines()
-    colored = [index for index, line in enumerate(lines) if "48;2;48;48;48" in line]
+    colored = [index for index, line in enumerate(lines) if "48;2;35;25;48" in line]
     before = next(index for index, line in enumerate(lines) if _plain(line).strip() == "before")
     after = next(index for index, line in enumerate(lines) if _plain(line).strip() == "after")
     assert len(colored) == 6
@@ -244,7 +259,7 @@ def test_running_tools_use_green_spinner_and_completed_tools_green_dot() -> None
     running = ToolBlock("call", "execute", {"command": "pwd"}, status="running")
     title = _tool(running, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    assert title.spans[0].style == "green"
+    assert title.spans[0].style == "#7ee2b8"
 
     for status in ("running", "completed"):
         explore = ToolBlock("list", "ls", {}, status=status)
@@ -252,7 +267,7 @@ def test_running_tools_use_green_spinner_and_completed_tools_green_dot() -> None
         expanded_title = _tool(explore, True).renderable.renderables[0]
         for item in (collapsed_title, expanded_title):
             assert item.plain.lstrip()[0] in ("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if status == "running" else "•")
-            assert item.spans[0].style == "green"
+            assert item.spans[0].style == "#7ee2b8"
 
 
 def test_cli_rejects_keybindings_inside_workspace(tmp_path) -> None:
@@ -275,13 +290,13 @@ def test_command_panel_keeps_title_color_spacing_and_wrapped_body_indentation() 
         heading = next(i for i, row in enumerate(rows) if "".join(value for _, value in row).rstrip() == "/mcp")
         title = rows[heading]
         assert "".join(value for _, value in title).rstrip() == "/mcp"
-        assert any("ansimagenta" in style and "/" in value for style, value in title)
+        assert any("c084fc" in style.lower() and "/" in value for style, value in title)
         assert not "".join(value for _, value in rows[heading + 1]).strip()
         body_rows = rows[heading + 2:]
         assert all(text.startswith("  ") for row in body_rows if (text := "".join(
             value for _, value in row
         )).strip())
-        assert "".join(value for row in body_rows for style, value in row if "ansigreen" in style) == "connected"
+        assert "".join(value for row in body_rows for style, value in row if "7ee2b8" in style.lower()) == "connected"
 
 
 def test_resume_menu_lists_sessions_with_content(tmp_path) -> None:
@@ -539,7 +554,7 @@ def test_explore_preview_shows_only_last_five_in_order(count: int) -> None:
         assert " more" not in rendered
     assert f"└ Read file-{count - 1}.py" in rendered
     assert lines[-1].strip() == "Ctrl+O to expand"
-    assert group.renderables[-1].style == "dim"
+    assert group.renderables[-1].style == "#96829b"
 
 
 def test_running_explore_group_does_not_fill_terminal_width() -> None:
@@ -626,7 +641,7 @@ def test_failed_execute_shows_real_exit_code_command_and_compact_output() -> Non
     block = state.blocks[0]
     assert isinstance(block, ToolBlock) and block.exit_code == 7
     collapsed = _plain(render_transcript(state, 100))
-    assert "• Failed (exit 7) git push origin main" in collapsed
+    assert "• ▾ Failed (exit 7) git push origin main" in collapsed
     assert "└ output" in collapsed
     assert "detail 9" in collapsed
     assert "detail 0" not in collapsed
@@ -765,16 +780,12 @@ def test_non_command_failure_preserves_wrapped_indentation(width, expanded) -> N
 
 
 @pytest.mark.parametrize("width", [20, 40, 80])
-@pytest.mark.parametrize("name", ["start_task", "web_search"])
+@pytest.mark.parametrize("name", ["web_search"])
 def test_generic_tool_card_title_preserves_wrapped_indentation(width, name) -> None:
-    """SubAgent and other generic cards share the same title wrap/indent path."""
+    """Non-SubAgent generic cards keep the shared multi-line title wrap/indent path."""
     long = "x" * 180
-    if name == "start_task":
-        args = {"description": f"Do carefully: {long}"}
-        marker = "SubAgent"
-    else:
-        args = {"query": long}
-        marker = "Searching"
+    args = {"query": long}
+    marker = "Searching"
     block = ToolBlock("wrap", name, args, status="running")
     lines = [line.rstrip() for line in _plain(_capture(_tool(block, False, width), width)).splitlines() if line.strip()]
     assert any(marker in line for line in lines)
@@ -782,6 +793,20 @@ def test_generic_tool_card_title_preserves_wrapped_indentation(width, name) -> N
     assert wrapped, lines
     assert all(cell_len(line) < width for line in lines)
     assert "xxxx" in "".join(line.strip() for line in lines)
+
+
+@pytest.mark.parametrize("width", [20, 40, 80])
+def test_subagent_card_title_stays_single_line_across_widths(width) -> None:
+    """SubAgent cards truncate long descriptions to a single bounded line."""
+    long = "x" * 180
+    block = ToolBlock("wrap", "start_task", {"description": f"Do carefully: {long}"}, status="running")
+    lines = [line.rstrip() for line in _plain(_capture(_tool(block, False, width), width)).splitlines() if line.strip()]
+    assert len(lines) == 1, lines
+    assert "SubAgent" in lines[0]
+    assert cell_len(lines[0]) < width
+    if width >= 40:
+        assert lines[0].endswith("…")
+        assert "Do carefully:" in lines[0]
 
 
 def test_explore_group_keeps_last_five_and_surfaces_older_failures() -> None:
@@ -796,7 +821,7 @@ def test_explore_group_keeps_last_five_and_surfaces_older_failures() -> None:
     assert "└ Read file-7.py" in rendered
     assert "Failed Reading file-0.py: Error: permission denied" in rendered
     assert "Failed Failed" not in rendered
-    assert group.renderables[1].spans[0].style == "#888888"
+    assert group.renderables[1].spans[0].style == "#96829b"
 
 
 def test_explore_group_caps_failure_preview_and_terminal_width() -> None:
@@ -821,14 +846,14 @@ def test_approval_pane_shows_command_and_network() -> None:
     }])
     rendered = re.sub(r"\x1b\[[0-9;]*m", "", render_interaction(controller, 80))
     assert command in " ".join(rendered.split())
-    assert "Network: ON" in rendered
-    assert "Approve tool call?" in rendered
+    assert "Network access: internet, localhost and LAN" in rendered
+    assert "Approval required" in rendered
     state = CliState(blocks=[ToolBlock(
         tool_call_id="ex-1", name="execute",
         arguments={"command": command, "network": True},
         status="waiting",
     )])
-    assert "Running python -m pytest tests/test_cli.py" in render_transcript(state, 120)
+    assert "Running python -m pytest tests/test_cli.py" in _plain(render_transcript(state, 120))
 
 
 def test_tool_render_is_compact_then_expandable() -> None:
@@ -839,7 +864,7 @@ def test_tool_render_is_compact_then_expandable() -> None:
         output="\n".join(f"line {index}" for index in range(30)),
         status="completed",
     )])
-    collapsed = render_transcript(state, 80)
+    collapsed = _plain(render_transcript(state, 80))
     assert "Ran pytest tests/" in collapsed
     assert "└ output" in collapsed
     assert "27 earlier output lines hidden" in collapsed
@@ -1053,13 +1078,13 @@ def test_execute_card_hides_known_completion_footer(status, artifact, output, sy
 
 
 @pytest.mark.parametrize(("status", "reason", "color"), [
-    ("completed", None, "green"),
-    ("waiting", None, "yellow"),
-    ("interrupted", None, "#888888"),
-    ("error", None, "#888888"),
-    ("error", "timeout", "#888888"),
-    ("error", "cancelled", "#888888"),
-    ("error", "spawn_error", "#888888"),
+    ("completed", None, "#7ee2b8"),
+    ("waiting", None, "#f6c177"),
+    ("interrupted", None, "#96829b"),
+    ("error", None, "#96829b"),
+    ("error", "timeout", "#96829b"),
+    ("error", "cancelled", "#96829b"),
+    ("error", "spawn_error", "#96829b"),
 ])
 def test_execute_status_marker_colors(status, reason, color) -> None:
     block = ToolBlock(
@@ -1072,7 +1097,7 @@ def test_execute_status_marker_colors(status, reason, color) -> None:
     assert title.plain.startswith("• ")
 
 
-def test_edit_waiting_shows_short_diff_preview() -> None:
+def test_edit_waiting_shows_summary_only_without_guessed_lines() -> None:
     old = "\n".join(f"keep-{index}" for index in range(20))
     new = "replaced"
     state = CliState(blocks=[ToolBlock(
@@ -1082,21 +1107,16 @@ def test_edit_waiting_shows_short_diff_preview() -> None:
         status="waiting",
     )])
     rendered = _plain(render_transcript(state, 80))
-    assert "Editing /workspace/tests/test_cache.py" in rendered
-    assert "waiting for input" in rendered
+    assert "• ▾ Editing /workspace/tests/test_cache.py — waiting for input" in rendered
     assert "--- a/workspace/tests/test_cache.py" not in rendered
     assert "+++ b/workspace/tests/test_cache.py" not in rendered
     assert "@@" not in rendered
-    assert "- keep-0" in rendered
-    assert "keep-15" not in rendered
-    assert "Ctrl+R to review" in rendered
+    assert "?" not in rendered
+    assert "- keep-0" not in rendered
     for flag in ("diffs_expanded", "tools_expanded"):
         expanded = _plain(render_transcript(CliState(blocks=state.blocks, **{flag: True}), 80))
-        assert "DeepAgentCLI" in expanded
-        assert "waiting for input" in expanded
-        assert "keep-15" in expanded
-        assert "hidden" not in expanded
-        assert "--- a/workspace/tests/test_cache.py" not in expanded
+        assert "• ▾ Editing /workspace/tests/test_cache.py — waiting for input" in expanded
+        assert "?" not in expanded
 
 
 def test_edit_preview_excludes_context_and_metadata_lines() -> None:
@@ -1108,6 +1128,7 @@ def test_edit_preview_excludes_context_and_metadata_lines() -> None:
             "old_string": "first\nsecond\nthird",
             "new_string": "first\nchanged\nthird",
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )])
     rendered = _plain(render_transcript(state, 100))
@@ -1129,14 +1150,15 @@ def test_edit_counts_are_colored_and_changed_lines_are_numbered(monkeypatch) -> 
             "old_string": "first\nsecond\nthird",
             "new_string": "first\nchanged\nthird",
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = render_transcript(CliState(blocks=[block]), 100)
     plain = _plain(rendered)
     assert "2- second" in plain
     assert "2+ changed" in plain
-    assert re.search(r"\x1b\[38;2;19;161;14m\+1\x1b\[0m", rendered)
-    assert re.search(r"\x1b\[38;2;197;15;31m-1\x1b\[0m", rendered)
+    assert re.search(r"\x1b\[38;2;126;226;184m\+1\x1b\[0m", rendered)
+    assert re.search(r"\x1b\[38;2;255;107;157m-1\x1b\[0m", rendered)
     expanded = _plain(render_transcript(CliState(blocks=[block], diffs_expanded=True), 100))
     assert "2- second" in expanded
     assert "2+ changed" in expanded
@@ -1147,28 +1169,34 @@ def test_consecutive_edits_to_same_file_share_one_card_and_review() -> None:
     blocks = [ToolBlock(
         tool_call_id=f"edit-{index}", name="edit",
         arguments={"file_path": path, "old_string": f"old {index}", "new_string": f"entry {index}"},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     ) for index in range(4)]
     state = CliState(blocks=blocks)
     rendered = _plain(render_transcript(state, 100))
     assert rendered.count(f"Edited {path}") == 1
     assert f"Edited {path} (+4 -4)" in rendered
-    for index in range(2):
+    # Four same-line edits share one ordered body and one head_lines budget.
+    for index in range(3):
         assert f"+ entry {index}" in rendered
-    assert "+ entry 2" not in rendered
+    assert "- old 0" in rendered
+    assert "+ entry 3" not in rendered
     assert "4 changed lines hidden" in rendered
+    assert "snippet line numbers" not in rendered
     expanded = _plain(render_transcript(CliState(blocks=blocks, diffs_expanded=True), 100))
     assert "DeepAgentCLI" in expanded
     assert expanded.count(f"Edited {path}") == 1
     for index in range(4):
         assert f"+ entry {index}" in expanded
+        assert f"- old {index}" in expanded
     assert "hidden" not in expanded
 
 
-def test_grouped_edits_identify_independent_snippet_line_numbers() -> None:
+def test_grouped_edits_use_one_sorted_file_line_body() -> None:
     blocks = [ToolBlock(
         f"edit-{index}", "edit",
         {"file_path": "/workspace/App.vue", "old_string": old, "new_string": new},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     ) for index, (old, new) in enumerate([
         ("context\nold first", "context\nnew first"),
@@ -1176,61 +1204,60 @@ def test_grouped_edits_identify_independent_snippet_line_numbers() -> None:
     ])]
     rendered = _plain(render_transcript(CliState(blocks=blocks), 100))
     assert rendered.count("Edited /workspace/App.vue") == 1
-    assert rendered.index("Edit 1 · snippet line numbers") < rendered.index("2+ new first")
-    assert rendered.index("2+ new first") < rendered.index("2- old first")
-    assert rendered.index("2- old first") < rendered.index("Edit 2 · snippet line numbers")
-    assert rendered.index("Edit 2 · snippet line numbers") < rendered.index("1+ new second")
     assert rendered.index("1+ new second") < rendered.index("1- old second")
+    assert rendered.index("1- old second") < rendered.index("2+ new first")
+    assert rendered.index("2+ new first") < rendered.index("2- old first")
     assert "(+2 -2)" in rendered
+    assert "snippet line numbers" not in rendered
     expanded = _plain(render_transcript(CliState(blocks=blocks, tools_expanded=True), 100))
     assert expanded.count("Edited /workspace/App.vue") == 1
-    assert expanded.count("snippet line numbers") == 2
+    assert "snippet line numbers" not in expanded
 
 
 def test_edit_group_merges_across_files_until_message() -> None:
-    def edit(identifier: str, path: str, new: str = "y") -> ToolBlock:
+    def edit(identifier: str, path: str, new: str = "y", line: int = 1) -> ToolBlock:
         return ToolBlock(
             tool_call_id=identifier, name="edit",
             arguments={"file_path": path, "old_string": "x", "new_string": new},
+            artifact={"edit_start_lines": [line], "edit_occurrences": 1},
             status="completed",
         )
 
     path = "/workspace/report.md"
     state = CliState(blocks=[
-        edit("one", path, "first"), edit("other", "/workspace/other.md"), edit("two", path, "second"),
-        MessageBlock(kind="assistant", content="done"), edit("three", path),
+        edit("one", path, "first", 1), edit("other", "/workspace/other.md", "y", 2), edit("two", path, "second", 5),
+        MessageBlock(kind="assistant", content="done"), edit("three", path, "y", 8),
     ])
     rendered = _plain(render_transcript(state, 100))
-    assert "Edited 2 files" in rendered
-    assert f"├ {path}" in rendered
-    assert "└ /workspace/other.md" in rendered
-    # Multi-file cards match create: latest edit per path, no Edit N headers.
-    assert "Edit 1 · snippet line numbers" not in rendered
+    assert "Edited 2 files (+3 -3)" in rendered
+    assert f"├ {path} (+2 -2)" in rendered
+    assert "└ /workspace/other.md (+1 -1)" in rendered
+    assert "snippet line numbers" not in rendered
+    assert "+ first" in rendered
     assert "+ second" in rendered
-    assert "+ first" not in rendered
     assert rendered.count(f"Edited {path}") == 1
 
 
-def test_multi_file_edit_matches_create_latest_per_path() -> None:
-    """Same path twice inside a multi-file group: show latest only, like Created N files."""
+def test_multi_file_edit_aggregates_repeated_path() -> None:
+    """Same path twice inside a multi-file group shares one aggregated body."""
     edits = [
         ToolBlock("e1", "edit", {
             "file_path": "/workspace/a.md", "old_string": "x", "new_string": "first",
-        }, status="completed"),
+        }, artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed"),
         ToolBlock("e2", "edit", {
             "file_path": "/workspace/b.md", "old_string": "x", "new_string": "b",
-        }, status="completed"),
+        }, artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed"),
         ToolBlock("e3", "edit", {
             "file_path": "/workspace/a.md", "old_string": "y", "new_string": "second",
-        }, status="completed"),
+        }, artifact={"edit_start_lines": [5], "edit_occurrences": 1}, status="completed"),
     ]
     rendered = _plain(render_transcript(CliState(blocks=edits), 100))
-    assert "Edited 2 files (+2 -2)" in rendered
-    assert "├ /workspace/a.md (+1 -1)" in rendered
+    assert "Edited 2 files (+3 -3)" in rendered
+    assert "├ /workspace/a.md (+2 -2)" in rendered
     assert "└ /workspace/b.md (+1 -1)" in rendered
     assert "+ second" in rendered
-    assert "+ first" not in rendered
-    assert "Edit 1 · snippet line numbers" not in rendered
+    assert "+ first" in rendered
+    assert "snippet line numbers" not in rendered
     assert "⋮" not in rendered
 
 
@@ -1260,9 +1287,86 @@ def test_multi_file_tree_matches_subagent_frame_and_marks_only_omitted_files() -
     assert all("│" not in line for line in last_body)
     assert "⋮" not in "\n".join(last_body)
     assert "changed lines hidden" in rendered
-    # Single-file create does not grow a tree or a ⋮.
+    # Single-file create uses the same last-sibling └ body.
     alone = _plain(render_transcript(CliState(blocks=[blocks[0]]), 100))
-    assert "├ " not in alone and "└ " not in alone and "⋮" not in alone
+    assert "└ " in alone and "├ " not in alone and "⋮" not in alone
+
+
+def test_single_create_and_overwrite_use_the_last_sibling_tree() -> None:
+    blocks = [
+        ToolBlock("create", "write", {"file_path": "/workspace/new.py", "content": "a\nb"},
+                  artifact={"operation": "create"}, status="completed"),
+        ToolBlock("overwrite", "write", {"file_path": "/workspace/old.py", "content": "a\nb"},
+                  artifact={"operation": "overwrite"}, status="completed"),
+    ]
+    created = _plain(render_transcript(CliState(blocks=[blocks[0]]), 100))
+    assert "Created /workspace/new.py (+2 -0)" in created
+    assert "└ " in created and "├ " not in created
+    assert "1+ a" in created and "2+ b" in created
+    overwritten = _plain(render_transcript(CliState(blocks=[blocks[1]]), 100))
+    assert "Wrote /workspace/old.py (+2 -0)" in overwritten
+    assert "└ " in overwritten and "├ " not in overwritten
+
+
+def test_single_edit_collapsed_shows_gutter_ellipsis_and_expand_hides_it() -> None:
+    old = "\n".join(f"line-{index}" for index in range(10))
+    block = ToolBlock(
+        "edit-tree", "edit",
+        {"file_path": "/workspace/app.py", "old_string": old, "new_string": "one\ntwo\nthree"},
+        artifact={"edit_start_lines": [24], "edit_occurrences": 1}, status="completed",
+    )
+    collapsed = _plain(render_transcript(
+        CliState(blocks=[block]), 100, limits=UiDisplayLimits(head_lines=4),
+    ))
+    assert "└ " in collapsed and "├ " not in collapsed
+    assert "24+ one" in collapsed and "24- line-0" in collapsed
+    assert "⋮" in collapsed
+    assert "… 9 changed lines hidden · Ctrl+R to review" in collapsed
+    expanded = _plain(render_transcript(
+        CliState(blocks=[block], diffs_expanded=True), 100, limits=UiDisplayLimits(head_lines=4),
+    ))
+    for index in range(10):
+        assert f"- line-{index}" in expanded
+    assert "⋮" not in expanded
+    assert "changed lines hidden" not in expanded
+
+
+def test_multi_overwrite_uses_tree_sections() -> None:
+    blocks = [
+        ToolBlock("w0", "write", {"file_path": "/workspace/a.py", "content": "a\nb"},
+                  artifact={"operation": "overwrite"}, status="completed"),
+        ToolBlock("w1", "write", {"file_path": "/workspace/b.py", "content": "c\nd"},
+                  artifact={"operation": "overwrite"}, status="completed"),
+    ]
+    rendered = _plain(render_transcript(CliState(blocks=blocks), 100))
+    assert "Wrote 2 files (+4 -0)" in rendered
+    assert "├ /workspace/a.py (+2 -0)" in rendered
+    assert "└ /workspace/b.py (+2 -0)" in rendered
+    assert "1+ a" in rendered and "2+ d" in rendered
+
+
+def test_mutation_tree_wraps_and_keeps_spines_continuous_at_any_width() -> None:
+    long = "x" * 160
+    blocks = [
+        ToolBlock("e0", "edit", {
+            "file_path": "/workspace/one.py", "old_string": "a", "new_string": f"first\n{long}",
+        }, artifact={"edit_start_lines": [4], "edit_occurrences": 1}, status="completed"),
+        ToolBlock("e1", "edit", {
+            "file_path": "/workspace/two.py", "old_string": "b", "new_string": f"second\n{long}",
+        }, artifact={"edit_start_lines": [9], "edit_occurrences": 1}, status="completed"),
+    ]
+    for width in (40, 60, 100):
+        for state in (CliState(blocks=blocks), CliState(blocks=blocks, diffs_expanded=True)):
+            rendered = _plain(render_transcript(state, width))
+            assert all(cell_len(line) <= width for line in rendered.splitlines())
+            lines = [line.rstrip() for line in rendered.splitlines() if line.strip()]
+            first_at = next(index for index, line in enumerate(lines) if "├ /workspace/one.py" in line)
+            last_at = next(index for index, line in enumerate(lines) if "└ /workspace/two.py" in line)
+            first_body = lines[first_at + 1:last_at]
+            assert first_body
+            assert all(line.lstrip().startswith("│") for line in first_body)
+            assert "x" in "\n".join(first_body)
+            assert "│" not in "\n".join(lines[last_at + 1:])
 
 
 def _diff_background_rows(rendered: str, color: str) -> list[str]:
@@ -1279,6 +1383,7 @@ def test_diff_background_covers_line_number_through_content_and_leaves_trail(mon
             "old_string": "old",
             "new_string": "x" * 80,
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     write = ToolBlock(
@@ -1291,13 +1396,13 @@ def test_diff_background_covers_line_number_through_content_and_leaves_trail(mon
         (render_transcript(CliState(blocks=[write]), 40), 39),
         (render_transcript(CliState(blocks=[write], tools_expanded=True), 40), 39),
     ):
-        green = _diff_background_rows(rendered, "0;95;0")
+        green = _diff_background_rows(rendered, "6;71;36")
         assert green
         # Line number shares the add/delete background; short rows stay under full width.
         assert any(row[:1].isdigit() for row in green)
         short = [row for row in green if len(row) < available]
         assert short
-        trail = _diff_background_rows(rendered, "12;12;12")
+        trail = _diff_background_rows(rendered, "18;14;24")
         assert trail
 
 
@@ -1313,11 +1418,11 @@ def test_large_write_preview_has_numbered_content_width_green_rows(monkeypatch) 
     plain = _plain(rendered)
     assert re.search(r"(?m)^\s+1\+ #!/usr/bin/env node", plain)
     assert re.search(r"(?m)^\s+2\+ /\*\*", plain)
-    assert "… 114 lines hidden · Ctrl+R to review" in plain
-    green_rows = _diff_background_rows(rendered, "0;95;0")
+    assert "… 114 changed lines hidden · Ctrl+R to review" in plain
+    green_rows = _diff_background_rows(rendered, "6;71;36")
     assert green_rows and any(row.startswith("1+") for row in green_rows)
     assert all(len(row) < 59 for row in green_rows)
-    assert _diff_background_rows(rendered, "12;12;12")
+    assert _diff_background_rows(rendered, "18;14;24")
 
     expanded = _plain(render_transcript(CliState(blocks=[block], diffs_expanded=True), 60))
     assert "DeepAgentCLI" in expanded
@@ -1332,19 +1437,22 @@ def test_edit_changed_rows_use_content_width_without_context(monkeypatch) -> Non
         "old_string": "keep\nold\nend",
         "new_string": "keep\nnew\nend",
     }
-    block = ToolBlock("edit-width", "edit", args, status="completed")
+    block = ToolBlock(
+        "edit-width", "edit", args,
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
+    )
     rendered = render_transcript(CliState(blocks=[block], diffs_expanded=True), 50)
     plain = _plain(rendered)
     assert re.search(r"(?m)^\s+2- old", plain)
-    assert re.search(r"(?m)^\s+2\+ new", plain)
+    assert re.search(r"(?m)^\s+└\s+2\+ new", plain)
     assert "keep" not in plain
     assert "end" not in plain
-    red = _diff_background_rows(rendered, "95;0;0")
-    green = _diff_background_rows(rendered, "0;95;0")
+    red = _diff_background_rows(rendered, "78;20;34")
+    green = _diff_background_rows(rendered, "6;71;36")
     assert green == ["2+ new"]
     assert red == ["2- old"]
     assert plain.index("2+ new") < plain.index("2- old")
-    assert _diff_background_rows(rendered, "12;12;12")
+    assert _diff_background_rows(rendered, "18;14;24")
 
 
 def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatch) -> None:
@@ -1354,16 +1462,19 @@ def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatc
         "old_string": "def foo():\n    return 1\n",
         "new_string": "def foo():\n    return 2\n",
     }
-    block = ToolBlock("edit-syntax", "edit", args, status="completed")
+    block = ToolBlock(
+        "edit-syntax", "edit", args,
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
+    )
     for rendered in (
         render_transcript(CliState(blocks=[block]), 80),
         render_transcript(CliState(blocks=[block], tools_expanded=True), 80),
     ):
-        assert "48;2;95;0;0" in rendered
-        assert "48;2;0;95;0" in rendered
-        # Dark+ keyword #569CD6 (38;2;86;156;214) survives on the diff bg.
+        assert "48;2;78;20;34" in rendered
+        assert "48;2;6;71;36" in rendered
+        # Lain Violet keyword #f18ab6 (38;2;241;138;182) survives on the diff bg.
         assert re.search(
-            r"\x1b\[[0-9;]*38;2;86;156;214[0-9;]*48;2;(?:95;0;0|0;95;0)m",
+            r"\x1b\[[0-9;]*38;2;241;138;182[0-9;]*48;2;(?:78;20;34|6;71;36)m",
             rendered,
         )
 
@@ -1372,7 +1483,7 @@ def test_python_diff_keeps_syntax_foreground_on_add_delete_background(monkeypatc
 @pytest.mark.parametrize("depth,green,red", [
     ("DEPTH_4_BIT", "42", "41"),
     ("DEPTH_8_BIT", "48;5;22", "48;5;52"),
-    ("DEPTH_24_BIT", "48;2;0;95;0", "48;2;95;0;0"),
+    ("DEPTH_24_BIT", "48;2;6;71;36", "48;2;78;20;34"),
 ])
 def test_edit_highlights_keep_red_and_green_in_terminal_output(view, depth, green, red) -> None:
     from io import StringIO
@@ -1383,10 +1494,10 @@ def test_edit_highlights_keep_red_and_green_in_terminal_output(view, depth, gree
 
     block = ToolBlock("edit-colors", "edit", {
         "file_path": "/workspace/example.py", "old_string": "old", "new_string": "new",
-    }, status="completed")
+    }, artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed")
     state = CliState(blocks=[block], diffs_expanded=view == "expanded")
     fragments, _ = TranscriptRenderer().render(state, 60)
-    for marker, color in (("+", "00af00"), ("-", "af0000")):
+    for marker, color in (("+", "5ce1a8"), ("-", "ff5585")):
         marked = "".join(text for style, text in fragments if color in style)
         assert marked == marker
     stream = StringIO()
@@ -1409,7 +1520,10 @@ def test_expanded_edit_keeps_changed_lines_on_the_original_card() -> None:
     }
     state = CliState(blocks=[
         MessageBlock(kind="user", content="nearby"),
-        ToolBlock("edit-expand", "edit", args, status="completed"),
+        ToolBlock(
+            "edit-expand", "edit", args,
+            artifact={"edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
+        ),
     ], diffs_expanded=True)
     rendered = _plain(render_transcript(state, 100))
     assert "DeepAgentCLI" in rendered
@@ -1429,6 +1543,7 @@ def test_edit_preview_pure_deletion_over_budget() -> None:
         tool_call_id="edit-del",
         name="edit",
         arguments={"file_path": "/workspace/f.md", "old_string": old, "new_string": ""},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     state = CliState(blocks=[block])
@@ -1450,6 +1565,7 @@ def test_edit_with_empty_old_string_stays_edited_and_keeps_review_diff() -> None
         tool_call_id="edit-add",
         name="edit",
         arguments={"file_path": "/workspace/f.md", "old_string": "", "new_string": new},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100))
@@ -1483,8 +1599,8 @@ def test_consecutive_creates_list_each_file_with_counts_and_preview() -> None:
     assert "└ /workspace/file-3.md (+1 -0)" in rendered
     assert "+ content 3" in rendered
     assert "⋮" not in rendered
-    assert re.search(r"\x1b\[38;2;19;161;14m\+1\x1b\[0m", colored)
-    assert re.search(r"\x1b\[38;2;197;15;31m-0\x1b\[0m", colored)
+    assert re.search(r"\x1b\[38;2;126;226;184m\+1\x1b\[0m", colored)
+    assert re.search(r"\x1b\[38;2;255;107;157m-0\x1b\[0m", colored)
     expanded = _plain(render_transcript(CliState(blocks=blocks, diffs_expanded=True), 100))
     assert "DeepAgentCLI" in expanded
     assert "Created 4 files" in expanded
@@ -1529,12 +1645,12 @@ def test_write_operation_artifact_controls_create_and_overwrite_titles() -> None
     edited = ToolBlock(
         "edit-old-empty", "edit",
         {"file_path": path, "old_string": "", "new_string": "hello"},
-        artifact={"operation": "create"}, status="completed",
+        artifact={"operation": "create", "edit_start_lines": [1], "edit_occurrences": 1}, status="completed",
     )
-    assert "• Created /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[created]), 100))
-    assert "• Wrote /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[overwritten]), 100))
-    assert "• write workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[unknown]), 100))
-    assert "• Edited /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[edited]), 100))
+    assert "• ▾ Created /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[created]), 100))
+    assert "• ▾ Wrote /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[overwritten]), 100))
+    assert "• ▾ write workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[unknown]), 100))
+    assert "• ▾ Edited /workspace/report.md (+1 -0)" in _plain(render_transcript(CliState(blocks=[edited]), 100))
 
 
 def test_file_mutation_normalizer_produces_semantics_and_compact_rows() -> None:
@@ -1554,7 +1670,7 @@ def test_file_mutation_normalizer_produces_semantics_and_compact_rows() -> None:
     assert normalize_file_mutation(deleted).operation == "delete"
     compact = normalize_file_mutation(overwritten).compact_lines
     assert len([line for line in compact if line.style == "add"]) == 4
-    assert compact[-1].text == "… 6 lines hidden · Ctrl+R to review"
+    assert compact[-1].text == "… 6 changed lines hidden · Ctrl+R to review"
     assert normalize_file_mutation(ToolBlock("legacy", "write", overwritten.arguments,
                                             status="completed")) is None
 
@@ -1575,6 +1691,7 @@ def test_edit_preview_many_deletions_keep_one_addition() -> None:
         tool_call_id="edit-floor-plus",
         name="edit",
         arguments={"file_path": "/workspace/file.md", "old_string": old, "new_string": "replaced"},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     state = CliState(blocks=[block])
@@ -1588,9 +1705,10 @@ def test_edit_preview_many_deletions_keep_one_addition() -> None:
     assert texts == [
         "+ replaced",
         *[f"- keep-{index}" for index in range(7)],
+        "   ⋮",
         "… 13 changed lines hidden · Ctrl+R to review",
     ]
-    assert "  ⋮" not in texts
+    assert "   ⋮" in texts
     expanded = _plain(render_transcript(CliState(blocks=[block], diffs_expanded=True), 100))
     assert "- keep-15" in expanded
     assert "+ replaced" in expanded
@@ -1604,6 +1722,7 @@ def test_edit_preview_many_additions_keep_one_deletion() -> None:
         tool_call_id="edit-floor-minus",
         name="edit",
         arguments={"file_path": "/workspace/file.md", "old_string": "keep", "new_string": new},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100, limits=UiDisplayLimits(head_lines=8)))
@@ -1617,9 +1736,10 @@ def test_edit_preview_many_additions_keep_one_deletion() -> None:
         "+ add-0",
         "- keep",
         *[f"+ add-{index}" for index in range(1, 7)],
+        "   ⋮",
         "… 13 changed lines hidden · Ctrl+R to review",
     ]
-    assert "  ⋮" not in texts
+    assert "   ⋮" in texts
 
 
 def test_edit_preview_under_budget_shows_all_without_hidden_hint() -> None:
@@ -1627,6 +1747,7 @@ def test_edit_preview_under_budget_shows_all_without_hidden_hint() -> None:
         tool_call_id="edit-small",
         name="edit",
         arguments={"file_path": "/workspace/notes.md", "old_string": "l1\nl2\nl3", "new_string": "n1\nn2"},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100, limits=UiDisplayLimits(head_lines=8)))
@@ -1656,6 +1777,7 @@ def test_edit_preview_pairs_same_number_add_before_delete() -> None:
                 "after"
             ),
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     lines = build_tool_preview(block).lines
@@ -1677,6 +1799,7 @@ def test_edit_preview_hunk_jumps_stay_unmarked() -> None:
             "old_string": f"old1\n{keep}\nold2",
             "new_string": f"new1\n{keep}\nnew2",
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100))
@@ -1696,6 +1819,7 @@ def test_edit_preview_single_hunk_never_shows_separator() -> None:
         tool_call_id="edit-single-hunk",
         name="edit",
         arguments={"file_path": "/workspace/notes.md", "old_string": "a\nb\nc", "new_string": "a\nb\nx"},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     texts = [_without_diff_number(line.text) for line in build_tool_preview(block).lines]
@@ -1713,6 +1837,7 @@ def test_edit_preview_hunk_jumps_do_not_consume_budget() -> None:
             "old_string": f"A\n{keep_p}\nB1\nB2\n{keep_q}\nD",
             "new_string": f"A2\n{keep_p}\nB\n{keep_q}\nD1\nD2",
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     texts = [_without_diff_number(line.text) for line in build_tool_preview(block, limits=UiDisplayLimits(head_lines=8)).lines]
@@ -1732,12 +1857,13 @@ def test_edit_preview_hidden_count_counts_only_changed_lines() -> None:
         tool_call_id="edit-hidden-count",
         name="edit",
         arguments={"file_path": "/workspace/file.md", "old_string": old, "new_string": keep},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     texts = [_without_diff_number(line.text) for line in build_tool_preview(block, limits=UiDisplayLimits(head_lines=8)).lines]
     changed = [text for text in texts if text.startswith(("-", "+"))]
     assert len(changed) == 8
-    assert "⋮" not in "".join(texts)
+    assert "   ⋮" in texts
     assert texts[-1] == "… 6 changed lines hidden · Ctrl+R to review"
 
 
@@ -1746,6 +1872,7 @@ def test_edit_preview_wraps_long_lines_before_terminal_edge() -> None:
         tool_call_id="edit-wide",
         name="edit",
         arguments={"file_path": "/workspace/f.md", "old_string": "short", "new_string": "x" * 200},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(_capture(_tool(block, False), 80))
@@ -1758,6 +1885,7 @@ def test_edit_preview_empty_new_string_still_shows_deletion() -> None:
         tool_call_id="edit-empty-new",
         name="edit",
         arguments={"file_path": "/workspace/f.md", "old_string": "foo", "new_string": ""},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100))
@@ -1770,6 +1898,7 @@ def test_edit_preview_empty_old_string_shows_addition() -> None:
         tool_call_id="edit-empty-old",
         name="edit",
         arguments={"file_path": "/workspace/f.md", "old_string": "", "new_string": "foo"},
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )
     rendered = _plain(render_transcript(CliState(blocks=[block]), 100))
@@ -1806,7 +1935,7 @@ def test_write_empty_file_has_no_fabricated_diff() -> None:
         tool_call_id="write-empty-created", name="write", arguments=args,
         artifact={"operation": "create"}, status="completed",
     )
-    assert "• Created /workspace/empty.md" in _plain(render_transcript(CliState(blocks=[created]), 100))
+    assert "• ▾ Created /workspace/empty.md" in _plain(render_transcript(CliState(blocks=[created]), 100))
 
 
 def test_edit_preview_counts_added_deleted() -> None:
@@ -1818,6 +1947,7 @@ def test_edit_preview_counts_added_deleted() -> None:
             "old_string": "a\nb\nc",
             "new_string": "a\nb\nc\nd\ne",
         },
+        artifact={"edit_start_lines": [1], "edit_occurrences": 1},
         status="completed",
     )])
     rendered = _plain(render_transcript(state, 100))
@@ -1967,14 +2097,14 @@ def test_mcp_failure_reuses_the_failure_card() -> None:
         assert "Host (outside sandbox)" not in rendered
     title = next(item for item in _tool(block, False).renderables if getattr(item, "plain", "").strip())
     assert title.plain.lstrip()[0] == "•"
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
 
 
 def test_mcp_running_card_uses_the_green_spinner() -> None:
     running = ToolBlock("mcp-run", "mcp__local__echo", {"q": "hi"}, status="running")
     title = _tool(running, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    assert title.spans[0].style == "green"
+    assert title.spans[0].style == "#7ee2b8"
     assert "mcp__local__echo" in title.plain
     assert "MCP ·" not in title.plain
     assert "— running" not in title.plain
@@ -2014,7 +2144,7 @@ def test_mcp_waiting_and_interrupted_cards_keep_status_marks() -> None:
     waiting = ToolBlock("mcp-wait", "mcp__local__echo", {"q": "hi"}, status="waiting")
     title = _tool(waiting, False).renderable.renderables[0]
     assert title.plain.lstrip()[0] == "•"
-    assert title.spans[0].style == "yellow"
+    assert title.spans[0].style == "#f6c177"
     assert "mcp__local__echo" in title.plain
     assert " — waiting for input" in title.plain
     assert "MCP ·" not in title.plain
@@ -2023,7 +2153,7 @@ def test_mcp_waiting_and_interrupted_cards_keep_status_marks() -> None:
         "mcp-stop", "mcp__local__echo", {"q": "hi"}, output="partial", status="interrupted",
     )
     title = _tool(interrupted, False).renderable.renderables[0]
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
     assert "mcp__local__echo" in title.plain
     assert " — interrupted (completion unconfirmed)" in title.plain
     rendered = _plain(_capture(_tool(interrupted, False), 100))
@@ -2076,10 +2206,12 @@ def test_mcp_card_restores_from_saved_transcript() -> None:
 
 
 def test_mcp_ambiguous_server_name_uses_identity_or_registered_name() -> None:
-    from agent.mcp.names import external_tool_name
+    import pytest
+    from agent.mcp.contracts import external_tool_name
 
-    registered = external_tool_name("my__srv", "search")
-    assert registered == "mcp__my__srv__search"
+    with pytest.raises(ValueError, match="invalid MCP server name"):
+        external_tool_name("my__srv", "search")
+    registered = "mcp__my__srv__search"
     block = ToolBlock("mcp-us", registered, {"q": "x"}, output="ok", status="completed")
     fallback = _plain(_capture(_tool(block, False), 120))
     assert registered in fallback
@@ -2238,15 +2370,16 @@ def test_write_and_delete_previews_use_real_schema() -> None:
         arguments={"file_path": "/workspace/out.txt", "content": "hello"},
         status="waiting",
     )]), 80)
-    assert "Writing workspace/out.txt" in write
-    assert "(+1 -0)" in write
-    assert "/dev/null" not in write
-    assert "+ hello" in _plain(write)
-    delete = render_transcript(CliState(blocks=[ToolBlock(
+    write_plain = _plain(write)
+    assert "Writing workspace/out.txt" in write_plain
+    assert "(+1 -0)" in write_plain
+    assert "/dev/null" not in write_plain
+    assert "+ hello" in write_plain
+    delete = _plain(render_transcript(CliState(blocks=[ToolBlock(
         tool_call_id="d1", name="delete",
         arguments={"file_path": "/workspace/out.txt"},
         status="waiting",
-    )]), 80)
+    )]), 80))
     assert "Deleting /workspace/out.txt" in delete
 
 
@@ -2262,7 +2395,7 @@ def test_large_new_file_preview_shows_semantic_summary_and_review() -> None:
     assert "(+302 -0)" in preview
     assert "+ # DeepSeek 接口调研报告" in preview
     assert "+ > 生成时间：待核实" in preview
-    assert "… 298 lines hidden · Ctrl+R to review" in preview
+    assert "… 298 changed lines hidden · Ctrl+R to review" in preview
     assert "--- /dev/null" not in preview
     assert "+++ b/workspace" not in preview
     assert "@@ -0,0" not in preview
@@ -2393,6 +2526,27 @@ def test_execute_completion_uses_artifact_instead_of_output_text() -> None:
     assert state.blocks[-1].exit_code == 2
 
 
+def test_execute_live_output_uses_artifact_raw_output() -> None:
+    state = CliState()
+    state.apply(RunEvent(type="tool_started", tool_call_id="exec-raw", name="execute"))
+    state.apply(RunEvent(
+        type="tool_completed", tool_call_id="exec-raw", name="execute",
+        content="raw line\n\nExit code: 2",
+        artifact={
+            "output": "raw line",
+            "exit_code": 2,
+            "truncated": False,
+            "termination_reason": None,
+        },
+        is_error=True,
+    ))
+    block = state.blocks[-1]
+    assert isinstance(block, ToolBlock)
+    assert block.output == "raw line"
+    assert block.exit_code == 2
+    assert block.is_error
+
+
 def test_cli_state_stores_generic_tool_artifact() -> None:
     state = CliState()
     state.apply(RunEvent(
@@ -2454,7 +2608,7 @@ def test_run_cancelled_keeps_streamed_tool_output() -> None:
     assert tool.is_error
     assert state.status == "Cancelled"
     rendered = _plain(render_transcript(state, 100))
-    assert "• Cancelled" in rendered
+    assert "• ▾ Cancelled" in rendered
     assert "Failed (exit 1)" not in rendered
 
 
@@ -2693,7 +2847,7 @@ def test_restored_interrupted_write_has_static_gray_status() -> None:
     title = _tool(block, False).renderable.renderables[0]
     assert title.plain.startswith("• Writing workspace/report.md")
     assert "interrupted (completion unconfirmed)" in title.plain
-    assert title.spans[0].style == "#888888"
+    assert title.spans[0].style == "#96829b"
 
 
 def test_transcript_header_avoids_duplicate_runtime_context() -> None:
@@ -2930,3 +3084,81 @@ def test_historical_grep_and_glob_use_generic_preview() -> None:
         ToolBlock("gl", "glob", {"pattern": "**/*.py"}, status="running"),
     ]), 100))
     assert "Exploring" not in rendered and "Explored" not in rendered
+
+
+def test_single_and_multi_file_cards_share_diff_alignment() -> None:
+    edit = {"file_path": "/workspace/app.py", "old_string": "b", "new_string": "B"}
+    cards = {
+        "single-edit": [ToolBlock(
+            "e", "edit", edit,
+            artifact={"edit_start_lines": [7], "edit_occurrences": 1}, status="completed",
+        )],
+        "single-create": [ToolBlock(
+            "c", "write", {"file_path": "/workspace/app.py", "content": "x\ny"},
+            artifact={"operation": "create"}, status="completed",
+        )],
+        "single-overwrite": [ToolBlock(
+            "o", "write", {"file_path": "/workspace/app.py", "content": "x\ny"},
+            artifact={"operation": "overwrite"}, status="completed",
+        )],
+    }
+    multi = {
+        "multi-edit": [
+            ToolBlock("e1", "edit", edit,
+                      artifact={"edit_start_lines": [7], "edit_occurrences": 1}, status="completed"),
+            ToolBlock("e2", "edit",
+                      {"file_path": "/workspace/other.py", "old_string": "c", "new_string": "C"},
+                      artifact={"edit_start_lines": [12], "edit_occurrences": 1}, status="completed"),
+        ],
+        "multi-create": [
+            ToolBlock("c1", "write", {"file_path": "/workspace/a.py", "content": "x"},
+                      artifact={"operation": "create"}, status="completed"),
+            ToolBlock("c2", "write", {"file_path": "/workspace/b.py", "content": "y"},
+                      artifact={"operation": "create"}, status="completed"),
+        ],
+        "multi-overwrite": [
+            ToolBlock("o1", "write", {"file_path": "/workspace/a.py", "content": "x"},
+                      artifact={"operation": "overwrite"}, status="completed"),
+            ToolBlock("o2", "write", {"file_path": "/workspace/b.py", "content": "y"},
+                      artifact={"operation": "overwrite"}, status="completed"),
+        ],
+    }
+
+    def body_line(blocks: list[ToolBlock], needle: str) -> str:
+        rendered = _plain(render_transcript(CliState(blocks=blocks), 60))
+        return next(line for line in rendered.splitlines() if needle in line)
+
+    # The glyph row starts the number slot directly; no extra spacer.
+    single_edit = body_line(cards["single-edit"], "7+ B")
+    assert "  └   7+ B" in _plain(render_transcript(CliState(blocks=cards["single-edit"]), 60))
+    multi_edit = body_line(multi["multi-edit"], "7+ B")
+    assert single_edit.replace("└", "│") == multi_edit
+
+    samples = [
+        (cards["single-edit"], "7", "+", "B"),
+        (cards["single-create"], "1", "+", "x"),
+        (cards["single-overwrite"], "1", "+", "x"),
+        (multi["multi-edit"], "7", "+", "B"),
+        (multi["multi-create"], "1", "+", "x"),
+        (multi["multi-overwrite"], "1", "+", "x"),
+        (multi["multi-edit"], "12", "+", "C"),
+        (multi["multi-create"], "1", "+", "y"),
+    ]
+    positions = set()
+    for blocks, number, mark, body in samples:
+        needle = f"{number}{mark} {body}"
+        line = body_line(blocks, needle)
+        at = line.index(needle)
+        marker_at = at + len(number)
+        content_at = marker_at + 2
+        assert line[marker_at] == mark
+        assert line[marker_at - 1] == number[-1]
+        assert line[content_at] == body
+        positions.add((marker_at, content_at))
+    assert positions == {(7, 9)}
+
+    wide_lines = _plain(render_transcript(CliState(blocks=multi["multi-edit"]), 36)).splitlines()
+    card_at = next(i for i, line in enumerate(wide_lines) if "Edited 2 files" in line)
+    assert all(len(line) < 36 for line in wide_lines[card_at:])
+    assert any("│" in line for line in wide_lines[card_at:])
+    assert any("└" in line for line in wide_lines[card_at:])

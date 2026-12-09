@@ -56,7 +56,7 @@ def test_auto_mixed_batch_reuses_decisions_and_matches_ids(monkeypatch):
     ])
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(backend, ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=Settings(resolved_deepseek_api_key="test"))
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         pending = runner.invoke("review these operations")
         assert [c["toolCallId"] for c in pending.pending_tool_calls] == ["id-ask"]
         assert backend.calls == []
@@ -100,7 +100,7 @@ def test_offline_command_skips_review_only_in_restricted_sandbox(tmp_path, monke
     ])
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(backend, ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=settings)
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         assert runner.invoke("run the local check").status == "completed"
         assert backend.calls == ["local"]
         assert reviews == reviewed
@@ -121,7 +121,7 @@ def test_blocked_call_returns_reason_and_third_block_in_a_row_goes_to_human(monk
     ])
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(backend, ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=Settings(resolved_deepseek_api_key="test"))
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         pending = runner.invoke("publish the report")
         assert [call["toolCallId"] for call in pending.pending_tool_calls] == ["third"]
         assert backend.calls == []
@@ -169,7 +169,7 @@ def test_subagent_manual_decision_returns_to_parent_without_interrupt(tmp_path, 
     ])
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(backend, ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=Settings(config_dir=tmp_path, resolved_deepseek_api_key="test"))
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         assert runner.invoke("original parent request").status == "completed"
         assert backend.calls == []
         assert calls[0]["user_messages"] == ["original parent request"]
@@ -228,7 +228,7 @@ def test_depth2_flash_evidence_keeps_root_user_not_mid_task(tmp_path, monkeypatc
     )
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(backend, ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=settings)
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         assert runner.invoke("only edit local files").status == "completed"
         assert calls, "expected Flash review on depth-2 execute"
         assert calls[0]["user_messages"] == ["only edit local files"]
@@ -270,7 +270,7 @@ def test_pending_auto_batch_survives_restart(tmp_path, monkeypatch, keep_key):
                                               for x in ("allow", "ask", "deny")]),
         ]))
         thread = runner.thread_id
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         try:
             assert runner.invoke("review calls").status == "waiting_confirmation"
         finally:
@@ -306,10 +306,10 @@ def test_ask_mounts_replay_guard_only_for_the_thread_with_auto_history(tmp_path,
         ]))
         try:
             assert not runner.prepared.approval_guard
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             assert runner.invoke("run c").status == "completed"
             first = runner.thread_id
-            runner.set_permission_mode("ask")
+            runner.request_permission_change("ask")
             assert runner.apply_pending_config_if_idle()
             assert runner.permission_mode() == "ask" and runner.prepared.approval_guard
             runner.new_session()
@@ -343,10 +343,10 @@ def test_switch_guard_rebuild_failure_keeps_old_session(tmp_path, monkeypatch):
             AIMessage(content="still here"),
         ]))
         try:
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             assert runner.invoke("run c").status == "completed"
             first = runner.thread_id
-            runner.set_permission_mode("ask")
+            runner.request_permission_change("ask")
             assert runner.apply_pending_config_if_idle()
             runner.new_session()
             assert not runner.prepared.approval_guard
@@ -439,7 +439,7 @@ def test_restart_blocks_stale_grants_and_reviews_new_calls(tmp_path, monkeypatch
         runner = AgentRunner(session_store=store, settings=settings, model=scripted_model([batch("old", "confirm")]))
         try:
             thread = runner.thread_id
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             pending = runner.invoke("review operations")
             assert [item["toolCallId"] for item in pending.pending_tool_calls] == ["confirm"]
         finally:
@@ -686,7 +686,7 @@ def test_web_search_with_known_secret_is_statically_allowed(monkeypatch):
     ])
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)):
         runner = AgentRunner(model=model, settings=settings)
-        runner.set_permission_mode("auto")
+        runner.request_permission_change("auto")
         assert runner.invoke("search JWT Bearer docs").status == "completed"
         assert reviews == []
 
@@ -773,7 +773,7 @@ def test_env_set_change_blocks_stale_auto_grant(tmp_path, monkeypatch):
         ]))
         try:
             thread = runner.thread_id
-            runner.set_permission_mode("auto")
+            runner.request_permission_change("auto")
             pending = runner.invoke("review operations")
             assert [item["toolCallId"] for item in pending.pending_tool_calls] == ["confirm"]
         finally:

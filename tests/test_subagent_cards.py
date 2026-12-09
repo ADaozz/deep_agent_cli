@@ -108,11 +108,15 @@ def test_parallel_tasks_update_separately_and_keep_running_spinner(monkeypatch):
     assert text.count('Running SubAgent') == 1 and 'All median tests passed' in text
     assert '└ result' not in text
     assert state.subagent_count == 1
+    from agent.cli.theme import DEFAULT_THEME, to_rich_style
+
+    running_color = to_rich_style(DEFAULT_THEME.tokens.status_running)
+    completed_color = to_rich_style(DEFAULT_THEME.tokens.status_completed)
     monkeypatch.setattr('agent.cli.rendering._spinner_tick', lambda: 0)
-    assert _tool_status_marker('running') == ('⠋', 'green')
+    assert _tool_status_marker('running') == ('⠋', running_color)
     monkeypatch.setattr('agent.cli.rendering._spinner_tick', lambda: 1)
-    assert _tool_status_marker('running') == ('⠙', 'green')
-    assert _tool_status_marker('completed') == ('•', 'green')
+    assert _tool_status_marker('running') == ('⠙', running_color)
+    assert _tool_status_marker('completed') == ('•', completed_color)
 
 
 @pytest.mark.parametrize('status,card_status', [
@@ -189,16 +193,95 @@ def test_unfinished_tasks_keep_description_without_fabricating_results(event, st
         assert 'cancelled' in text
 
 
-def test_title_collapses_whitespace_without_changing_the_delegation():
+def test_title_is_bounded_single_line_and_preserves_delegation():
+    from prompt_toolkit.utils import get_cwidth
     from agent.cli.rendering import _subagent_title
 
     description = 'Fix\n  median3\t' + 'details ' * 40
     block = ToolBlock('d', 'start_task', {'description': description})
     preview = build_task_preview(block)
     assert preview.target == description
-    title = _subagent_title('running', preview.target).plain
-    assert 'Fix median3' in title and '\n' not in title
+    assert '\n' not in preview.summary
     assert block.arguments['description'] == description
+
+    # Direct shared renderer keeps bounded single line within max_width.
+    for max_width in (44, 64, 96):
+        title = _subagent_title('running', preview.target, max_width=max_width).plain
+        assert '\n' not in title
+        assert title[1] == ' '
+        assert title[2:].startswith('Running SubAgent · Fix median3 ')
+        assert title.endswith('…')
+        assert get_cwidth(title) <= max_width
+
+    # Rendered root card stays strictly single-line with long description across widths.
+    for width in (48, 64, 100):
+        state = CliState()
+        start(state, 'd', description)
+        all_lines = [line.rstrip() for line in plain(render_transcript(state, width)).splitlines() if line.strip()]
+        assert all_lines[0].startswith('DeepAgentCLI') and set(all_lines[1]) == {'─'}
+        lines = all_lines[2:]
+        assert len(lines) == 1
+        assert lines[0].endswith('…')
+        assert get_cwidth(lines[0]) <= width - 2
+        assert state.blocks[0].arguments['description'] == description
+
+    # Short description renders in full without ellipsis.
+    short_state = CliState()
+    start(short_state, 's', 'Fix median3')
+    short_lines = [line.rstrip() for line in plain(render_transcript(short_state, 80)).splitlines() if line.strip()][2:]
+    assert len(short_lines) == 1
+    assert short_lines[0].endswith('Running SubAgent · Fix median3')
+    assert '…' not in short_lines[0]
+
+
+def test_subagent_title_cjk_status_suffixes_and_nested_tree_stay_single_line():
+    from prompt_toolkit.utils import get_cwidth
+
+    mixed = '分析并修复中文长任务描述与 English mixed tokens ' * 6
+    # Background + terminal suffixes keep markers, prefix, background tag, and status suffix intact.
+    for width in (58, 80, 120):
+        for status, is_error, bg, expected_suffix in (
+            ('running', False, True, ' · background'),
+            ('error', True, True, ' · background — failed'),
+            ('cancelled', True, False, ' — cancelled'),
+            ('interrupted', False, False, ' — interrupted (completion unconfirmed)'),
+        ):
+            state = CliState()
+            args = {'description': mixed, 'run_in_background': bg} if bg else {'description': mixed}
+            state.blocks.append(ToolBlock(
+                tool_call_id='bg-long', name='start_task', arguments=args,
+                status=status, is_error=is_error,
+            ))
+            lines = [line.rstrip() for line in plain(render_transcript(state, width)).splitlines() if line.strip()][2:]
+            assert len(lines) == 1, f'expected single line for width={width} status={status}: {lines}'
+            line = lines[0]
+            assert get_cwidth(line) <= width - 2
+            assert ('Running SubAgent · ' if status == 'running' else 'SubAgent · ') in line
+            assert line.endswith(expected_suffix)
+            assert '…' in line
+
+    # Root and recursive nested subtasks use the exact same single-line truncation behavior.
+    state = CliState()
+    start(state, 'root-call', mixed)
+    _task_update(state, run_id='r1', parent_run_id='root', depth=1, description=mixed, tool_call_id='root-call')
+    _task_update(
+        state, run_id='r2', parent_run_id='r1', depth=2,
+        description='二级中文子任务：' + mixed, tool_call_id='c2', status='failed',
+    )
+    _task_update(
+        state, run_id='r3', parent_run_id='r2', depth=3,
+        description='三级递归子任务：' + mixed, tool_call_id='c3', status='running',
+    )
+    for width in (60, 90):
+        lines = [line.rstrip() for line in plain(render_transcript(state, width)).splitlines() if line.strip()][2:]
+        assert len(lines) == 3, f'root + 2 nested subtasks must render as 3 lines at width={width}: {lines}'
+        assert all(get_cwidth(line) <= width - 2 for line in lines)
+        assert 'Running SubAgent · ' in lines[0] and lines[0].endswith('…')
+        assert '└ ' in lines[1] and 'SubAgent · 二级中文子任务' in lines[1] and lines[1].endswith('… — failed')
+        assert '└ ' in lines[2] and 'Running SubAgent · 三级递归子任务' in lines[2] and lines[2].endswith('…')
+        # Deeper child starts further right due to tree indentation.
+        assert lines[2].index('Running SubAgent') > lines[1].index('SubAgent') > lines[0].index('Running SubAgent')
+        assert state.blocks[0].arguments['description'] == mixed
 
 
 def test_resume_persists_independent_tasks_and_unfinished_description(tmp_path):
@@ -250,7 +333,7 @@ def test_child_internal_tools_and_thinking_do_not_create_main_cards(tmp_path, mo
         events.append(event)
         state.apply(event)
     runner = AgentRunner(model=model, settings=Settings(config_dir=tmp_path), on_event=emit)
-    runner.set_permission_mode('allow')
+    runner.request_permission_change('allow')
     try:
         result = runner.invoke('Inspect independent tasks')
         assert result.status == 'completed'
@@ -294,13 +377,13 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     state.apply(RunEvent(type='subagents_changed', result={'count': 9}))
     assert state.subagent_count == 4
     text = plain(render_transcript(state, 120))
-    assert '▾' not in text and '▸' not in text
     assert 'Running SubAgent · RunController 取消传播' in text
     assert 'Running SubAgent · 异步调用与资源回收' in text
     assert 'general-purpose' not in text and 'tok' not in text and 'tps' not in text
     child = next(line for line in text.splitlines() if 'RunController 取消传播' in line).rstrip()
     parent = next(line for line in text.splitlines() if '执行与取消链路' in line).rstrip()
-    # Nested rows reuse the root title; only the tree prefix is added.
+    # Root card carries disclosure triangle; nested rows reuse the root title with only the tree prefix.
+    assert '▾ ' in parent and '▾' not in child and '▸' not in child
     assert child[child.index('Running SubAgent'):] == 'Running SubAgent · RunController 取消传播'
     assert parent[parent.index('Running SubAgent'):] == 'Running SubAgent · 执行与取消链路'
     assert '├ ' in child and '├─' not in child
@@ -316,7 +399,8 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     assert state.subagent_count == 3
     text = plain(render_transcript(state, 120))
     assert 'SubAgent · RunController 取消传播' in text and 'Running SubAgent · 异步调用与资源回收' in text
-    assert '▾' not in text
+    child_done = next(line for line in text.splitlines() if 'RunController 取消传播' in line)
+    assert '▾' not in child_done and '▸' not in child_done
     answer = next(line for line in text.splitlines() if '取消传播已核对' in line)
     assert '│' in answer and '├' not in answer
     assert answer.index('取消传播已核对') == text.splitlines()[text.splitlines().index(answer) - 1].index('SubAgent')
@@ -329,7 +413,8 @@ def test_nested_tasks_update_in_place_and_do_not_finish_the_parent():
     assert state.subagent_count == 2
     settled = plain(render_transcript(state, 120))
     assert 'SubAgent · RunController 取消传播' in settled and 'SubAgent · 异步调用与资源回收' in settled
-    assert '▾' not in settled and '▸' not in settled
+    nested_lines = [line for line in settled.splitlines() if '├' in line or '└' in line]
+    assert all('▾' not in line and '▸' not in line for line in nested_lines)
 
     state.apply(RunEvent(
         type='tool_completed', name='start_task', tool_call_id='card-a',
@@ -387,11 +472,12 @@ def test_failed_child_shows_its_reason_on_its_own_row():
     assert state.blocks[0].status == 'running' and not state.blocks[0].is_error
     assert state.subagent_count == 2
     text = plain(render_transcript(state, 120))
-    assert '▾' not in text and 'Running SubAgent · Ask / Auto 审批' in text
+    assert 'Running SubAgent · Ask / Auto 审批' in text
     assert 'SubAgent · Flash 审批与恢复' in text
     assert '— failed' in text and 'model unavailable' in text
     failed = next(line for line in text.splitlines() if 'Flash 审批与恢复' in line)
     reason = next(line for line in text.splitlines() if 'model unavailable' in line)
+    assert '▾' not in failed and '▸' not in failed
     assert '├' not in reason and reason.startswith(' ' * failed.index('SubAgent'))
     # A late progress tick must not reopen the failed row or add it back to the count.
     _task_update(
@@ -406,7 +492,8 @@ def test_failed_child_shows_its_reason_on_its_own_row():
     assert state.blocks[0].status == 'running'
     assert state.subagent_count == 1
     settled = plain(render_transcript(state, 120))
-    assert '▾' not in settled and '▸' not in settled
+    nested_settled = [line for line in settled.splitlines() if '├' in line or '└' in line]
+    assert all('▾' not in line and '▸' not in line for line in nested_settled)
     assert '— failed' in settled and 'model unavailable' in settled
 
 

@@ -3,7 +3,7 @@
 from langchain_core.messages import AIMessage
 from deepagents.backends import StateBackend
 from prompt_toolkit.application.current import set_app
-from prompt_toolkit.data_structures import Point
+from prompt_toolkit.data_structures import Point, Size
 from prompt_toolkit.formatted_text.utils import fragment_list_to_text
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.mouse_events import MouseButton, MouseEvent
@@ -567,7 +567,7 @@ def test_status_line_is_above_editor_and_footer_does_not_repeat_it() -> None:
         assert "Working" not in "".join(value for _, value in app._footer_text())
         attrs = app.application.style.get_attrs_for_style_str("class:status")
         assert attrs.bold
-        assert attrs.color == "ansicyan"
+        assert attrs.color == "f18ab6"
         app.run_events._apply_event(RunEvent(type="run_completed"))
         _paint(app)
         assert windows[app.status_control] not in app.application.renderer._last_screen.visible_windows_to_write_positions
@@ -576,9 +576,104 @@ def test_status_line_is_above_editor_and_footer_does_not_repeat_it() -> None:
     _with_painted_app("working-position", scenario)
 
 
+def _queue_layout(app: CliApplication):
+    windows = {window.content: window for window in app.application.layout.find_all_windows()}
+    positions = app.application.renderer._last_screen.visible_windows_to_write_positions
+    return windows, positions
+
+
+def test_queue_messages_sit_above_the_working_status_line() -> None:
+    def scenario(app: CliApplication) -> None:
+        app.run_events._apply_event(RunEvent(type="run_started"))
+        app.runner.control.steer("first follow-up")
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        queue = positions[windows[app.queue_control]]
+        assert queue.ypos + queue.height == status.ypos
+        assert status.ypos < editor.ypos
+        # One row between the status line and the editor is input-box chrome.
+        gap = editor.ypos - status.ypos
+        baseline = (status.ypos, editor.ypos, gap)
+        one = (queue.ypos, queue.height)
+
+        app.runner.control.steer("second follow-up")
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        queue = positions[windows[app.queue_control]]
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        assert queue.height == one[1] + 1
+        assert queue.ypos + queue.height == status.ypos
+        assert (status.ypos, editor.ypos, gap) == baseline
+
+        app.runner.control.pop_steering()
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        queue = positions[windows[app.queue_control]]
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        assert (queue.ypos, queue.height) == one
+        assert (status.ypos, editor.ypos, gap) == baseline
+
+        app.runner.control.pop_steering()
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        assert windows[app.queue_control] not in positions
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        assert (status.ypos, editor.ypos, gap) == baseline
+        assert "Working" in "".join(value for _, value in app._status_text())
+
+    _with_painted_app("queue-above-status", scenario)
+
+
+def test_long_queue_keeps_status_attached_across_resize() -> None:
+    def scenario(app: CliApplication) -> None:
+        size = [Size(rows=24, columns=60)]
+        app.application.output.get_size = lambda: size[0]
+        app.run_events._apply_event(RunEvent(type="run_started"))
+        for index in range(6):
+            app.runner.control.steer(f"queued message {index} " + "长消息" * 8)
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        queue = positions[windows[app.queue_control]]
+        rows = app._queue_preview_cache[2]
+        assert rows > 24 // 3
+        assert app._queue_height().max == max(1, 24 // 3)
+        assert 1 <= queue.height <= max(1, 24 // 3)
+        assert queue.height < rows
+        assert queue.ypos + queue.height == status.ypos
+        assert status.ypos < editor.ypos
+
+        # On a short terminal the queue yields rows instead of pushing Working.
+        size[0] = Size(rows=12, columns=40)
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        queue = positions[windows[app.queue_control]]
+        assert 1 <= queue.height <= max(1, 12 // 3)
+        assert queue.ypos + queue.height == status.ypos
+        assert status.ypos < editor.ypos
+        screen = app.application.renderer._last_screen
+        text = "\n".join(
+            "".join(screen.data_buffer[y][x].char for x in range(40)).rstrip()
+            for y in range(12)
+        )
+        assert "Window too small" not in text
+        assert "Working" in text
+
+    _with_painted_app("queue-resize", scenario, lines=5)
+
+
 @pytest.mark.parametrize("steering,follow_up", [(1, 0), (0, 1), (1, 2)])
 def test_completed_status_shows_pending_queue_and_hides_when_drained(monkeypatch, steering, follow_up) -> None:
     runner = AgentRunner(
+
         model=scripted_model([AIMessage(content="unused")]),
         backend=StateBackend(), thread_id="completed-queue",
     )
@@ -696,6 +791,7 @@ def test_footer_puts_workspace_model_and_resume_id_on_first_line(monkeypatch) ->
     )
     with create_pipe_input() as pipe:
         app = CliApplication(runner, input=pipe, output=DummyOutput())
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (40, 12))
         monkeypatch.setattr(app, "_width", lambda: 140)
         footer = "".join(fragment[1] for fragment in app._footer_text())
         lines = footer.splitlines()
@@ -738,6 +834,7 @@ def test_footer_uses_terminal_palette_for_workspace_resume_id_and_model(monkeypa
     )
     with create_pipe_input() as pipe:
         app = CliApplication(runner, input=pipe, output=DummyOutput())
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (40, 12))
         monkeypatch.setattr(app, "_width", lambda: 140)
         fragments = list(app._footer_text())
         first_line = "".join(value for _, value in fragments).splitlines()[0]
@@ -747,9 +844,9 @@ def test_footer_uses_terminal_palette_for_workspace_resume_id_and_model(monkeypa
         assert ("class:footer-resume-id", "footer-colors") in fragments
         assert ("class:footer-model", "qwen3.5-plus · default") in fragments
         for label, color in (
-            ("footer-workspace", "ansigreen"),
-            ("footer-resume-id", "ansicyan"),
-            ("footer-model", "ansiyellow"),
+            ("footer-workspace", "7ee2b8"),
+            ("footer-resume-id", "f18ab6"),
+            ("footer-model", "f6c177"),
         ):
             assert app.application.style.get_attrs_for_style_str(f"class:{label}").color == color
 
@@ -770,7 +867,7 @@ def test_footer_keeps_the_right_side_in_narrow_terminal(monkeypatch) -> None:
         assert len(lines[1]) <= 20
 
 
-def test_footer_reports_workspace_git_and_context_usage() -> None:
+def test_footer_reports_workspace_git_and_context_usage(monkeypatch) -> None:
     settings = Settings.from_mapping({
         "llm": {
             "default": "local/metered",
@@ -790,10 +887,17 @@ def test_footer_reports_workspace_git_and_context_usage() -> None:
             type="usage",
             result={"input_tokens": 39_000, "output_tokens": 12, "total_tokens": 39_012},
         ))
+        # When Companion sidebar is collapsed (DummyOutput 80x40), git info is restored bottom-right on row 1.
         lines = "".join(fragment[1] for fragment in app._footer_text()).splitlines()
         assert len(lines) == FOOTER_LINES
-        assert "5 changed" not in lines[0]
+        assert lines[0].rstrip().endswith("⎇ main · 5 changed")
         assert lines[1].rstrip().endswith("1.0m Context · 3.9% used")
+
+        # When Companion sidebar is visible, git info moves to the sidebar and is omitted from the left footer.
+        monkeypatch.setattr(app, "_companion_geometry", lambda: (45, 12))
+        wide_lines = "".join(fragment[1] for fragment in app._footer_text()).splitlines()
+        assert "⎇" not in wide_lines[0]
+        assert "5 changed" not in wide_lines[0]
 
 
 def test_footer_hides_context_meter_without_a_configured_window(monkeypatch) -> None:
@@ -1133,15 +1237,24 @@ def test_expanded_tool_cache_survives_collapse_and_invalidates_changed_tool(monk
 
 def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) -> None:
     import agent.cli.rendering as rendering
+    import agent.cli.viewport as viewport
 
-    original = rendering.split_lines
-    calls: list[int] = []
+    original_split = viewport.split_lines
+    split_calls: list[int] = []
 
-    def counting(fragments):  # type: ignore[no-untyped-def]
-        calls.append(1)
-        return original(fragments)
+    def counting_split(fragments):  # type: ignore[no-untyped-def]
+        split_calls.append(1)
+        return original_split(fragments)
 
-    monkeypatch.setattr(rendering, "split_lines", counting)
+    original_render = rendering._render_unit
+    render_calls: list[int] = []
+
+    def counting_render(renderable, width):  # type: ignore[no-untyped-def]
+        render_calls.append(width)
+        return original_render(renderable, width)
+
+    monkeypatch.setattr(viewport, "split_lines", counting_split)
+    monkeypatch.setattr(rendering, "_render_unit", counting_render)
     state = CliState(
         blocks=[
             ToolBlock(str(index), "read", {"file_path": f"f{index}.py"}, output="one\ntwo", status="completed")
@@ -1151,13 +1264,16 @@ def test_expanded_document_splits_once_per_unit_then_replays_cache(monkeypatch) 
     )
     renderer = TranscriptRenderer()
     document = renderer.render_document(state, 80)
-    # header + 20 tools: line_count must come from the same ANSI split as get_line.
-    assert len(calls) == 21
+    # Direct Rich Segment rendering builds cached lines once per unit with zero ANSI split_lines calls.
+    assert len(render_calls) == 21
+    assert len(split_calls) == 0
+    assert all(unit.line_count == len(unit._lines or ()) for unit in document.units)
     assert "two" in "".join(part[1] for part in document.get_line(document.line_count - 1))
     document.get_line(document.line_count - 2)
-    assert len(calls) == 21
+    assert len(render_calls) == 21
+    assert len(split_calls) == 0
     assert renderer.render_document(state, 80) is document
-    assert len(calls) == 21
+    assert len(render_calls) == 21
 
 
 def test_rendered_unit_line_count_survives_ansi_newline_inside_csi() -> None:
@@ -1381,7 +1497,7 @@ def test_turn_jump_keeps_history_anchored_during_live_output() -> None:
             for i in range(30):
                 app.state.add_system(f"output {i}")
         _paint(app)
-        assert app.transcript_window.preview == [("ansigreen", "current"), ("", " › third")]
+        assert app.transcript_window.preview == [("#f18ab6", "current"), ("", " › third")]
         first, second, _ = app._transcript_document().turns
         app.transcript.jump_turn(-1)
         _paint(app)
@@ -1391,13 +1507,13 @@ def test_turn_jump_keeps_history_anchored_during_live_output() -> None:
         app.state.add_system("more output")
         _paint(app)
         assert app.transcript_window.vertical_scroll == second.end
-        assert app.transcript_window.preview == [("ansigreen", "1 before"), ("", " › second")]
+        assert app.transcript_window.preview == [("#f18ab6", "1 before"), ("", " › second")]
         app.transcript.jump_turn(-1)
         _paint(app)
         assert app.transcript_window.vertical_scroll == first.start
         app.transcript.scroll_transcript_to(first.end)
         _paint(app)
-        assert app.transcript_window.preview == [("ansigreen", "2 before"), ("", " › first")]
+        assert app.transcript_window.preview == [("#f18ab6", "2 before"), ("", " › first")]
 
     _with_painted_app("live-turn-history", scenario, lines=0)
 
@@ -1412,3 +1528,84 @@ def test_status_context_meter_reports_remaining_capacity():
     assert "100% left" in format_context_meter({}, 258_000, empty_session=True)
     assert "0% left" in format_context_meter({"input_tokens": 300}, 250, empty_session=False)
     assert format_context_meter({}, 258_000, empty_session=False) == "Unknown (258K capacity)"
+
+
+def test_process_stdin_sync_and_async_share_result_handling(monkeypatch) -> None:
+    runner = AgentRunner(
+        model=scripted_model([AIMessage(content="unused")]),
+        backend=StateBackend(),
+        thread_id="stdin-dispatch",
+    )
+    with create_pipe_input() as pipe:
+        app = CliApplication(runner, input=pipe, output=DummyOutput())
+        handled: list[tuple[str, str]] = []
+        orig_finish = app.process_stdin._finish_send
+
+        def spy_finish(exec_id, mode, chars, action, error):
+            handled.append((exec_id, str(error)))
+            return orig_finish(exec_id, mode, chars, action, error)
+
+        monkeypatch.setattr(app.process_stdin, "_finish_send", spy_finish)
+
+        def fail(*_args, **_kwargs):
+            raise OSError("ack failed")
+
+        monkeypatch.setattr(runner.executions, "send_input", fail)
+        assert app.process_stdin.deliver_sync("exec-1", "pipe", "x", "write") is False
+
+        async def dispatch() -> bool:
+            return await app.process_stdin._dispatch_item("exec-1", "pipe", "x", "write")
+
+        assert asyncio.run(dispatch()) is False
+        assert handled == [("exec-1", "ack failed"), ("exec-1", "ack failed")]
+
+
+def test_queue_keeps_working_above_process_input_banner() -> None:
+    def scenario(app: CliApplication) -> None:
+        app.run_events._apply_event(RunEvent(type="run_started"))
+        app.attach_process_input("exec-1", "pipe")
+        app.runner.control.steer("queued while attached")
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        queue = positions[windows[app.queue_control]]
+        status = positions[windows[app.status_control]]
+        editor = positions[windows[app.editor_control]]
+        assert queue.ypos + queue.height == status.ypos
+        assert status.ypos < editor.ypos
+        screen = app.application.renderer._last_screen
+        rows = [
+            "".join(screen.data_buffer[y][x].char for x in range(app._width()))
+            for y in range(app.application.output.get_size().rows)
+        ]
+        banner = next(y for y, row in enumerate(rows) if "Process stdin" in row)
+        assert status.ypos < banner < editor.ypos
+        assert "Window too small" not in "\n".join(rows)
+
+    _with_painted_app("queue-process-input", scenario)
+
+
+def test_queue_stays_below_the_approval_panel() -> None:
+    def scenario(app: CliApplication) -> None:
+        app.run_events._apply_event(RunEvent(type="run_started"))
+        app.runner.control.steer("queued during approval")
+        app.dialogs.current = InteractionController.approval([{
+            "id": "call-1", "name": "execute", "args": {"command": "ls"},
+        }])
+        app.state.status = "Waiting for input"
+        _paint(app)
+        windows, positions = _queue_layout(app)
+        dialog = positions[windows[app.interaction_control]]
+        queue = positions[windows[app.queue_control]]
+        status = positions[windows[app.status_control]]
+        assert dialog.ypos + dialog.height <= queue.ypos
+        assert queue.ypos < status.ypos
+        screen = app.application.renderer._last_screen
+        rows = [
+            "".join(screen.data_buffer[y][x].char for x in range(app._width())).rstrip()
+            for y in range(app.application.output.get_size().rows)
+        ]
+        assert any("Approval required" in row for row in rows[:dialog.ypos + dialog.height])
+        assert "queued during approval" in "\n".join(rows)
+        assert "Window too small" not in "\n".join(rows)
+
+    _with_painted_app("queue-approval", scenario)

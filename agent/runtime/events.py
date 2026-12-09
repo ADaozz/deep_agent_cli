@@ -52,7 +52,7 @@ def resolve_pending_tool_calls(interrupts: Any, graph: Any, config: dict[str, An
                     "args": action.get("args", {}),
                     "description": action.get("description", ""),
                 })
-    tool_call_ids: dict[str, list[str]] = {}
+    tool_calls_by_name: dict[str, list[tuple[str, Any]]] = {}
     try:
         if state is None:
             state = graph.get_state(config)
@@ -60,16 +60,28 @@ def resolve_pending_tool_calls(interrupts: Any, graph: Any, config: dict[str, An
         for message in reversed(messages):
             if isinstance(message, AIMessage) and message.tool_calls:
                 for call in message.tool_calls:
-                    tool_call_ids.setdefault(str(call.get("name")), []).append(str(call.get("id")))
+                    tool_calls_by_name.setdefault(str(call.get("name")), []).append(
+                        (str(call.get("id")), call.get("args", {}))
+                    )
                 break
     except Exception:  # noqa: BLE001
         pass
     pending: list[dict[str, Any]] = []
     for action in requested:
         name = str(action["name"])
-        ids = tool_call_ids.get(name, [])
+        call_id = action["tool_call_id"]
+        if not call_id:
+            candidates = tool_calls_by_name.get(name, [])
+            # Match exact args first so calls skipped by a `when` predicate do not mis-bind IDs.
+            match_idx = next((i for i, (_cid, cargs) in enumerate(candidates) if cargs == action["args"]), None)
+            if match_idx is not None:
+                call_id = candidates.pop(match_idx)[0]
+            elif candidates:
+                call_id = candidates.pop(0)[0]
+            else:
+                call_id = ""
         pending.append({
-            "toolCallId": action["tool_call_id"] or (ids.pop(0) if ids else ""),
+            "toolCallId": call_id,
             "name": name,
             "args": action["args"],
         })

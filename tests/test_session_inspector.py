@@ -238,7 +238,7 @@ def test_live_result_overrides_stale_checkpoint_running_status():
 
 def test_diagnostics_keep_urls_and_replace_only_named_secrets():
     from agent.companion.session_inspector import call_arguments
-    from agent.companion.redaction import redact_diagnostic_text
+    from agent.companion.config import redact_diagnostic_text
     from agent.redaction import SecretRef
     from agent.sessions.summary import redact_summary_input
 

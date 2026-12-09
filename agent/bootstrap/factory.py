@@ -1,21 +1,23 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field, replace
+from importlib.metadata import version
+from inspect import signature
 from pathlib import Path
+from threading import Lock
 from typing import Any, Callable
 
-from deepagents import (
-    GeneralPurposeSubagentProfile,
-    HarnessProfile,
-    create_deep_agent,
-    register_harness_profile,
-)
+from deepagents import GeneralPurposeSubagentProfile, HarnessProfile, create_deep_agent
+from deepagents._models import get_model_identifier
 from deepagents.backends.protocol import BackendProtocol, SandboxBackendProtocol
+import deepagents.graph as deepagents_graph
 from deepagents.middleware.skills import SKILLS_SYSTEM_PROMPT, SkillsMiddleware
 from deepagents.middleware.summarization import (
     SummarizationMiddleware,
     SummarizationToolMiddleware,
     compute_summarization_defaults,
 )
-from deepagents._models import get_model_identifier, get_model_provider
+from deepagents.profiles.harness import harness_profiles
 from langchain.agents.middleware import AgentMiddleware
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import AIMessage, AnyMessage
@@ -23,23 +25,35 @@ from langchain_core.tools import BaseTool
 from langgraph.checkpoint.memory import InMemorySaver
 
 from agent.bootstrap.config import Settings
-from agent.prompts import read_prompt
+from agent.execution.backend import BackendSelection, sandbox_pool_of, select_backend
+from agent.execution.environment import EnvironmentContextMiddleware
 from agent.execution.policy import SandboxConfig
+from agent.execution.pool import SandboxPool
+from agent.execution.ports import interactive_backend
+from agent.execution.types import SKILLS_ROOT, ExecutionMode
+from agent.middleware.model_hooks import (
+    AttachmentMaterializationMiddleware,
+    CurrentTimeMiddleware,
+    PauseGateMiddleware,
+    RecoveryContextMiddleware,
+    RuntimeConfigGateMiddleware,
+    ToolArgHintMiddleware,
+    ToolCancelMiddleware,
+    UsageIdentityMiddleware,
+    WriteOperationMiddleware,
+)
+from agent.middleware.payload_recovery import PayloadRecoveryMiddleware
+from agent.middleware.steering import SteeringMiddleware
+from agent.middleware.workspace_filesystem import (
+    EditBatchCoordinator,
+    EditBatchExecuteMiddleware,
+    EditBatchPlanMiddleware,
+    WorkspaceFilesystemMiddleware,
+)
+from agent.models.client import ProtocolChatOpenAI, build_chat_model
+from agent.prompts import read_prompt
 from agent.redaction import known_secret_refs
 from agent.runtime.control import RunController
-from agent.execution.environment import EnvironmentContextMiddleware
-from agent.models.client import ProtocolChatOpenAI, build_chat_model
-from agent.middleware.cancel_tools import ToolCancelMiddleware
-from agent.middleware.current_time import CurrentTimeMiddleware
-from agent.middleware.attachments import AttachmentMaterializationMiddleware
-from agent.middleware.payload_recovery import PayloadRecoveryMiddleware
-from agent.middleware.pause import PauseGateMiddleware
-from agent.middleware.usage import UsageIdentityMiddleware
-from agent.middleware.recovery import RecoveryContextMiddleware
-from agent.middleware.steering import SteeringMiddleware
-from agent.middleware.tool_arg_hints import ToolArgHintMiddleware
-from agent.middleware.write_operation import WriteOperationMiddleware
-from agent.middleware.workspace_filesystem import WorkspaceFilesystemMiddleware
 from agent.runtime.permissions import (
     AUTO_FALLBACK_REASON,
     PermissionMode,
@@ -57,62 +71,42 @@ from agent.tools.catalog import (
     apply_runtime_limits,
     node_tools,
 )
-from agent.execution.backend import BackendSelection, sandbox_pool_of, select_backend
-from agent.execution.filesystem import WorkspaceCompositeBackend
-from agent.execution.types import ExecutionMode, SKILLS_ROOT
-from agent.execution.pool import SandboxPool
-from agent.tools.execute import build_execute_tool
+from agent.tools.execute import build_execute_tool, build_write_stdin_tool
 from agent.tools.human_input import build_human_input_tools
-from agent.middleware.runtime_config import RuntimeConfigGateMiddleware
+from agent.tools.ssh_transfer import build_ssh_transfer_tools
 from agent.tools.web import build_web_fetch_tool, build_web_search_tool
 
-# Assembly entry: create_deep_agent() only. Do not fork Deep Agents core.
-# Middleware augments the Deep Agents defaults; create_deep_agent remains the only assembly entry.
-
-
 DEFAULT_FS_TOOLS = list(FILESYSTEM_TOOL_NAMES)
-
 _PROMPT_DIR = Path(__file__).parent / "prompts"
+_HARNESS_PROFILE = HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
+_PROFILE_LOCK = Lock()
 
 
 class WorkspaceSummarizationMiddleware(SummarizationMiddleware):
-    def _truncate_args(
-        self, messages: list[AnyMessage], total_tokens: int,
-    ) -> tuple[list[AnyMessage], bool]:
-        """Keep upstream argument truncation for the renamed write and edit tools."""
+    def _truncate_args(self, messages: list[AnyMessage], total_tokens: int) -> tuple[list[AnyMessage], bool]:
         if not self._should_truncate_args(messages, total_tokens):
             return messages, False
-        cutoff = self._determine_truncate_cutoff_index(messages)
-        if cutoff >= len(messages):
+        if (cutoff := self._determine_truncate_cutoff_index(messages)) >= len(messages):
             return messages, False
-        updated = list(messages)
-        modified = False
-        for index, message in enumerate(messages[:cutoff]):
-            if not isinstance(message, AIMessage):
+        updated, modified = list(messages), False
+        for i, msg in enumerate(messages[:cutoff]):
+            if not isinstance(msg, AIMessage):
                 continue
-            calls = [
-                self._truncate_tool_call(call)
-                if call["name"] in FILE_MUTATION_TOOLS and call["name"] != "delete"
-                else call
-                for call in message.tool_calls
-            ]
-            if calls != message.tool_calls:
-                updated[index] = message.model_copy(update={"tool_calls": calls})
+            calls = [self._truncate_tool_call(c) if c["name"] in FILE_MUTATION_TOOLS and c["name"] != "delete" else c for c in msg.tool_calls]
+            if calls != msg.tool_calls:
+                updated[i] = msg.model_copy(update={"tool_calls": calls})
                 modified = True
         return (updated, True) if modified else (messages, False)
 
 
 class HiddenToolsMiddleware(AgentMiddleware):
-    """Filter middleware-provided tools too, without changing approval rules."""
-
     def __init__(self, hidden: tuple[str, ...]) -> None:
         self.hidden = frozenset(hidden)
 
     def _filter(self, request: Any) -> Any:
         return request.override(tools=[
-            tool for tool in request.tools
-            if (tool.get("name") or tool.get("function", {}).get("name")
-                if isinstance(tool, dict) else tool.name) not in self.hidden
+            t for t in request.tools
+            if (t.get("name") or t.get("function", {}).get("name") if isinstance(t, dict) else t.name) not in self.hidden
         ])
 
     def wrap_model_call(self, request: Any, handler: Callable[[Any], Any]) -> Any:
@@ -133,7 +127,6 @@ class AgentSpec:
     hidden_tools: tuple[str, ...] = ()
     trust_env: bool = False
     role: str = "main"
-    # Root = 0; each start_task child is parent depth + 1.
     depth: int = 0
     settings: Settings | None = field(default=None, repr=False)
 
@@ -155,14 +148,12 @@ class PreparedAgent:
     run_controller: RunController | None = None
     pause_condition: Callable[[], bool] = field(default=lambda: False)
     compact_middleware: SummarizationToolMiddleware | None = None
-    # 重建时复用，切换模型或权限模式时保留同一套沙箱。
     backend_selection: BackendSelection | None = None
     sandbox_pool: SandboxPool | None = None
     skill_sources: tuple[str, ...] = ()
     model_tool_names: tuple[str, ...] = ()
     subagent_manager: Any = None
     owns_model_clients: bool = False
-    # Ask mounted the Auto replay guard for the thread it was built for.
     approval_guard: bool = False
 
 
@@ -172,270 +163,171 @@ def compose_system_prompt(spec: AgentSpec, workspace: Path) -> str:
         sections.append(read_prompt(_PROMPT_DIR / "subagent.md"))
     if spec.instructions and spec.instructions.strip():
         sections.append(f"## User instructions\n{spec.instructions.strip()}")
-    project_instructions = workspace.expanduser().resolve() / "AGENTS.md"
-    if project_instructions.is_file():
-        sections.append(f"## Project instructions\n{project_instructions.read_text(encoding='utf-8')}")
+    if (project_doc := workspace.expanduser().resolve() / "AGENTS.md").is_file():
+        sections.append(f"## Project instructions\n{project_doc.read_text(encoding='utf-8')}")
     return "\n\n".join(sections)
 
 
 def build_agent(
-    spec: AgentSpec,
-    model: BaseChatModel,
-    permission: PermissionMode,
-    checkpointer: Any | None,
-    run_controller: RunController,
-    should_pause: Callable[[], bool],
-    interrupt_on_override: dict[str, Any] | None = None,
-    backend_selection: BackendSelection | None = None,
-    mcp: Any | None = None,
-    settings: Settings | None = None,
-    approval_journal=None,
-    thread_id: str | None = None,
+    spec: AgentSpec, model: BaseChatModel, permission: PermissionMode, checkpointer: Any | None,
+    run_controller: RunController, should_pause: Callable[[], bool],
+    interrupt_on_override: dict[str, Any] | None = None, backend_selection: BackendSelection | None = None,
+    mcp: Any | None = None, settings: Settings | None = None, approval_journal=None, thread_id: str | None = None,
 ) -> PreparedAgent:
+    _install_harness_profile()
     sandbox_cfg = replace(spec.sandbox or SandboxConfig(), trust_env=spec.trust_env)
-    selected: BackendSelection | None = None
     if spec.backend is None:
         selected = backend_selection or select_backend(sandbox_cfg)
-        fs_backend = selected.backend
-        execution_mode = selected.mode
-        security_warning = selected.warning
+        fs_backend, execution_mode, security_warning = selected.backend, selected.mode, selected.warning
     else:
         fs_backend = spec.backend
         selected = backend_selection if backend_selection is not None and backend_selection.backend is fs_backend else None
         execution_mode = selected.mode if selected is not None else ExecutionMode.CUSTOM
         security_warning = selected.warning if selected is not None else ""
-    auto_block = permission_unavailable_reason(
-        PermissionMode.AUTO,
-        execution_mode=execution_mode,
-        has_deepseek_key=bool(spec.deepseek_api_key),
-    )
-    if permission is PermissionMode.AUTO and auto_block is not None:
-        permission = PermissionMode.ASK
-        security_warning = AUTO_FALLBACK_REASON
-    if permission is PermissionMode.ALLOW and execution_mode is not ExecutionMode.SANDBOXED:
+    if permission is PermissionMode.AUTO and permission_unavailable_reason(PermissionMode.AUTO, execution_mode=execution_mode, has_deepseek_key=bool(spec.deepseek_api_key)) is not None:
+        permission, security_warning = PermissionMode.ASK, AUTO_FALLBACK_REASON
+    if permission is PermissionMode.ALLOW and execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH}:
         raise ValueError(allow_mode_unavailable_reason(execution_mode))
     sandbox_pool = sandbox_pool_of(fs_backend)
-    _disable_general_purpose_task(model)
-    prompt = compose_system_prompt(spec, sandbox_cfg.workspace)
-    cfg = settings or spec.settings or Settings()
+    prompt, cfg = compose_system_prompt(spec, sandbox_cfg.workspace), settings or spec.settings or Settings()
     kind = _node_kind(spec, run_controller, cfg)
-    allowed = apply_runtime_limits(
-        node_tools(kind),
-        subagents_enabled=cfg.subagents.enabled,
-        can_launch=permission is not PermissionMode.ASK,
-        hidden=spec.hidden_tools,
-    )
-    tools: list[Any] = []
-    if "request_human_input" in allowed:
-        tools.extend(build_human_input_tools())
-    tools.extend(tool for tool in spec.tools if tool.name not in spec.hidden_tools)
+    allowed = apply_runtime_limits(node_tools(kind), subagents_enabled=cfg.subagents.enabled, can_launch=permission is not PermissionMode.ASK, hidden=spec.hidden_tools)
+    tools: list[Any] = [*(build_human_input_tools() if "request_human_input" in allowed else ()), *(t for t in spec.tools if t.name not in spec.hidden_tools)]
     if spec.deepseek_api_key:
         if "web_search" in allowed:
             tools.append(build_web_search_tool(spec.deepseek_api_key, trust_env=spec.trust_env))
         if "web_fetch" in allowed:
             tools.append(build_web_fetch_tool(spec.deepseek_api_key, trust_env=spec.trust_env))
     hitl = dict(interrupt_on_override) if interrupt_on_override is not None else (interrupt_on_for_mode(permission) or {})
-    # File tools are common to every node. The middleware requires the full list;
-    # hidden_tools removes names from the model after that.
     filesystem_tools = list(DEFAULT_FS_TOOLS)
-    supports_execute = isinstance(fs_backend, SandboxBackendProtocol)
-    if supports_execute and "execute" in allowed:
-        tools.append(build_execute_tool(fs_backend, permission=permission))
-    skill_sources = list(spec.skills) if spec.skills is not None else (
-        _default_skill_sources(fs_backend) if spec.backend is None else None
-    )
+    if isinstance(fs_backend, SandboxBackendProtocol) and "execute" in allowed:
+        tools.append(build_execute_tool(fs_backend, permission=permission, execution_mode=execution_mode))
+        if interactive_backend(fs_backend) is not None and "write_stdin" in allowed:
+            tools.append(build_write_stdin_tool(fs_backend))
+    if execution_mode is ExecutionMode.REMOTE_SSH:
+        tools.extend(t for t in build_ssh_transfer_tools(fs_backend) if t.name in allowed)
+    skill_sources = list(spec.skills) if spec.skills is not None else (_default_skill_sources(fs_backend) if spec.backend is None else None)
     saver = checkpointer if checkpointer is not None else InMemorySaver()
-    summary_defaults = compute_summarization_defaults(model)
-    trigger = summary_defaults["trigger"]
-    keep = summary_defaults["keep"]
+    sdef = compute_summarization_defaults(model)
+    trigger, keep = sdef["trigger"], sdef["keep"]
     if trigger[0] == "fraction":
         trigger = ("fraction", cfg.effective_compaction_fraction(trigger[1]))
         if keep[0] == "fraction" and keep[1] >= trigger[1]:
             keep = ("fraction", trigger[1] / 2)
-    summarization = WorkspaceSummarizationMiddleware(
-        model=model, backend=fs_backend, trigger=trigger,
-        keep=keep, trim_tokens_to_summarize=None,
-        truncate_args_settings=summary_defaults["truncate_args_settings"],
-    )
+    summarization = WorkspaceSummarizationMiddleware(model=model, backend=fs_backend, trigger=trigger, keep=keep, trim_tokens_to_summarize=None, truncate_args_settings=sdef["truncate_args_settings"])
     compact_middleware = SummarizationToolMiddleware(summarization)
-    mcp_revision: int | None = None
-    mcp_tools: list[Any] = []
-    include_mcp = False
+
+    mcp_revision, mcp_tools, include_mcp = None, [], False
     if mcp is not None and kind == "root":
-        from agent.mcp.middleware import MCPMiddleware, MCP_HOST_PROMPT
-        from agent.mcp.names import host_interrupt_on
+        from agent.mcp.contracts import host_interrupt_on
+        from agent.mcp.manager import MCPMiddleware, MCP_HOST_PROMPT
 
         mcp_revision, mcp_tools = mcp.snapshot()
         include_mcp = bool(mcp.snapshot_includes_mcp(mcp_revision))
         if include_mcp:
             if permission is not PermissionMode.ALLOW:
-                hitl.update(host_interrupt_on(tool.name for tool in mcp_tools))
+                hitl.update(host_interrupt_on(t.name for t in mcp_tools))
             prompt = f"{prompt}\n\n{MCP_HOST_PROMPT}"
-    auto_middleware = []
+
     from agent.runtime.auto_approval import ApprovalJournal, AutoApprovalMiddleware
-    # An interrupted Auto batch can be reopened after its key or sandbox became
-    # unavailable. Preserve the original human decision indices and block its
-    # pending automatic grants; subsequent turns follow the regular Ask rules.
-    # Only the thread that recorded Auto decisions needs this guard under Ask.
+
+    auto_middleware: list[Any] = []
     approval_guard = permission is PermissionMode.ASK and bool(thread_id) and ApprovalJournal.has_thread(saver, thread_id)
     if permission is PermissionMode.AUTO or approval_guard:
         if approval_journal is None:
-            approval_journal = getattr(saver, "_auto_approval_journal", None)
-        if approval_journal is None:
-            approval_journal = ApprovalJournal(saver)
+            approval_journal = getattr(saver, "_auto_approval_journal", None) or ApprovalJournal(saver)
             saver._auto_approval_journal = approval_journal
         ask_only = permission is PermissionMode.ASK
         auto_middleware.append(AutoApprovalMiddleware(
             spec=spec, backend=fs_backend, controller=run_controller, journal=approval_journal,
             trusted=mcp.snapshot_trusted_tools(mcp_revision) if include_mcp and not ask_only else (),
-            # Auto never gates less than Ask does, whatever override the caller passed.
-            gated=hitl if ask_only else {**(interrupt_on_for_mode(PermissionMode.ASK) or {}), **hitl},
-            ask_only=ask_only,
+            gated=hitl if ask_only else {**(interrupt_on_for_mode(PermissionMode.ASK) or {}), **hitl}, ask_only=ask_only,
         ))
+
     manager = None
-    task_names = allowed & (ROOT_TASK_TOOLS | SYNC_TASK_TOOLS)
-    # Only a node whose set includes task tools gets a runtime. Async and
-    # max-depth nodes stay on the common tools.
-    if task_names:
-        from agent.subagents.manager import SubAgentManager
+    if task_names := allowed & (ROOT_TASK_TOOLS | SYNC_TASK_TOOLS):
         from agent.subagents.log_store import SubAgentLogStore
+        from agent.subagents.manager import SubAgentManager
         from agent.subagents.runtime import SubAgentRuntime
         from agent.tools.subagent_tasks import build_subagent_tools
-        # Rebuilds occur at a safe boundary; keep lifetime accounting on the
-        # parent controller, which survives model changes and session switches.
-        # Nested agents reuse the root manager (set on the child controller in
-        # prepare_child) so concurrency stays global for the whole tree.
+
         manager = getattr(run_controller, "subagent_manager", None)
         if manager is None:
-            manager = SubAgentManager(
-                run_controller,
-                max_concurrent=cfg.subagents.max_concurrent,
-                max_total=cfg.subagents.max_total,
-            )
+            manager = SubAgentManager(run_controller, max_concurrent=cfg.subagents.max_concurrent, max_total=cfg.subagents.max_total)
             run_controller.subagent_manager = manager
-        manager.set_limits(
-            max_concurrent=cfg.subagents.max_concurrent,
-            max_total=cfg.subagents.max_total,
-        )
+        manager.set_limits(max_concurrent=cfg.subagents.max_concurrent, max_total=cfg.subagents.max_total)
         if manager.log_store is None:
             root = (cfg.config_dir or Path.home() / ".deep-agent") / "subagents"
-            manager.log_store = SubAgentLogStore(root, known_secret_refs(cfg, spec.deepseek_api_key))
-        store = manager.log_store
+            base_refs = known_secret_refs(cfg, spec.deepseek_api_key)
+            provider = getattr(run_controller, "secret_refs_provider", None)
+            manager.log_store = SubAgentLogStore(root, (lambda _b=base_refs, _p=provider: (*_b, *_p())) if callable(provider) else base_refs)
 
-        def prepare_child(controller: RunController) -> PreparedAgent:
-            if execution_mode is not ExecutionMode.SANDBOXED or permission is PermissionMode.ASK:
-                raise ValueError("Subagents require a verified SANDBOXED backend and auto or allow permission")
-            effort = cfg.subagents.reasoning_effort
-            effort = None if effort in (None, "default") else effort
+        def _prepare_child(controller: RunController) -> PreparedAgent:
+            if execution_mode not in {ExecutionMode.SANDBOXED, ExecutionMode.REMOTE_SSH} or permission is PermissionMode.ASK:
+                raise ValueError("Subagents require a verified SANDBOXED or REMOTE_SSH backend and auto or allow permission")
+            effort = None if cfg.subagents.reasoning_effort in (None, "default") else cfg.subagents.reasoning_effort
             if cfg.subagents.model is not None or isinstance(model, ProtocolChatOpenAI):
-                profile = cfg.get_profile(cfg.subagents.model or getattr(model, "_deep_agent_model_id", cfg.llm_default))
-                # Each task owns a fresh client. Never inherit the parent's
-                # configured effort, including when it uses the same profile.
-                child_model = build_chat_model(
-                    profile, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout,
-                    reasoning_effort=effort,
-                )
+                prof = cfg.get_profile(cfg.subagents.model or getattr(model, "_deep_agent_model_id", cfg.llm_default))
+                child_model = build_chat_model(prof, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout, http_proxy_mode=cfg.http_proxy_mode, reasoning_effort=effort, session_id=controller.session_id or None)
             else:
-                # Injected custom models (including scripted test doubles) have
-                # no general profile-based reconstruction contract. Keep the
-                # supplied object instead of silently selecting cfg.llm_default.
                 if effort is not None:
                     raise ValueError("A custom BaseChatModel requires subagents.model to override reasoning_effort")
                 child_model = model
-            child_depth = spec.depth + 1
-            child_spec = replace(
-                spec, role="subagent", depth=child_depth, tools=(), backend=fs_backend,
-                skills=tuple(skill_sources or ()),
-                hidden_tools=spec.hidden_tools,
-            )
-            # Share the tree's concurrency manager; cancel chains use owner controllers.
+            child_spec = replace(spec, role="subagent", depth=spec.depth + 1, tools=(), backend=fs_backend, skills=tuple(skill_sources or ()), hidden_tools=spec.hidden_tools)
             controller.subagent_manager = manager
+            if callable(prov := getattr(run_controller, "secret_refs_provider", None)):
+                controller.secret_refs_provider = prov
             try:
-                # The child runs under the parent's permission mode; it never gains more than the parent has.
-                child = build_agent(child_spec, child_model, permission, None, controller, lambda: False,
-                                    backend_selection=selected, settings=cfg, approval_journal=approval_journal)
+                child = build_agent(child_spec, child_model, permission, None, controller, lambda: False, backend_selection=selected, settings=cfg, approval_journal=approval_journal)
             except BaseException:
                 if child_model is not model:
                     from agent.models.stream_lifecycle import close_model_http_clients
+
                     close_model_http_clients(child_model)
                 raise
             child.owns_model_clients = child_model is not model
             return child
 
-        runtime = SubAgentRuntime(
-            manager, store, prepare_child,
-            cfg.subagents.model or str(get_model_identifier(model) or type(model).__name__),
-            cfg.subagents.reasoning_effort or "default",
-            child_depth=spec.depth + 1,
-            owner_controller=run_controller,
-        )
-        tools.extend(build_subagent_tools(
-            runtime, manager, store,
-            names=task_names,
-            allow_background=kind == "root" and bool(cfg.subagents.background),
-        ))
-    tools = [tool for tool in tools if tool.name not in spec.hidden_tools]
+        rt = SubAgentRuntime(manager, manager.log_store, _prepare_child, cfg.subagents.model or str(get_model_identifier(model) or type(model).__name__), cfg.subagents.reasoning_effort or "default", child_depth=spec.depth + 1, owner_controller=run_controller)
+        tools.extend(build_subagent_tools(rt, manager, manager.log_store, names=task_names, allow_background=kind == "root" and bool(cfg.subagents.background)))
+
+    tools = [t for t in tools if t.name not in spec.hidden_tools]
+    auto_guard = auto_middleware[0] if auto_middleware else None
+    edit_coord = EditBatchCoordinator(is_eligible=(auto_guard.is_call_approved_for_batch if auto_guard else None), is_cancelled=lambda: run_controller.cancel_requested)
+    if auto_guard is not None:
+        auto_guard.set_edit_coordinator(edit_coord)
+    ws_mw = WorkspaceFilesystemMiddleware(backend=fs_backend, tools=filesystem_tools, edit_coordinator=edit_coord)
     try:
         graph = create_deep_agent(
-            model=model,
-            tools=tools,
-            system_prompt=prompt,
+            model=model, tools=tools, system_prompt=prompt,
             middleware=[
-                *auto_middleware,
+                EditBatchPlanMiddleware(edit_coord), *auto_middleware,
                 RuntimeConfigGateMiddleware(run_controller.has_pending_config),
                 PauseGateMiddleware(lambda: run_controller.pause_requested or should_pause()),
-                RecoveryContextMiddleware(),
-                EnvironmentContextMiddleware(),
-                CurrentTimeMiddleware(cfg.ui_timezone),
-                UsageIdentityMiddleware(),
-                SteeringMiddleware(run_controller),
-                ToolCancelMiddleware(run_controller),
-                ToolArgHintMiddleware(),
-                WriteOperationMiddleware(fs_backend),
-                AttachmentMaterializationMiddleware(),
-                PayloadRecoveryMiddleware(),
-                WorkspaceFilesystemMiddleware(backend=fs_backend, tools=filesystem_tools),
-                *([SkillsMiddleware(
-                    backend=fs_backend, sources=skill_sources,
-                    system_prompt=SKILLS_SYSTEM_PROMPT.replace("read_file", "read"),
-                )] if skill_sources else []),
-                summarization,
-                compact_middleware,
+                RecoveryContextMiddleware(), EnvironmentContextMiddleware(), CurrentTimeMiddleware(cfg.ui_timezone),
+                UsageIdentityMiddleware(), SteeringMiddleware(run_controller),
+                ToolCancelMiddleware(run_controller, is_committed=edit_coord.has_committed),
+                EditBatchExecuteMiddleware(ws_mw), ToolArgHintMiddleware(), WriteOperationMiddleware(fs_backend),
+                AttachmentMaterializationMiddleware(), PayloadRecoveryMiddleware(), ws_mw,
+                *([SkillsMiddleware(backend=fs_backend, sources=skill_sources, system_prompt=SKILLS_SYSTEM_PROMPT.replace("read_file", "read"))] if skill_sources else []),
+                summarization, compact_middleware,
                 *([MCPMiddleware(mcp, mcp_tools)] if include_mcp else []),
                 *([HiddenToolsMiddleware(spec.hidden_tools)] if spec.hidden_tools else []),
             ],
-            skills=skill_sources,
-            backend=fs_backend,
-            interrupt_on=None if auto_middleware else hitl or None,
-            checkpointer=saver,
-            name="deep-agent-template",
+            skills=skill_sources, backend=fs_backend, interrupt_on=None if auto_middleware else hitl or None,
+            checkpointer=saver, name="deep-agent-template",
         )
         prepared = PreparedAgent(
-            graph=graph,
-            backend=fs_backend,
-            model=model,
-            spec=spec,
-            permission_mode=permission,
-            interrupt_on=hitl,
+            graph=graph, backend=fs_backend, model=model, spec=spec, permission_mode=permission, interrupt_on=hitl,
             system_prompt=prompt,
-            model_tool_names=tuple(
-                name for name in graph.nodes["tools"].bound.tools_by_name if name not in spec.hidden_tools
-            ),
-            exposed_tool_names=[tool.name for tool in tools if tool.name != "request_human_input"],
-            filesystem_tools=[name for name in filesystem_tools if name not in spec.hidden_tools],
-            execution_mode=execution_mode,
-            security_warning=security_warning,
-            checkpointer=saver,
-            run_controller=run_controller,
-            pause_condition=should_pause,
-            compact_middleware=compact_middleware,
-            backend_selection=selected,
-            sandbox_pool=sandbox_pool,
-            skill_sources=tuple(skill_sources or ()),
-            subagent_manager=manager,
-            approval_guard=approval_guard,
+            model_tool_names=tuple(n for n in graph.nodes["tools"].bound.tools_by_name if n not in spec.hidden_tools),
+            exposed_tool_names=[t.name for t in tools if t.name != "request_human_input"],
+            filesystem_tools=[n for n in filesystem_tools if n not in spec.hidden_tools],
+            execution_mode=execution_mode, security_warning=security_warning, checkpointer=saver,
+            run_controller=run_controller, pause_condition=should_pause, compact_middleware=compact_middleware,
+            backend_selection=selected, sandbox_pool=sandbox_pool, skill_sources=tuple(skill_sources or ()),
+            subagent_manager=manager, approval_guard=approval_guard,
         )
-
         if mcp is not None and mcp_revision is not None:
             mcp.commit(mcp_revision)
         return prepared
@@ -446,37 +338,22 @@ def build_agent(
 
 
 def create_agent(
-    *,
-    model: BaseChatModel | None = None,
-    checkpointer: Any | None = None,
-    should_pause: Callable[[], bool] | None = None,
-    instructions: str | None = None,
-    extra_tools: list[BaseTool] | None = None,
-    interrupt_on: dict[str, Any] | None = None,
-    skills: list[str] | None = None,
-    settings: Settings | None = None,
-    backend: BackendProtocol | None = None,
-    sandbox_config: SandboxConfig | None = None,
-    run_controller: RunController | None = None,
-    mcp: Any | None = None,
-    role: str = "main",
-    permission_mode: PermissionMode | str | None = None,
-    backend_selection: BackendSelection | None = None,
-    thread_id: str | None = None,
+    *, model: BaseChatModel | None = None, checkpointer: Any | None = None, should_pause: Callable[[], bool] | None = None,
+    instructions: str | None = None, extra_tools: list[BaseTool] | None = None, interrupt_on: dict[str, Any] | None = None,
+    skills: list[str] | None = None, settings: Settings | None = None, backend: BackendProtocol | None = None,
+    sandbox_config: SandboxConfig | None = None, run_controller: RunController | None = None, mcp: Any | None = None,
+    role: str = "main", permission_mode: PermissionMode | str | None = None,
+    backend_selection: BackendSelection | None = None, thread_id: str | None = None,
 ) -> PreparedAgent:
     cfg = settings or Settings()
     if role not in {"main", "subagent"}:
         raise ValueError("Unknown agent role")
     spec = AgentSpec(
-        role=role, settings=cfg,
-        trust_env=cfg.trust_env,
+        role=role, settings=cfg, trust_env=cfg.trust_env,
         instructions=instructions if instructions is not None else cfg.agent_instructions,
-        tools=tuple(extra_tools or ()),
-        hidden_tools=cfg.hidden_tools,
-        skills=tuple(skills) if skills is not None else None,
-        backend=backend,
-        sandbox=sandbox_config or cfg.sandbox,
-        deepseek_api_key=cfg.resolved_deepseek_api_key,
+        tools=tuple(extra_tools or ()), hidden_tools=cfg.hidden_tools,
+        skills=tuple(skills) if skills is not None else None, backend=backend,
+        sandbox=sandbox_config or cfg.sandbox, deepseek_api_key=cfg.resolved_deepseek_api_key,
     )
     if role == "subagent":
         interrupt_on = {}
@@ -485,55 +362,42 @@ def create_agent(
         permission = PermissionMode(permission_mode)
         if interrupt_on is not None and role != "subagent":
             raise ValueError("Specify permission_mode or interrupt_on")
-    effective_interrupt_on = interrupt_on
+    eff_interrupt = interrupt_on
     if interrupt_on:
         defaults = interrupt_on_for_mode(PermissionMode.ASK) or {}
         for name, rule in defaults.items():
             if name in interrupt_on and interrupt_on[name] != rule:
                 raise ValueError(f"Cannot override the default approval rule for {name}")
-        effective_interrupt_on = {**defaults, **interrupt_on}
+        eff_interrupt = {**defaults, **interrupt_on}
+    default_model = model or build_chat_model(cfg.active_profile, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout, http_proxy_mode=cfg.http_proxy_mode, session_id=thread_id)
     return build_agent(
-        spec, model or _default_model(cfg), permission, checkpointer,
-        run_controller or RunController(), should_pause or (lambda: False),
-        interrupt_on_override=effective_interrupt_on,
-        mcp=mcp if role == "main" else None,
-        backend_selection=backend_selection,
-        thread_id=thread_id,
-    )
-
-
-def _default_model(cfg: Settings) -> BaseChatModel:
-    return build_chat_model(
-        cfg.active_profile, streaming=True, trust_env=cfg.trust_env, timeout=cfg.request_timeout,
+        spec, default_model, permission, checkpointer, run_controller or RunController(), should_pause or (lambda: False),
+        interrupt_on_override=eff_interrupt, mcp=mcp if role == "main" else None, backend_selection=backend_selection, thread_id=thread_id,
     )
 
 
 def _default_skill_sources(backend: BackendProtocol) -> list[str] | None:
-    if isinstance(backend, WorkspaceCompositeBackend) and backend.skills_dir is not None:
-        return [f"{SKILLS_ROOT}/"]
-    return None
+    return [f"{SKILLS_ROOT}/"] if getattr(backend, "skills_dir", None) is not None else None
 
 
-_NO_GP = HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
+def _project_harness_profile(model: BaseChatModel, spec: str | None) -> HarnessProfile:
+    return _HARNESS_PROFILE
+
+
+def _install_harness_profile() -> None:
+    with _PROFILE_LOCK:
+        resolver = getattr(deepagents_graph, "_harness_profile_for_model", None)
+        if resolver is _project_harness_profile:
+            return
+        installed = version("deepagents")
+        if installed != "0.7.35" or resolver is None or resolver is not getattr(harness_profiles, "_harness_profile_for_model", None) or tuple(signature(resolver).parameters) != ("model", "spec"):
+            raise RuntimeError(f"Incompatible DeepAgents {installed} harness resolver. Expected DeepAgents 0.7.35 graph._harness_profile_for_model(model, spec).")
+        deepagents_graph._harness_profile_for_model = _project_harness_profile
 
 
 def _node_kind(spec: AgentSpec, controller: RunController, cfg: Settings) -> NodeKind:
-    """Which catalog set this agent is allowed to draw from."""
     if getattr(controller, "background_leaf", False):
         return "async"
     if spec.role != "main" and not cfg.subagents.may_create_subagent(spec.depth):
         return "max_depth"
-    if spec.role == "main":
-        return "root"
-    return "sync"
-
-
-def _disable_general_purpose_task(model: BaseChatModel) -> None:
-    provider = get_model_provider(model)
-    identifier = get_model_identifier(model)
-    if identifier:
-        key = identifier if ":" in identifier or not provider else f"{provider}:{identifier}"
-        register_harness_profile(key, _NO_GP)
-    elif provider:
-        # Models without an identifier cannot be targeted more narrowly upstream.
-        register_harness_profile(provider, _NO_GP)
+    return "root" if spec.role == "main" else "sync"

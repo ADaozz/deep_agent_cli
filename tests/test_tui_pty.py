@@ -205,8 +205,8 @@ def test_real_pty_completion_permission_and_pending_approval(tui):
     assert state['pending'] is None and 'sandbox/permission:restricted/ask' in state['footer']
     tui.send('run a command\r')
     state = tui.wait(lambda s: s['interaction'] == 'approval')
-    assert 'Network: OFF (default)' in state['question']
-    assert 'Command: echo explicitly-approved' in state['question']
+    assert 'Network access: off (default)' in state['question']
+    assert 'Command:\necho explicitly-approved' in state['question']
     tui.send('\x1b')
     tui.wait(lambda s: s['interaction'] is None and s['interrupt'])
     tui.send('/permission allow\r')
@@ -654,7 +654,7 @@ def _subagent_stream_probe():
     from agent.bootstrap.config import SandboxConfig
     settings = replace(settings, sandbox=SandboxConfig(workspace=workspace), config_dir=workspace.parent/'private')
     runner = AgentRunner(settings=settings, session_store=store, thread_id='pty-cancel')
-    runner.set_permission_mode('allow')
+    runner.request_permission_change('allow')
 """.strip(),
     ).replace(
         "from agent.cli.app import CliApplication",
@@ -751,3 +751,156 @@ def test_real_pty_parallel_subagent_cards_complete_independently(tmp_path):
             assert 'private child reasoning' not in state['rendered']
         finally:
             tui.close()
+
+
+def test_real_pty_rapid_resize_burst_stays_responsive(tmp_path):
+    probe = _PROBE.replace(
+        "app = CliApplication(runner)",
+        """
+    from datetime import datetime, timezone
+    from agent.cli.state import MessageBlock, TurnSummaryBlock
+    app = CliApplication(runner)
+    now = datetime.now(timezone.utc)
+    for i in range(150):
+        app.state.blocks.append(MessageBlock(kind='user', content=f'Prompt {i}: inspect module {i}'))
+        app.state.blocks.append(MessageBlock(kind='assistant', content=f'### Reply {i}\\n\\n```python\\ndef f_{i}(): return {i}\\n```\\n' + 'detail ' * 15))
+        app.state.blocks.append(TurnSummaryBlock(elapsed_seconds=1.0, finished_at=now))
+""".strip(),
+    ).replace(
+        "'editor_cols':editor.window_width if editor else 0,",
+        "'editor_cols':editor.window_width if editor else 0, 'cols':app.application.output.get_size().columns, 'renders':app.application.render_counter, 'resizing':app.application.is_resizing,",
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        before = tui.wait(lambda s: s['status'] == 'Ready' and s['editor_cols'] > 0)
+        # Send 20 rapid TIOCSWINSZ resize events crossing the 120-col Companion threshold.
+        sizes = [(40, col) for col in range(138, 98, -2)]
+        sizes.append((42, 130))
+        started = time.monotonic()
+        for rows, cols in sizes:
+            fcntl.ioctl(tui.master, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+            time.sleep(0.008)
+        settled = tui.wait(
+            lambda s: s['cols'] == 130 and not s['resizing'] and 80 <= s['editor_cols'] < 110,
+            timeout=5,
+        )
+        elapsed = time.monotonic() - started
+        assert elapsed < 3.0, elapsed
+        assert settled['renders'] - before['renders'] < len(sizes)
+        tui.send('responsive after resize')
+        after = tui.wait(lambda s: s['input'] == 'responsive after resize', timeout=3)
+        assert after['cols'] == 130
+    finally:
+        tui.close()
+
+
+def test_real_pty_two_stage_inline_slash_completion(tmp_path):
+    probe = _PROBE.replace(
+        "'completion':app.buffer.complete_state is not None,",
+        (
+            "'completion':app.buffer.complete_state is not None,"
+            " 'completions':[c.text for c in app.buffer.complete_state.completions] if app.buffer.complete_state else [],"
+            " 'complete_index':app.buffer.complete_state.complete_index if app.buffer.complete_state else None,"
+            " 'completion_rows':app.completion_window.render_info.window_height if app.completion_window.render_info else 0,"
+            " 'completion_lines':[''.join(t for _, t in app.completion_control.create_content(80, 30).get_line(i))"
+            " for i in range(app.completion_control.create_content(80, 30).line_count)],"
+        ),
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        tui.wait(lambda s: s['status'] == 'Ready')
+        # 1. Typing '/' opens Stage 1 inline (8 visible items + 1 overflow row = 9 rows).
+        tui.send('/')
+        s1 = tui.wait(lambda s: s['input'] == '/' and s['completion'] and s['completion_rows'] == 9)
+        assert s1['completion_lines'][0].startswith('> /new')
+        assert s1['completion_lines'][-1].startswith('  ↓ ') and s1['completion_lines'][-1].endswith(' more')
+
+        # 2. Up at top clamps at 0; Down navigates past the first page without mutating buffer text.
+        tui.send('\x1b[A')
+        s_top = tui.wait(lambda s: s['complete_index'] == 0)
+        assert s_top['input'] == '/'
+        tui.send('\x1b[B' * 10)
+        s_mid = tui.wait(lambda s: s['complete_index'] == 10)
+        assert s_mid['input'] == '/'
+
+        # 3. Filter to '/mcp' (1 candidate -> no overflow row), 1st Tab accepts without opening Stage 2.
+        tui.send('\x15/mc')
+        s_flt = tui.wait(lambda s: s['input'] == '/mc' and s['completions'] == ['/mcp'] and s['completion_rows'] == 1)
+        assert s_flt['completion_lines'] == [s_flt['completion_lines'][0]]
+        assert not any('more' in line for line in s_flt['completion_lines'])
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/mcp' and not s['completion'])
+
+        # 4. 2nd Tab explicitly opens Stage 2 subcommands; Down selects 'test'; Tab accepts it.
+        tui.send('\t')
+        s2 = tui.wait(
+            lambda s: s['input'] == '/mcp '
+            and s['completion']
+            and s['completions'] == ['add', 'test', 'tools', 'enable', 'remove', 'disable']
+        )
+        assert s2['completion_lines'][0].startswith('> add')
+        tui.send('\x1b[B')
+        tui.wait(lambda s: s['complete_index'] == 1 and s['input'] == '/mcp ')
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/mcp test' and not s['completion'])
+
+        # 5. Manually typing '/mcp ' does NOT auto-open Stage 2.
+        tui.send('\x15/mcp ')
+        tui.wait(lambda s: s['input'] == '/mcp ')
+        time.sleep(0.15)
+        final = tui.wait(lambda s: s['input'] == '/mcp ')
+        assert not final['completion']
+    finally:
+        tui.close()
+
+
+def test_real_pty_live_theme_preview_revert_and_persist(tmp_path):
+    config_dir = tmp_path / 'config'
+    config_dir.mkdir()
+    probe = _PROBE.replace(
+        "app = CliApplication(runner)",
+        f"app = CliApplication(runner, config_dir=Path({str(config_dir)!r}))",
+    ).replace(
+        "'completion':app.buffer.complete_state is not None,",
+        (
+            "'completion':app.buffer.complete_state is not None,"
+            " 'theme':app.theme.name,"
+            " 'canvas_bg':app.theme.palette.canvas_bg,"
+            " 'completions':[c.text for c in app.buffer.complete_state.completions] if app.buffer.complete_state else [],"
+        ),
+    )
+    tui = Tui(tmp_path, probe=probe)
+    try:
+        s0 = tui.wait(lambda s: s['status'] == 'Ready')
+        assert s0['theme'] == 'lain-violet'
+        assert s0['canvas_bg'] == '#0d0a12'
+
+        # 1. Open /theme picker, Down previews 'classic' live, Esc reverts to 'lain-violet'.
+        tui.send('/theme\r')
+        tui.wait(lambda s: s['interaction'] == 'theme')
+        tui.send('\x1b[B')
+        preview = tui.wait(lambda s: s['theme'] == 'classic' and s['canvas_bg'] == '#08090b')
+        assert preview['interaction'] == 'theme'
+        tui.send('\x1b')
+        reverted = tui.wait(lambda s: s['interaction'] is None and s['theme'] == 'lain-violet')
+        assert reverted['canvas_bg'] == '#0d0a12'
+        assert not (config_dir / 'ui_state.json').exists()
+
+        # 2. Two-stage Tab completion on /theme lists all presets + reload + export.
+        tui.send('/them')
+        tui.wait(lambda s: s['input'] == '/them' and s['completions'] == ['/theme'])
+        tui.send('\t')
+        tui.wait(lambda s: s['input'] == '/theme' and not s['completion'])
+        tui.send('\t')
+        s_tab = tui.wait(lambda s: s['input'] == '/theme ' and s['completion'])
+        for expected in ('lain-violet', 'classic', 'tokyo-night', 'terminal', 'reload', 'export'):
+            assert expected in s_tab['completions']
+
+        # 3. Direct /theme classic applies immediately and persists to ui_state.json.
+        tui.send('classic\r')
+        applied = tui.wait(lambda s: s['theme'] == 'classic' and s['input'] == '')
+        assert applied['canvas_bg'] == '#08090b'
+        saved = json.loads((config_dir / 'ui_state.json').read_text(encoding='utf-8'))
+        assert saved['theme'] == 'classic'
+    finally:
+        tui.close()

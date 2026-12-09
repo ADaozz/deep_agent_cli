@@ -45,6 +45,8 @@ def test_ctrl_c_window_is_armed_only_by_the_router() -> None:
 
 def test_ctrl_d_and_exit_command_share_the_exit_action() -> None:
     router = InputActionRouter()
-    assert router.decide_ctrl_d(InputView(buffer_empty=True, has_interaction=True)) is InputAction.REQUEST_EXIT
+    assert router.decide_ctrl_d(InputView(buffer_empty=True)) is InputAction.REQUEST_EXIT
+    assert router.decide_ctrl_d(InputView(buffer_empty=True, has_interaction=True)) is InputAction.NONE
+    assert router.decide_ctrl_d(InputView(buffer_empty=True, running=True)) is InputAction.NONE
     assert router.decide_ctrl_d(InputView(buffer_empty=False)) is InputAction.DELETE_AFTER_CURSOR
     assert router.decide_exit_command() is InputAction.REQUEST_EXIT

@@ -5,11 +5,25 @@ from __future__ import annotations
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 import threading
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 from uuid import uuid4
 
 
 CancelCallback = Callable[[], None]
+
+
+class ToolOutputEmitter(Protocol):
+    def __call__(
+        self,
+        tool_call_id: str,
+        content: str = "",
+        stream: str = "merged",
+        *,
+        result: Any = None,
+        name: str = "",
+        thread_id: str = "",
+        execution_id: str = "",
+    ) -> None: ...
 
 
 @dataclass
@@ -29,20 +43,23 @@ class ToolCancelContext:
 
     def register_callback(self, callback: CancelCallback) -> None:
         with self._lock:
-            if self.cancelled:
-                callback()
-                return
-            self._callbacks.append(callback)
+            cancelled = self.cancelled
+            if not cancelled:
+                self._callbacks.append(callback)
+        if cancelled:
+            callback()
 
     def register_process(self, process: Any) -> None:
         with self._lock:
             self._process = process
-            if self.cancelled:
-                _kill_process_group(process)
+            cancelled = self.cancelled
+        if cancelled:
+            _kill_process_group(process)
 
-    def clear_process(self) -> None:
+    def clear_process(self, process: Any = None) -> None:
         with self._lock:
-            self._process = None
+            if process is None or self._process is process:
+                self._process = None
 
     def request_cancel(self) -> None:
         with self._lock:
@@ -61,7 +78,7 @@ class ToolCancelContext:
 
 
 _CURRENT: ContextVar[ToolCancelContext | None] = ContextVar("deep_agent_cancel_ctx", default=None)
-_OUTPUT_EMITTER: ContextVar[Callable[[str, str, str], None] | None] = ContextVar(
+_OUTPUT_EMITTER: ContextVar[ToolOutputEmitter | None] = ContextVar(
     "deep_agent_tool_output_emitter", default=None,
 )
 
@@ -78,18 +95,60 @@ def get_cancel_context() -> ToolCancelContext | None:
     return _CURRENT.get()
 
 
-def set_output_emitter(emitter: Callable[[str, str, str], None] | None) -> Token:
+def set_output_emitter(emitter: ToolOutputEmitter | None) -> Token:
     return _OUTPUT_EMITTER.set(emitter)
 
 
-def get_output_emitter() -> Callable[[str, str, str], None] | None:
+def get_output_emitter() -> ToolOutputEmitter | None:
     return _OUTPUT_EMITTER.get()
 
 
-def emit_tool_output(tool_call_id: str, content: str, *, stream: str = "merged") -> None:
-    emitter = get_output_emitter()
-    if emitter is not None and content:
-        emitter(tool_call_id, content, stream)
+def emit_output_with(
+    emitter: ToolOutputEmitter | None,
+    tool_call_id: str,
+    content: str = "",
+    *,
+    stream: str = "merged",
+    result: Any = None,
+    name: str = "",
+    thread_id: str = "",
+    execution_id: str = "",
+) -> None:
+    if emitter is None:
+        return
+    if not content and result is None:
+        return
+    emitter(
+        tool_call_id,
+        content,
+        stream,
+        result=result,
+        name=name,
+        thread_id=thread_id,
+        execution_id=execution_id,
+    )
+
+
+def emit_tool_output(
+    tool_call_id: str,
+    content: str = "",
+    *,
+    stream: str = "merged",
+    result: Any = None,
+    name: str = "",
+    thread_id: str = "",
+    execution_id: str = "",
+) -> None:
+    emit_output_with(
+        get_output_emitter(),
+        tool_call_id,
+        content,
+        stream=stream,
+        result=result,
+        name=name,
+        thread_id=thread_id,
+        execution_id=execution_id,
+    )
 
 
 def _kill_process_group(process: Any) -> None:

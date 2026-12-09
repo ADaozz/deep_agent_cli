@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deep-agent-cli"
-version = "0.4.0"
+version = "0.4.1"
 description = "A sandboxed coding agent CLI for Linux and WSL2"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -19,7 +19,7 @@ classifiers = [
 ]
 dependencies = [
   "ripgrep-bin>=15.2.0,<16",
-  "deepagents>=0.7.35,<0.8.0",
+  "deepagents==0.7.35",
   "langchain[mcp]>=1.4.9,<2.0",
   "langchain-core>=1.7.7,<2.0",
   "langchain-openai>=1.7.4,<1.8.0",
@@ -30,10 +30,9 @@ dependencies = [
   "py-key-value-aio[filetree]>=0.4.4,<0.5",
   "pyyaml>=6.0,<7.0",
   "prompt-toolkit>=3.0.48,<4.0",
-  "numpy>=2,<3",
-  "Pillow>=11,<14",
   "langgraph-prebuilt>=1.1.1,<2",
   "rich>=13.9,<15.0",
+  "pillow>=10,<14",
   "pygments>=2.13,<3.0",
 ]
 
@@ -49,5 +48,5 @@ artifacts = ["agent/**/*.md"]
 core-metadata-version = "2.4"
 
 [tool.hatch.build.targets.sdist]
-include = ["/agent", "/README.md", "/LICENSE", "/pyproject.toml", "/assets/readme/runtime-map.svg"]
+include = ["/agent", "/README.md", "/LICENSE", "/pyproject.toml"]
 core-metadata-version = "2.4"

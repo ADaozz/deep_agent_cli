@@ -18,28 +18,26 @@ CLI 按以下顺序查找主配置：
 
 ## Lain 侧栏（`companion`）
 
-安装后首次运行时，CLI 会在 `~/.deep-agent/companion/` 创建可编辑的提示词和 GIF，并写入 `~/.deep-agent/config.yaml`。已有配置和自定义文件会保留。相对路径以配置文件所在目录为准，也支持绝对路径和 `~`。提示词文件使用 UTF-8 Markdown。编辑文件或切换路径后重启 CLI。
+安装后首次运行时，CLI 会在 `~/.deep-agent/companion/prompts/` 创建可编辑的提示词文件，并写入 `~/.deep-agent/config.yaml`。已有配置和自定义文件会保留。相对路径以配置文件所在目录为准，也支持绝对路径和 `~`。提示词文件使用 UTF-8 Markdown。编辑文件或切换路径后重启 CLI。
 
 ```yaml
 companion:
   persona_prompt: companion/prompts/persona.md
-  # 表情状态由宿主本地完成，不再读取模型观察提示词。
   chat_prompt: companion/prompts/chat.md
   rpc_timeout_seconds: 3
   question_timeout_seconds: 60
   source_read_lines: 50
-  gifs:
-    idle: companion/gifs/lain_idle.gif
+  follow_theme: true
 ```
 
 - `persona_prompt` 定义聊天使用的人设和语气。[`persona.md`](../agent/companion/persona.md)
-- 表情变化由宿主本地完成，不调用模型，也不再读取 `observation.md`。
+- 运行状态 HUD（`STANDBY` / `FOCUSED` / `OBSERVING` / `WAITING` / `ANOMALY` / `SYNC OK`）由宿主本地根据事件即时更新，不调用模型；头像随执行目标自动映射（本机固定为 `Lain Iwakura`，远程 SSH 固定切换为 `Muko Aoi`）。
 - `chat_prompt` 定义聊天、回答项目问题和按用户要求复盘时的行为；内置约定可用 `inspect_current_session` 核对工具明细。[`chat.md`](../agent/companion/chat.md)
 - `rpc_timeout_seconds` 限制一次宿主只读查询。`question_timeout_seconds` 限制一轮问答。单次模型 HTTP 超时为 15 秒，源码搜索的扫描预算为 1.5 秒。
 - `source_read_lines` 设置源码读取的默认行数和单次行数上限，默认 50，可设为 1–200。工具可以请求更少的行数，返回内容也受字符数限制。
-- `gifs` 独立配置 `idle`、`observing`、`curious`、`focused`、`concerned` 和 `relieved` 的动画。
+- `follow_theme` 控制右侧栏是否跟随 `/theme` 主主题切换（默认 `true`）；设为 `false` 可锁定经典 Lain 紫粉配色。（旧版 `gifs` 配置字段仍兼容解析但不再播放动画。）
 
-省略配置项会使用默认值。提示词和动画路径也可设为 `null` 以使用内置文件。侧栏交互、Markdown 渲染与诊断数据边界见 [终端界面 · Lain Companion](tui.md#lain-companion) 和 [统计口径](companion-phase2.md)。
+省略配置项会使用默认值。提示词路径也可设为 `null` 以使用内置文件。侧栏交互、4 维进程监控与诊断数据边界见 [终端界面 · Companion](tui.md#companion) 和 [Companion](companion.md)。
 
 ## 全局网络环境（`trust_env`）
 
@@ -70,6 +68,16 @@ deep-agent
 ```
 
 无需再把代理变量列入 `sandbox.env_allowlist` 或 MCP `env_passthrough`。已有用户配置不会随升级覆盖，需手动添加此项。
+
+### 模型与 HTTP MCP 自动分流（`http_proxy_mode`）
+
+在主配置顶层设置 `http_proxy_mode: auto`，并从已设置代理环境变量的终端重启。默认值 `inherit` 沿用 `trust_env`。自动模式允许配置中的模型 API 和 HTTP MCP 在 `trust_env: false` 时使用环境代理，CA 变量仍由 `trust_env` 控制。
+
+首次访问某个协议、主机和端口时优先直连。目标有适用的环境代理且未命中 `NO_PROXY` 时，连接阶段的网络错误或超时会触发一次备用线路尝试。首选线路给 HTTP 客户端设置最多 3 秒的连接超时，同步 DNS 解析仍可能受系统解析器自己的超时控制。备用线路使用原连接预算的剩余时间。CLI 在进程内记住收到 HTTP 响应的最近线路，各端点独立。证书错误、HTTP 响应错误、发送或读取失败以及流中断均不会触发线路切换。
+
+HTTP MCP 会话在收到响应后沿用已选线路，重连时重新应用自动分流。stdio MCP、`execute`、独立 Companion 客户端和 DeepSeek 网页工具继续各自使用现有网络设置。SSH 由 OpenSSH 的主机配置决定，系统级 TUN 分流由代理软件管理。
+
+若首选线路只是在 3 秒探测窗口内超时，且备用线路也在建立连接时失败，首选线路可以使用剩余连接预算再试一次。
 
 ## MCP（`mcp.json`）
 
@@ -114,7 +122,7 @@ MCP 服务器在宿主进程中连接和执行，不经过 Bubblewrap，也不�
 
 在私有 `mcp.json` 的某个服务对象中写入 `"auto_approve": true`，表示在 Auto 模式下信任该服务当前及后续新增的全部工具。省略时逐次人工确认。模型发起的 `mcp_add` 无法设置此标志，删除服务后同名重建需重新指定信任。新增和删除服务在 Auto 下始终需人工确认。
 
-MCP HTTP 请求与模型、DeepSeek 网页工具客户端统一受全局 `trust_env` 控制。stdio 使用 `command` 和 `args`（参数数组，不是 shell），需要的环境变量名放在 `env_passthrough`。服务器名在文件内唯一。工具在 Agent 里的名称是 `mcp__<服务器>__<远程工具>`。一个服务器连不上不会阻止其他服务器。文件损坏时启动会报错，并且拒绝覆盖原文件。用 `/mcp` 或 Agent 的 `mcp_list` / `mcp_add` / `mcp_remove` 修改。`mcp_list` 只读、免审批；`mcp_add` / `mcp_remove` 在 `ask` 下需确认，`allow` 免审批；`/mcp add` 向导在 `allow` 下也跳过最终保存确认。全局关闭时不注入这些管理工具。OAuth 浏览器授权仍由用户完成。工具表只在下一次安全点重建，不会卸掉正在执行或正在等待审批的图。
+MCP HTTP 请求默认遵循 `trust_env`，也支持 `http_proxy_mode: auto`。stdio 使用 `command` 和 `args`（参数数组，不是 shell），需要的环境变量名放在 `env_passthrough`。服务器名在文件内唯一。工具在 Agent 里的名称是 `mcp__<服务器>__<远程工具>`。一个服务器连不上不会阻止其他服务器。文件损坏时启动会报错，并且拒绝覆盖原文件。用 `/mcp` 或 Agent 的 `mcp_list` / `mcp_add` / `mcp_remove` 修改。`mcp_list` 只读、免审批；`mcp_add` / `mcp_remove` 在 `ask` 下需确认，`allow` 免审批；`/mcp add` 向导在 `allow` 下也跳过最终保存确认。全局关闭时不注入这些管理工具。OAuth 浏览器授权仍由用户完成。工具表只在下一次安全点重建，不会卸掉正在执行或正在等待审批的图。
 
 同一服务的并发连接请求合并为一次，避免启动连接、`/mcp test` 和 `mcp_add` 相互覆盖。同一 MCP 客户端连接上的工具调用由宿主排队执行，模型可一次提交多个工具，宿主会自动串行发送；不同 MCP 连接仍可并行。排队时间计入调用超时，排队期间取消的调用不会发送。会话关闭后，下一次调用会先通过 SDK 公共接口重建连接；已失败的工具不会自动重放。同名 `mcp_add` 会检查客户端实际连接状态，坏连接可直接重建，无需先删除服务。
 
@@ -171,6 +179,7 @@ llm:
 | `input` | `[text]` | 支持图片输入时写 `[text, image]`；必须包含 `text` |
 | `context_window` | `0` | 模型输入窗口，可写 `128000`、`128k`、`1m`。`0` 表示未知：底栏不显示占用百分比，压缩阈值使用 Deep Agents 的默认值 |
 | `reasoning_efforts` | `[]` | 推理强度可选值，见下文 |
+| `headers` | `{}` | 附加 HTTP 请求头，见[请求头](#请求头headers)。模型级覆盖来源级 |
 
 不再支持的写法会直接报错：`llm.model`、放在 `llm` 顶层的 `base_url` / `api_key` 等字段，以及不分来源的扁平 `llm.models.<模型>`。这些旧布局需要手动改写。旧协议字段也不再接受，见下文。
 
@@ -179,7 +188,7 @@ llm:
 - `chat_completions`：Chat Completions。会读取流式和非流式响应中的 `reasoning_content` 或 `reasoning` 字符串字段作为思考内容，并在后续请求中原样回传。
 - `responses`：Responses API。会把 Qwen 的 `response.reasoning_text.*` 事件转换成 LangChain 能识别的格式。
 
-两种 API 的客户端统一受全局 `trust_env` 控制，默认忽略代理与 CA 环境变量。连接失败、请求超时、429、5xx 等请求故障默认额外重试 5 次，可通过来源级或模型级 `max_retries` 调整。
+两种 API 的客户端默认遵循全局 `trust_env`，也支持 `http_proxy_mode: auto`。连接失败、请求超时、429、5xx 等请求故障默认额外重试 5 次，可通过来源级或模型级 `max_retries` 调整。
 
 流式调用由单层逻辑统一重试连接错误和响应读取中断（包括缺少结束事件就直接 EOF），共享同一预算：首次请求 + 最多 5 次重试，总 HTTP 请求次数不超过 6 次。每次流式请求使用独立的 SDK 客户端副本并禁用 SDK 内部重试，不修改共享客户端；非流式调用仍使用 SDK 原生重试。
 
@@ -188,6 +197,37 @@ llm:
 HTTP 首字节超时由 `llm.timeout` 配置，默认 60 秒，所有模型共用，不能写在来源或单个模型上。它限制建立连接，以及等到第一批响应数据。响应开始之后，只要仍有数据到达，整轮生成可以超过 60 秒。完全没有字节时，它会先于 `stream_chunk_timeout` 触发。必须为正数。
 
 重试重新发起当前模型调用，清除失败尝试的临时文本、思考内容和工具参数，已完成的工具不会重跑；Esc 在请求和退避等待期间均可取消，取消不触发重试。重试只覆盖模型请求，不覆盖工具执行。
+
+### 请求头（`headers`）
+
+`headers` 是来源级或模型级的请求头映射，用于需要客户端标识或会话标识的 OpenAI 兼容端点：
+
+```yaml
+llm:
+  default: opencode-go/kimi-k3
+  models:
+    opencode-go:
+      base_url: https://opencode.ai/inference/go/openai/v1
+      api_key: ${OPENCODE_API_KEY}
+      api: chat_completions
+      headers:
+        User-Agent: deep-agent/0.4.1
+        x-opencode-session: "{session_id}"
+      models:
+        kimi-k3: {}
+```
+
+- 继承规则与其他模型字段一致：模型项省略 `headers` 时继承来源；写了就整表替换，不逐项合并；写 `null` 或 `{}` 清除继承。
+- 名称必须是合法的 HTTP 头名称，值必须是字符串（数字和布尔以外的标量会转为字符串）；名称大小写不敏感，不能出现仅大小写不同的重复项。值中的换行和 NUL 会被拒绝。
+- 值中的 `{session_id}` 是运行时占位符，不属于配置期变量，也没有其他 `{...}` 语法。它替换为当前会话标识：
+  - Root Agent 使用当前 LangGraph `thread_id`，即会话列表中显示的会话 ID。
+  - 每个 SubAgent 使用自己稳定且唯一的 `run_id`（也是它的 checkpoint thread），并发子任务不会互相串用。
+  - 会话标题摘要请求使用被摘要会话的 ID；该请求是独立的非流式调用，不继承主 Agent 的客户端。
+  - 同一会话内的多轮请求、工具调用、重试、上下文压缩和会话恢复保持同一 ID；`/new` 或切换会话后使用目标会话的 ID。
+- 空白草稿会话在首条消息写入前还没有 ID，此时不发送含 `{session_id}` 的头；首条消息确定 ID 后按新 ID 发送。没有提供会话标识的独立 `build_chat_model()` 调用同样会省略该头。
+- 请求头在构建模型客户端时写入该客户端的 `default_headers`，同时覆盖同步与异步、流式与非流式请求。切换会话时创建绑定新 ID 的模型和客户端，不修改正在共享的客户端请求头；因此并发 SubAgent 不会共享会话值。
+
+以上机制是通用的 HTTP 能力，不包含 OpenCode 专用 Provider、适配器或独立请求链路。OpenCode Go 的要求是发送自己的 User-Agent，并为每段对话提供稳定的 `x-opencode-session`；Go 的 OpenAI 兼容端点、模型列表和隐私设置见[官方文档](https://opencode.ai/docs/console/go/#where-can-i-use-it)。示例中的模型 ID 和端点可能随服务更新，使用前请核对官方模型列表；Go 的 Responses 模型可把 `api` 改为 `responses`，不支持的模型不会因为配置了请求头而变得可用。
 
 ### 已移除的配置字段
 
@@ -332,14 +372,15 @@ llm:
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `state_path` | `null` | 会话数据库路径。默认 `~/.deep-agent/sessions/<工作区路径哈希>.sqlite3`，每个工作区一个文件。设置后所有工作区共用这一个文件 |
-| `config_dir` | `null` | `keybindings.json` 和 `working_messages.yaml` 所在目录，默认 `~/.deep-agent` |
+| `config_dir` | `null` | `keybindings.json`、`working_messages.yaml`、`mcp.json` 与加密凭据目录 `secrets/`（权限 `0700`，密钥与条目 `0600`）所在目录，默认 `~/.deep-agent` |
 
 ## 脱敏（`redaction`）
 
-展示侧（审批卡、Auto 证据、会话标题、MCP 工具输出、Companion 诊断等）会对**已知字面量**做精确替换：
+展示侧、流式命令输出、执行日志落盘、截断窗口、审批卡、Auto 证据、会话标题、SubAgent 日志与 MCP 输出会对**已知字面量**做精确替换：
 
 1. 配置里解析出的模型 `api_key` → `$llm.models.…` 路径名（如 `$llm.models.deepseek.api_key`）。
-2. 可选字典 `redaction.replacements`：字面值 → 自定义展示名（不必带 `$`）。
+2. `SecretStore` 托管凭据（含会话内、加密持久化以及已轮换或删除的退役凭据）→ `$<凭据名>`；命令启动时即固定本次实际注入凭据的脱敏引用（后续持久化读取异常、删除或轮换不会导致运行中进程失防），流式输出直接复用内存缓存与 `StreamingSecretRedactor` 前缀重叠缓冲（不逐块读盘解密），并在落盘与展示前完成替换。退役凭据引用在所有持有保护的活动进程与回合结束后自动回收。
+3. 可选字典 `redaction.replacements`：字面值 → 自定义展示名（不必带 `$`）。
 
 ```yaml
 redaction:
@@ -351,7 +392,7 @@ redaction:
 |---|---|---|
 | `replacements` | `{}` | 精确匹配的字面量 → 展示名；键与值均须非空。类型错误时启动失败 |
 
-沙箱 `env_set` / `env_allowlist`、MCP bearer / `env_passthrough` 的环境变量值**不会**自动加入替换表。需要遮盖时，把对应字面量写进 `replacements`。不对自由文本中的 JWT / `sk-` 等形态做正则猜测遮盖。
+未经 `SecretStore` 托管的沙箱 `env_set` / `env_allowlist`、以及沿用宿主环境变量的 MCP bearer / `env_passthrough` 值**不会**自动加入替换表；需要遮盖时把对应字面量写进 `replacements` 或改用 `/secrets` 托管。全局 `MCPManager` 只消费经过用户 `/mcp add` 或人工审批授权的持久化（`Persistent`）`host` 凭据或宿主机环境变量，不消费会话级（`Session`）凭据；消费者身份绑定完整配置指纹 `MCPServerConfig.fingerprint()`（含 stdio `command` 与完整 `args`/`argv`、HTTP `url` 与鉴权配置），删除服务或修改配置/参数后自动吊销原消费者授权，凭据更新或删除后相关 MCP 连接自动失效待重连。仍不对自由文本中的 JWT / `sk-` 等形态做正则或熵值猜测遮盖。
 
 ## 界面（`ui`）
 
@@ -363,7 +404,7 @@ ui:
   tail_lines: 3
 ```
 
-原来的 `thinking_tail_lines`、`execute_tail_lines`、`tool_tail_lines`、`expanded_tool_lines`、`edit_preview_changed_lines`、`write_preview_lines`、`failure_preview_lines`、`command_failure_tail_lines` 已移除。已有配置中请删除这些字段，改用上面的两个字段；程序不会覆盖已有配置文件。
+原来的 `thinking_tail_lines`、`execute_tail_lines`、`tool_tail_lines`、`expanded_tool_lines`、`edit_preview_changed_lines`、`write_preview_lines`、`failure_preview_lines`、`command_failure_tail_lines`、`create_preview_items` 已移除。已有配置中请删除这些字段，改用上面的折叠字段；程序不会覆盖已有配置文件。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -372,9 +413,23 @@ ui:
 | `tail_lines` | `3` | 内容折叠时保留的末尾行数 |
 | `explore_preview_items` | `5` | 合并的“Explored N items”保留的最后几项 |
 | `explore_failure_items` | `3` | 探索摘要中额外列出的最近失败项数 |
-| `create_preview_items` | `5` | 保留字段；多文件 `Created N files` 现列出连续组内全部路径，每文件 diff 行数由 `head_lines` 控制 |
 | `editor_max_lines` | `5` | 输入框最多显示 5 行，可配置更小值；实际还不超过终端高度的三分之一 |
-| `completion_menu_lines` | `8` | 命令补全菜单最大行数 |
+| `completion_menu_lines` | `8` | 内联命令补全列表最大可见候选条数（不含底部剩余计数行） |
+| `theme` | `lain-violet` | 默认启动配色主题（默认 `lain-violet`，另内置 `classic`、`tokyo-night`、`terminal`，或 `~/.deep-agent/themes/` 下的自定义模板名）；在 TUI 内通过 `/theme` 切换时会持久化到独立的 `ui_state.json`，不覆盖手写的 `config.yaml` |
+
+### 自定义主题模板（`~/.deep-agent/themes/`）
+
+可在 `paths.config_dir/themes/`（默认 `~/.deep-agent/themes/`）放置 `.yaml` / `.yml` / `.json` 主题模板，支持 `extends` 继承任意内置或自定义主题后仅覆写少量色值，也可先执行 `/theme export <名称>` 导出完整模板修改后运行 `/theme reload` 热重载生效：
+
+```yaml
+name: my-violet
+label: "My Violet"
+extends: lain-violet
+palette:
+  accent: "#ff85c0"
+tokens:
+  action_command: "bold #ffd166"
+```
 
 每次模型请求都会在系统提示词中动态附加当前用户日期（`yyyy-mm-dd`）和 `ui.timezone` 时区名称，主 Agent 和 SubAgent 均生效。日期按配置的时区计算，长会话跨天后会在下一次模型请求时更新，无需重建 Agent。时区配置修改后需重启 CLI。
 
@@ -518,7 +573,7 @@ subagents:
 `start_task` 参数不包含思考强度。
 子任务的权限跟随主 Agent。主 Agent 使用 Auto 时，子任务也使用 Auto 分类，需要人工确认的子任务操作会被阻止并反馈给父任务；主 Agent 使用 `allow` 时子任务使用 `allow`。
 子任务没有审批入口，因此 `ask` 下不提供委派工具；切换到 `ask` 之前启动的后台任务继续运行，仍可查看、取消和读取日志。
-`auto` 和 `allow` 都要求经过验证的 `SANDBOXED` 后端，委派不会在宿主上免审批执行。
+`auto` 和 `allow` 可用于经过验证的 `SANDBOXED` 或显式连接的 `REMOTE_SSH` 后端，委派不会在宿主上免审批执行。
 
 子 Agent 使用独立消息历史和内存 checkpoint，不继承主对话；共享主 Runner 的文件系统与
 SandboxPool。可使用文件工具、execute、已配置的网页工具、Skills 和 AGENTS.md，

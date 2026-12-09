@@ -293,7 +293,7 @@ def test_bearer_echo_and_stdio_environment_outputs_are_not_auto_redacted(
                 assert json.loads(returned) == json.loads(text)
                 assert args == {"text": text}
         # describe() still avoids dumping raw env; listing should not invent $env placeholders.
-        from agent.mcp.middleware import MCPMiddleware
+        from agent.mcp.manager import MCPMiddleware
         middleware = MCPMiddleware(manager, [])
         listing = next(tool for tool in middleware.tools if tool.name == "mcp_list")
         assert "$MCP_FIXTURE_TOKEN" not in str(listing.invoke({}))
@@ -307,7 +307,7 @@ def test_oauth_cache_is_encrypted_and_survives_reopening(tmp_path):
     import stat
     from fastmcp.client.auth.oauth import TokenStorageAdapter
     from mcp.shared.auth import OAuthToken
-    from agent.mcp.oauth_storage import oauth_token_storage
+    from agent.mcp.adapter import oauth_token_storage
 
     directory = tmp_path / 'oauth'
     token = 'private-persistent-access-token'
@@ -372,13 +372,13 @@ def test_explicitly_disabled_oauth_browser_uses_cached_credentials_only(tmp_path
 def test_oauth_browser_guard_is_shared_and_allows_later_reauthorization(monkeypatch):
     import asyncio
     from fastmcp.client.auth import OAuth
-    from agent.mcp.oauth import ManagedOAuth
+    from agent.mcp.adapter import ManagedOAuth
     from agent.mcp.config import MCPAuthError
     from key_value.aio.stores.memory import MemoryStore
 
     calls = []
     clock = [100.0]
-    monkeypatch.setattr('agent.mcp.oauth.time.monotonic', lambda: clock[0])
+    monkeypatch.setattr('agent.mcp.adapter.time.monotonic', lambda: clock[0])
     attempts = {}
 
     async def redirect(self, url):

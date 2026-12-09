@@ -19,19 +19,29 @@ deep-agent --version
 
 ## 命令
 
-输入 `/` 显示候选，按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先。继续输入可缩小候选范围，`Tab` 或 `Enter` 填入当前候选，退格后重新显示符合当前输入的候选。`/model `、`/permission ` 和 `/sandbox ` 后面的参数也按连续子串补全。
+输入 `/` 后紧贴输入框下方显示无边框双列内联补全列表（左列命令名，右列对齐显示描述，选中项以 `>` 与当前主题强调色高亮——默认 `lain-violet` 为粉紫、`classic` 为青色，无整行背景填充；最大可见条数由 `ui.completion_menu_lines` 控制，超出时底部显示 `↓ N more` / `↑ A more`）。候选按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先：
+
+- 输入 `/` 后可直接按 `↑` / `↓` 选择第一层命令（首尾止步不循环），继续输入或退格实时过滤，`Tab` 或 `Enter` 填入当前命令并收起第一层列表，不自动弹出子命令。
+- 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/ssh`、`/stdin`、`/status`、`/lain`、`/watch`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
+- `Esc` 关闭当前补全列表并保留输入框草稿。
 
 | 命令 | 作用 |
 |---|---|
 | `/help` | 命令和快捷键列表 |
+| `/lain [问题\|stats]` | 向右侧 Companion 提问；`/lain stats` 查看上轮工具明细（无需模型），见 [companion.md](companion.md) |
+| `/watch [pid\|进程名\|list\|off]` | 展开指定服务的 4 维资源监控卡片（最多同时展开 2 个）或盯住非 CLI 启动的外部进程（本机与 `/ssh` 均支持），见 [companion.md](companion.md) |
 | `/status` | 查看模型、目录、权限、会话信息和上下文剩余量 |
 | `/status details` | 运行状态、模型与推理强度、输入能力、工具数及其名称、按模型与强度分组的会话 TPS 统计 |
 | `/new` | 继承当前模型、推理强度、权限和沙箱模式，新建空会话（首次发送消息后才保存） |
 | `/resume` | 列出有内容的会话并选择；`/resume <id前缀>` 直接切换 |
 | `/model` | 依次选择来源、模型、推理强度；`/model <来源>` 或 `/model <来源/模型>` 跳过前几步 |
+| `/theme` | 打开主题选择器实时预览并切换配色（默认 `lain-violet`，另内置 `classic`、`tokyo-night`、`terminal`）；支持 `/theme <名称>`、`/theme reload`、`/theme export <名称>` |
 | `/skill` | 打开技能选择器，把技能块插入输入框；不接受参数 |
 | `/permission ask\|auto\|allow` | 切换权限模式，见 [sandbox.md](sandbox.md#权限模式) |
-| `/mcp` | 查看 MCP 全局开关和宿主服务。`/mcp enable` 打开并自动连接；`/mcp disable` 关闭连接和工具，但保留配置与 OAuth 缓存。`/mcp add` 逐步填写；`/mcp remove <name>` 删除；`/mcp test <name>` 重连；`/mcp tools <name>` 查看工具。关闭期间只能查询和 `/mcp enable`。工具审批统一由 `/permission` 控制；服务在宿主运行，不受 Bubblewrap 限制 |
+| `/mcp` | 查看和管理宿主 MCP 服务（`enable`/`disable`/`add`/`remove`/`test`/`tools`），见 [mcp.md](mcp.md) |
+| `/secrets` | 管理宿主 `SecretStore` 凭据（`list`/`set`/`update`/`delete`，掩码输入），见 [secrets.md](secrets.md) |
+| `/ssh` | 连接和管理远程 SSH 主机（`connect`/`disconnect`/`reconnect`/`status`/`add`/`remove`/`upload`/`download`/`forward`/`unforward`/`scope`），见 [execution.md](execution.md#远程-ssh-执行模式) |
+| `/stdin [execution_id\|off]` | 进入当前会话运行中交互进程（`pipe` / `pty`）的直输模式，`/stdin off` 或 `Esc` 脱离，见 [execution.md](execution.md) |
 | `/sandbox restricted\|full-access` | 切换文件系统模式。`full-access` 写入当前真实环境，见 [sandbox.md](sandbox.md#文件系统模式) |
 | `/compact` | 手动压缩上下文 |
 | `/image <路径>` | 为下一条消息附加图片；`/image clipboard` 从剪贴板读取；`/image` 列出；`/image clear` 清空 |
@@ -89,7 +99,9 @@ MCP 服务端日志、OAuth 客户端日志及相关 SDK 警告只写后台文�
 | `Enter` | 提交；任务运行中提交为 steering |
 | `Ctrl+J` | 换行 |
 | `Alt+Enter` | 排队为 follow-up，当前任务结束后执行 |
-| `Esc` | 有排队消息时撤回到输入框，否则中断当前任务；转录区已上滚时先回到底部 |
+| `Tab` | 补全菜单打开时填入当前选中项；位于可带子命令的完整斜杠命令后再按一次 `Tab` 展开子命令补全 |
+| `Shift+Tab` | 在多步骤交互面板中返回上一步（并撤销已确认的存储/覆盖状态） |
+| `Esc` | 补全菜单打开时关闭菜单；否则有排队消息时撤回到输入框，或中断当前任务；转录区已上滚时先回到底部 |
 | `Alt+Up` | 取回尚未生效的 steering / follow-up |
 | `F2` | 重新打开待处理的审批或提问 |
 | `Ctrl+O` | 展开 / 收起工具详情 |
@@ -101,9 +113,10 @@ MCP 服务端日志、OAuth 客户端日志及相关 SDK 警告只写后台文�
 | `Ctrl+V` / `Alt+V` | 粘贴图片或文本 |
 | `Ctrl+C` | 清空当前的主对话或玲音输入框；空闲时提示约 1 秒后消失；1 秒内再按一次退出 CLI，切换焦点后也有效 |
 | `Ctrl+D` | 输入为空时退出；非空时删除光标后的字符 |
-| 滚轮、`PgUp` / `PgDn`、`Ctrl+Home` / `Ctrl+End` | 滚动转录区；`Ctrl+End` 回到底部并恢复跟随 |
+| 滚轮、`PgUp` / `PgDn`、`Ctrl+Home` / `Ctrl+End` | 滚动转录区、超长交互面板正文或排队消息区；`Ctrl+End` 回到底部并恢复跟随 |
 | `←` / `→` | 输入框为空且没有待发送附件时，跳到上一轮 / 下一轮用户消息 |
-| `↑` / `↓` | 有草稿时按屏幕显示行移动光标；输入框随内容增高，超过五行时内部滚动 |
+| `↑` / `↓` | 补全菜单打开时上下选择候选（首尾止步）；否则有草稿时按屏幕显示行移动光标；输入框随内容增高，超过五行时内部滚动 |
+| 鼠标左键点击卡片标题 | 展开 / 收起单张工具卡片或分组卡片正文（展开为灰色 `▾`，收起为粉色 `▸`） |
 | 鼠标左键拖动 | 选择转录内容，松开后复制到系统剪贴板；拖到边缘会自动滚动 |
 
 按键可在 `keybindings.json` 中修改，见 [configuration.md](configuration.md#按键keybindingsjson)。部分终端（如 Windows Terminal）会占用 `Ctrl+V`，此时用 `Alt+V`。
@@ -113,7 +126,7 @@ MCP 服务端日志、OAuth 客户端日志及相关 SDK 警告只写后台文�
 - **Steering**（`Enter`）：在下一次模型调用之前或模型提出的工具调用开始之前交给 Agent。若模型返回时已有 steering 在排队，这批尚未进入审批或执行的工具调用会被丢弃，模型带着新输入重新推理。已经在等待审批的调用仍需处理，已经开始执行的工具会先完成。
 - **Follow-up**（`Alt+Enter`）：当前任务结束后作为新一轮输入执行。
 - 已有排队消息时，后续输入继续追加到队尾；steering 不会越过更早入队的 follow-up。
-- 排队消息显示在 TUI 的独立区域，标题为 `Messages to be submitted after next tool call (press esc to restore to input, enter twice to interrupt and send immediately)`，下方按 `↳ 消息` 逐条显示。可滚动查看；实际取用后才进入对话记录。按 Esc 或 Alt+Up 撤回队列到输入框，不中断当前任务；与 Ctrl+C 使用相同的 1 秒双击窗口；连续按两次 Enter，中断当前任务并在停止后发送队列，同时在对话区显示 `• Model interrupted to submit steer instructions.`。任务结束交接期间收到的消息也会自动继续处理。
+- 排队消息显示在 TUI 的独立区域，位于 Working 状态栏上方，标题为 `Messages to be submitted after next tool call (press esc to restore to input, enter twice to interrupt and send immediately)`，下方按 `↳ 消息` 逐条显示。状态栏始终紧贴输入框：消息出现、增加或撤回时只改变排队区自身，不会把 Working 顶离输入框；短终端下排队区优先让出行高。可滚动查看；实际取用后才进入对话记录。按 Esc 或 Alt+Up 撤回队列到输入框，不中断当前任务；与 Ctrl+C 使用相同的 1 秒双击窗口；连续按两次 Enter，中断当前任务并在停止后发送队列，同时在对话区显示 `• Model interrupted to submit steer instructions.`。任务结束交接期间收到的消息也会自动继续处理。
 - **取消**（`Esc`）：终止正在运行的命令（向进程组发送 `SIGKILL`），结束本轮。
 - 切换或新建会话时，未生效的 steering / follow-up 会退回输入框。
 
@@ -123,7 +136,7 @@ MCP 服务端日志、OAuth 客户端日志及相关 SDK 警告只写后台文�
 主 Agent 会等待同步任务的结果，也可在后台任务运行期间继续工作。[委派配置](configuration.md#subagent-委派)说明嵌套、并发和日志权限。
 
 运行期间，`1 subagent` / `2 subagents` 与 `⠼ Working…` 显示在同一条状态行，Working 靠左，数量靠右，数量为零时隐藏。输入框内不显示子任务数量。
-每个 `start_task` 调用独立显示一张 SubAgent 卡片，不与探索工具合并。标题和状态点与其他工具相同：运行中是绿色盲文转圈，完成后是绿色 `•`，失败或取消是灰色 `•`。任务描述只在标题中归一化并截断，不改变实际委派参数。该任务自己的结果写在标题下方，默认按 `ui.tail_lines` 折叠：提示下面保留末尾几行，`Ctrl+A` 展开全文。卡片和后面的工具执行信息之间空一行。卡片不显示 Token、TPS、TTFT 或上下文压缩状态，也不再用 `└ result` 把总结果接到子任务后面。
+每个 `start_task` 调用独立显示一张 SubAgent 卡片，不与探索工具合并。标题和状态点与其他工具相同（按当前主题的状态色渲染：运行中为盲文转圈，完成后为成功色 `•`，失败或取消为错误/中性色 `•`）。任务描述只在标题中归一化并截断，不改变实际委派参数。该任务自己的结果写在标题下方，默认按 `ui.tail_lines` 折叠：提示下面保留末尾几行，`Ctrl+A` 展开全文。卡片和后面的工具执行信息之间空一行。卡片不显示 Token、TPS、TTFT 或上下文压缩状态，也不再用 `└ result` 把总结果接到子任务后面。
 
 卡片状态来自任务记录里的 `status`。没有终态记录时显示完成状态未确认，不根据正文猜测成功或失败。父卡片结束不会改写子任务自己的状态。
 
@@ -155,10 +168,20 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 
 ## 审批与提问
 
-- `ask` 模式下，需要审批的工具调用会弹出面板，选择 Run 或 Reject。正在输入草稿或有待发送附件时，只显示待审批提示，不打断输入；按 `F2` 打开审批，处理或关闭后恢复草稿和光标。等待审批时提交的新消息进入队列，原审批仍需明确处理。
-- Agent 调用 `request_human_input` 时弹出提问面板，字段类型有单行文本、多行文本、单选、多选、布尔。每道选择题最多 3 个模型提供的选项，系统另行附带 `Other:` 用于自定义输入，不计入这 3 个。超过上限时工具参数校验失败，模型需精简后重新提交。
-- 关掉面板后，待处理提示显示在原 Working 状态栏位置，不单独追加到聊天记录；按 `F2` 重新打开。
+三类交互面板（普通人工输入、工具审批、安全凭据输入）的视觉主题、布局、信息去重、风险/存储提示与快捷键规范统一维护在 [TUI 展示规范 §7](tui-rendering-spec.md#7-交互面板interaction-panels)，此处仅保留操作说明：
+
+- `ask` 模式下，需要审批的工具调用会弹出黄色审批面板，默认选中 `Reject`，可选择 `Run` 或 `Reject`。正在输入草稿或有待发送附件时，只显示待审批提示，不打断输入；按 `F2` 打开审批，处理或按 `Esc` 关闭后恢复草稿、光标、附件与焦点。等待审批时提交的新消息进入队列，原审批仍需明确处理。
+- Agent 调用 `request_human_input` 时弹出青色提问面板，支持单行/多行文本、单选、多选、布尔及安全凭据（`secret`）。每道选择题最多 3 个模型提供的客观选项，系统另行附带 `Other:` 自定义输入（选中后才展开输入框）。
+- **安全凭据输入（`secret`）**：当前字段为 `secret` 时自动切换为黄色警示模式与独立单行掩码输入区（`•` 掩码，不写入普通输入框、历史记录、粘贴块或撤销栈）。`sandbox` 凭据默认仅本会话使用；需要选择或确认本机加密存储（如全局 MCP 凭据）以及覆盖已有凭据时，均通过独立简短确认步骤完成，不与密码框混合显示选项。提交后先写入宿主 `SecretStore`，**仅将凭据引用名返回给 Agent**，明文不进入 Graph 状态、Checkpoint 数据库、ToolMessage 或 RunEvent。复杂凭据管理使用 `/secrets`。
+- 面板打开时状态栏不重复展示快捷键提示；按 `Esc` 关闭待处理交互后，待处理提示恢复到原 Working 状态栏位置（不追加到聊天记录），按 `F2` 重新打开。
 - 正在输入 `ALLOW` 时，新的审批不会替换确认栏。`F2` 打开审批，`Esc` 回到确认；确认结束或取消后，审批面板再出现。
+
+## 运行中进程直输（`/stdin`）
+
+- 当本会话有正在运行的 `pipe` 或 `pty` 命令时，可执行 `/stdin`（或 `/stdin <execution_id>`）切换到进程输入模式；输入框上方显示 `⌨ Process stdin · <execution_id> (<mode>)` 提示条，与普通聊天输入明确区分。
+- 进程输入模式下：`Enter` 经由异步 FIFO 队列直接向该进程 stdin 写入一整行（等待 ACK 不阻塞 TUI 事件循环，也不生成聊天消息、不伪造 `write_stdin` 工具调用、不写入聊天历史或消费 Agent 的未读输出窗口）；`Ctrl+D`（输入框为空）发送 EOF；`Ctrl+C`（输入框为空）绕过排队中的未发输入立即向 PTY 发送 `\x03` 或取消 PIPE 进程；`Esc` 或 `/stdin off` 脱离进程输入模式并返回聊天输入，**不会终止正在运行的进程**。
+- 附加到 PTY 进程时自动同步终端尺寸（`TIOCSWINSZ`）。进程退出、取消或切换会话时自动退出进程输入模式。
+- 普通进程直输通道**不是**安全凭据输入通道；输入敏感令牌或密码应使用 `request_human_input` 的 `secret` 字段或 `/secrets`。
 
 ## Skills
 
@@ -188,10 +211,7 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 - **思考区**：默认折叠，保留按当前终端宽度折行后的最后 3 行正文（`ui.tail_lines`），标题和隐藏提示另计；`Ctrl+T` 展开。
 - **顶部提问预览**：当本轮用户消息完全滚出视口上沿时，顶部显示相对轮次和单行提问。最新一轮标为 `current`，之前的轮次依次标为 `1 before`、`2 before`。回滚到原消息时预览自动收起。
 - **用户长消息**：发送后默认显示前 3 个终端显示行，超出时显示隐藏行数和 `Ctrl+B` 提示。`Ctrl+B` 切换长消息的展开状态；只改变显示，发送给模型和会话中保存的内容保持完整。待发送队列保持可见，可滚动查看。
-- **命令输出**：运行中显示 `Running <命令>`，成功后变为 `Ran <命令>`。命令正文默认保留前 4 个显示行（`ui.head_lines`），实时输出保留按当前终端宽度折行后的最后 4 个显示行（`ui.tail_lines`），标题和隐藏提示另计，`Ctrl+O` 展开。失败时显示退出码和简短错误。
-- **探索类工具**只有 `ls` 和 `read`。连续调用合并为一张卡片：有运行中的成员时标题是 `Exploring N items`，全部成功后是 `Explored N items`；存在等待、失败或中断且没有运行中成员时用中性 `Explore` 并附状态提示。每一行与展开后的单卡使用同一标题：运行中是 `Listing` / `Reading`，成功后是 `Listed` / `Read`。历史会话里的 `grep`、`glob` 不再进入这张卡片，按工具名单独显示。
-- **其他工具标题**同样由预览层按状态给出。网页搜索是 `Searching Web "..."` / `Searched Web "..."`，抓取是 `Fetching` / `Fetched`。外部 MCP 是 `Calling MCP <服务> · <工具>` / `Called MCP <服务> · <工具>`，不按远程工具名分叉。`mcp_list` 是 `Listing MCP Servers` / `Listed MCP Servers`；`mcp_add` 与 `mcp_remove` 是 `Adding` / `Added`、`Removing` / `Removed`，只看工具状态，不从返回文本判断服务器是否真的变更。`request_human_input` 等待用户时是 `Asking <问题>`，成功后是 `Asked <问题>`，不再另附 `waiting for input`。`cancel_task` 成功后是 `Requested Task Cancellation`，表示取消请求已经返回，不表示子任务已经停止。失败、取消、中断和等待审批不使用成功过去式；失败标题只写一次 `Failed`。
-- **文件变更**：运行中显示 `Editing`、`Writing`、`Deleting`，成功后分别显示 `Edited`、`Created` / `Wrote`、`Deleted`。`Edited` / `Wrote` 标题带 `(+n -m)`；`Created` 仅在新建文件附带非空内容时带 `(+n -0)` 并显示内容预览。单文件摘要行与 diff 块之间无空行。连续成功的同语义变更若涉及多个路径，合并为 `Edited N files (+total)` / `Created N files` / `Wrote N files`。树和嵌套 SubAgent 共用同一套灰色树干，文件行只用短的 `├` / `└`：不是最后一个文件时，路径下的 diff 行左侧保留 `│`；最后一个文件用 `└`，内容只缩进、不再画竖线。同路径多次变更只展示该路径最新一次。每文件默认保留前 4 行变更（`ui.head_lines`）；某一文件有未展示的行时，在该文件 diff 末尾加一行 `⋮`，卡片底部再汇总隐藏行数。没有省略行的文件不画 `⋮`。`⋮` 只属于多文件卡片；单文件省略只写在底部的隐藏行数里，也不使用这棵树。`Ctrl+R` 与 `Ctrl+O` 共用同一条原卡片展开：显示全部变更行，保留 `├` / `│` / `└`、行号和增删底色，不再画 `⋮`、隐藏提示或 unified diff 头，周围消息留在原处；再按一次收起。仅连续编辑**同一**文件时，合并预览以 `Edit N` 标明每次编辑；行号相对于各自的替换片段，不代表文件中的绝对行号，展开后仍注明这一点。文件变更卡片、`read` 展开与助手 Markdown 围栏共用独立的 `CodeRenderer`（Pygments Lexer + `VSCodeDarkPlusStyle`，对齐 VS Code Dark+）；diff 在保留增删底色的同时叠加 token 前景色，旧/新两侧分别词法以免串色。
+- **工具与文件变更卡片**：全部工具卡片的标题、状态标记、颜色、树形连接、行号对齐、聚合与展开（`Ctrl+O` / `Ctrl+R` / `Ctrl+A`）及折叠规则统一维护在 [TUI 展示规范](tui-rendering-spec.md)，本文不再重复定义。代码语法高亮（文件变更、`read` 展开与助手 Markdown 围栏）共用独立的 `CodeRenderer`（Pygments Lexer + 当前主题动态生成的 Pygments 配色，默认 `lain-violet`，`classic` 使用 `VSCodeDarkPlusStyle`）。
 - 每轮结束显示 `Worked for <耗时> · <结束时间>`，时区由 `ui.timezone` 决定。耗时写入会话数据库，恢复会话时重建历史回合的耗时行；升级前未记录耗时的旧回合不补算。
 
 所有折叠行数可在配置的 `ui` 部分调整，见 [configuration.md](configuration.md#界面ui)。
@@ -199,18 +219,18 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 ## 状态栏与底栏
 
 - `/status details` 按“模型 + 推理强度”分组，例如 `deepseek-flash-low`；每组下方仅缩进显示 5% low / 5% top / Average TPS 三项。状态栏不显示性能指标，任务完成后照常隐藏。
-- 输入框上方的状态栏显示运行状态（如 `Working…  Esc to cancel`）、运行中的 SubAgent 数量和提示；运行时旁边轮换显示 `working_messages.yaml` 中的文案。排队内容在独立区域显示。
+- 输入框上方的状态栏显示运行状态（如 `Working…  Esc to cancel`）、运行中的 SubAgent 数量和提示；运行时旁边轮换显示 `working_messages.yaml` 中的文案。排队内容显示在状态栏上方的独立区域，不改变状态栏与输入框的位置。
 - 权限或模型切换排队、输入清空、复制成功等临时提示在该位置显示 1 秒后恢复原状态；工作中、取消中、交互选择和待审批状态持续显示。临时提示自动消失不会删除聊天记录中的相关消息。
-- 底栏第一行：工作区路径、当前模型、会话中文摘要（无摘要时显示 thread_id）。当前用户家目录缩写为 `~/`，例如 `/home/neo/project` 显示为 `~/project`；仅改变显示，不改变实际访问路径。
+- 底栏第一行：工作区路径、当前模型、会话中文摘要（无摘要时显示 thread_id）；当右侧 Companion 面板收起（终端低于 120×32）时，右侧自动恢复显示 Git 分支与变更状态（`⎇ branch · state`）。当前用户家目录缩写为 `~/`，例如 `/home/neo/project` 显示为 `~/project`；仅改变显示，不改变实际访问路径。
 - 底栏第二行：运行状态、执行模式、权限模式；右侧为上下文占用。
 - 上下文占用 = 模型最近一次返回的 token usage / `context_window`。端点不返回 usage 时只显示窗口大小；`context_window` 为 0 时不显示。
 
 
-### Lain Companion
+### Companion
 
-终端至少 120 列、32 行时，右侧 28% 的区域显示六种 Lain 表情、CPU / GPU / RAM / DISK、Git、Services、Tool Health 工具调用热力图和聊天。DISK 显示工作区所在文件系统的使用率。Git 每 5 秒刷新，显示分支与状态。Services 无服务时显示 `0 running`，有服务时显示名称、PID 和监听端口，`ns:` 标记沙箱内 PID。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
+终端至少 120 列、32 行时，右侧 28% 的区域显示头像与状态 HUD（宽栏 24 列 × 12 行，优先使用 Kitty Graphics 或 Sixel 分段动画，兼容模式使用静态半块像素，窄栏自动折叠为 2 行 Kaomoji；本机固定为 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
 
-按 `Ctrl+→` 进入玲音聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。热力图按每 3 次完成调用分组，展示最近 60 次中的活跃度及失败位置。聊天问题最多 4,000 字。聊天气泡与主转录区共用 Rich Markdown → ANSI 渲染路径，列表、加粗等按 Markdown 显示。模型回复按原文展示（去掉控制字符后，最长 1600 字），不再做句数或汉字过滤。对话侧可只读检查当前主会话：`inspect_current_session` 提供 `recent_tools` / `tool_detail` / `recent_messages`，与统计类 `session_evidence` 配合排查失败。日常采集保留原始工具事件、失败分类、资源采样、Git 记录和统计图表，不在本地生成诊断结论；只有用户提问才会调用独立的 `deepseek/deepseek-flash`。Lain Worker 使用启动时由主进程传入的 `llm.models.deepseek.api_key`。缺少凭据时仍可查看本地统计、动画和曲线。[统计口径、权限边界与验收截图](companion-phase2.md)
+按 `Ctrl+→` 进入侧栏聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Companion](companion.md)。
 
 ### `/status details` 性能统计口径
 

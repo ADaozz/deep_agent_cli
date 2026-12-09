@@ -1,22 +1,18 @@
-"""Parse and atomically store ~/.deep-agent/mcp.json.
-
-The file is an internal catalog. It is not passed through to MCPAdapter.
-Tokens stay in the environment; this file only records where to read them.
-"""
+"""Parse and atomically store ~/.deep-agent/mcp.json (no plaintext secrets)."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
-import os
 from pathlib import Path
 import re
-import tempfile
+import shlex
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from agent.execution.layout import valid_env_name
-from agent.mcp.names import valid_server_name
+from agent.core.io_atomic import atomic_write_text as _core_atomic_write_text, read_private_text
+from agent.core.path_rules import valid_env_name
+from agent.mcp.contracts import valid_server_name
 
 
 class MCPConfigError(ValueError):
@@ -28,11 +24,9 @@ class MCPAuthError(MCPConfigError):
 
 
 _SECRET_FIELD = re.compile(r"(?i)token|secret|password|authorization|api_key|apikey")
-_URL_SECRET = re.compile(r"(?i)(token|access_token|api_key|key|password)=")
-
-
-# Deliberately limited to explicit credential flags, not paths or arbitrary words.
-_SECRET_ARG = re.compile(r"(?i)^--(?:token|access-token|api-key|api_key|password|secret|client-secret)(?:=|$)")
+_URL_SECRET = re.compile(r"(?i)(token|access_token|api_key|apikey|key|password|secret|bearer)=")
+_SECRET_ARG = re.compile(r"(?i)^(?:--(?:token|access-token|api-key|api_key|password|secret|client-secret|header|auth|bearer)|-t)(?:=|$)")
+_ALLOWED_SERVER_FIELDS = frozenset({"auto_approve", "transport", "enabled", "url", "command", "args", "env_passthrough", "auth"})
 
 
 @dataclass(frozen=True)
@@ -41,9 +35,7 @@ class MCPAuth:
     token_env: str | None = None
 
     def to_json(self) -> dict[str, str]:
-        if self.type == "bearer":
-            return {"type": "bearer", "token_env": self.token_env or ""}
-        return {"type": "oauth"}
+        return {"type": "bearer", "token_env": self.token_env or ""} if self.type == "bearer" else {"type": "oauth"}
 
 
 @dataclass(frozen=True)
@@ -67,8 +59,7 @@ class MCPServerConfig:
             if self.auth is not None:
                 body["auth"] = self.auth.to_json()
         else:
-            body["command"] = self.command
-            body["args"] = list(self.args)
+            body["command"], body["args"] = self.command, list(self.args)
             if self.env_passthrough:
                 body["env_passthrough"] = list(self.env_passthrough)
         return body
@@ -86,80 +77,47 @@ class MCPFile:
     enabled: bool = True
 
     def to_json(self) -> dict[str, Any]:
-        servers: dict[str, Any] = {}
-        for name, server in self.servers.items():
-            servers[name] = server.to_json()
-        for name, (raw, _error) in self.invalid.items():
-            if name not in servers:
-                servers[name] = raw
-        body = dict(self.extras)
-        body.pop("enabled", None)
-        body["enabled"] = self.enabled
-        body["servers"] = servers
-        return body
+        servers = {n: s.to_json() for n, s in self.servers.items()}
+        for n, (raw, _) in self.invalid.items():
+            servers.setdefault(n, raw)
+        return {**self.extras, "enabled": self.enabled, "servers": servers}
 
 
 def parse_server(name: str, raw: Any) -> MCPServerConfig:
     if not isinstance(raw, dict):
         raise MCPConfigError(f"MCP server {name} must be an object")
     if not valid_server_name(name):
-        raise MCPConfigError(
-            "MCP server name must start with a letter and contain only letters, digits, '_' or '-'"
-        )
+        raise MCPConfigError("MCP server name must start with a letter and contain only letters, digits, '_' or '-'")
     _reject_secret_fields(name, raw)
-    transport = raw.get("transport")
-    if transport not in {"streamable_http", "stdio"}:
+    if (transport := raw.get("transport")) not in {"streamable_http", "stdio"}:
         raise MCPConfigError(f"MCP server {name} transport must be streamable_http or stdio")
-    enabled = raw.get("enabled", True)
-    if not isinstance(enabled, bool):
+    if not isinstance(enabled := raw.get("enabled", True), bool):
         raise MCPConfigError(f"MCP server {name} enabled must be a boolean")
-    auto_approve = raw.get("auto_approve", False)
-    if not isinstance(auto_approve, bool):
+    if not isinstance(auto_approve := raw.get("auto_approve", False), bool):
         raise MCPConfigError(f"MCP server {name} auto_approve must be a boolean")
-    unknown = set(raw) - {"auto_approve", "transport", "enabled", "url", "command", "args", "env_passthrough", "auth"}
-    if unknown:
+    if (unknown := set(raw) - _ALLOWED_SERVER_FIELDS):
         raise MCPConfigError(f"MCP server {name} has unknown fields: {', '.join(sorted(unknown))}")
     if transport == "streamable_http":
-        return MCPServerConfig(
-            name=name,
-            transport=transport,
-            enabled=enabled, auto_approve=auto_approve,
-            url=_http_url(name, raw.get("url")),
-            auth=_auth(name, raw.get("auth")),
-        )
+        return MCPServerConfig(name=name, transport=transport, enabled=enabled, auto_approve=auto_approve, url=_http_url(name, raw.get("url")), auth=_auth(name, raw.get("auth")))
     if raw.get("auth") is not None:
-        raise MCPConfigError(
-            f"MCP server {name} uses stdio; pass secrets with env_passthrough instead of HTTP auth"
-        )
+        raise MCPConfigError(f"MCP server {name} uses stdio; pass secrets with env_passthrough instead of HTTP auth")
     if raw.get("url"):
         raise MCPConfigError(f"MCP server {name} uses stdio and cannot set url")
     return MCPServerConfig(
-        name=name,
-        transport="stdio",
-        enabled=enabled, auto_approve=auto_approve,
-        command=_command(name, raw.get("command")),
-        args=_args(name, raw.get("args", [])),
+        name=name, transport="stdio", enabled=enabled, auto_approve=auto_approve,
+        command=_command(name, raw.get("command")), args=_args(name, raw.get("args", [])),
         env_passthrough=_env_names(name, raw.get("env_passthrough", [])),
     )
 
 
 def server_from_fields(
-    *,
-    name: str,
-    transport: str,
-    url: str = "",
-    command: str = "",
-    args: list[str] | None = None,
-    env_passthrough: list[str] | None = None,
-    auth_type: str = "none",
-    token_env: str = "",
-    enabled: bool = True,
+    *, name: str, transport: str, url: str = "", command: str = "", args: list[str] | None = None,
+    env_passthrough: list[str] | None = None, auth_type: str = "none", token_env: str = "", enabled: bool = True,
 ) -> MCPServerConfig:
-    """Build a server from an agent tool call or the /mcp wizard."""
     body: dict[str, Any] = {"transport": transport, "enabled": enabled}
+    auth = (auth_type or "none").strip().lower()
     if transport == "streamable_http":
         body["url"] = url.strip()
-        auth = (auth_type or "none").strip().lower()
         if auth not in {"none", "bearer", "oauth"}:
             raise MCPConfigError("auth_type must be none, bearer, or oauth")
         if auth == "bearer":
@@ -169,31 +127,28 @@ def server_from_fields(
                 raise MCPConfigError("OAuth does not take a token; leave token_env empty")
             body["auth"] = {"type": "oauth"}
     elif transport == "stdio":
-        command_text = command.strip()
-        argv = list(args or [])
-        if not argv and command_text:
-            import shlex
+        cmd_text, argv = command.strip(), list(args or [])
+        if not argv and cmd_text:
             try:
-                parts = shlex.split(command_text)
+                parts = shlex.split(cmd_text)
             except ValueError as exc:
                 raise MCPConfigError(f"Cannot parse the stdio command: {exc}") from exc
             if not parts:
                 raise MCPConfigError("stdio command is empty")
-            command_text, argv = parts[0], parts[1:]
-        body["command"] = command_text
-        body["args"] = argv
+            cmd_text, argv = parts[0], parts[1:]
+        body["command"], body["args"] = cmd_text, argv
         if env_passthrough:
             body["env_passthrough"] = list(env_passthrough)
-        if (auth_type or "none").strip().lower() not in {"", "none"}:
+        if auth not in {"", "none"}:
             raise MCPConfigError("stdio servers do not use HTTP auth; use env_passthrough for secrets")
     return parse_server(name.strip(), body)
 
 
 def load_mcp_file(path: Path) -> MCPFile:
-    if not path.exists():
+    if not path.exists() and not path.is_symlink():
         return MCPFile()
     try:
-        text = path.read_text(encoding="utf-8")
+        text = read_private_text(path)
     except OSError as exc:
         return MCPFile(fatal=f"Cannot read MCP config: {exc.strerror or exc}")
     except UnicodeError:
@@ -206,28 +161,20 @@ def load_mcp_file(path: Path) -> MCPFile:
         return MCPFile(fatal=f"MCP config is not valid JSON ({exc.lineno}:{exc.colno})")
     if not isinstance(data, dict):
         return MCPFile(fatal="MCP config must be a JSON object")
-    servers_raw = data.get("servers", {})
-    if not isinstance(servers_raw, dict):
+    if not isinstance(servers_raw := data.get("servers", {}), dict):
         return MCPFile(fatal="MCP config field servers must be an object")
-    if "enabled" in data:
-        enabled = data["enabled"]
-        if not isinstance(enabled, bool):
-            return MCPFile(fatal="MCP config field enabled must be a boolean")
-    else:
-        enabled = True
-    parsed: dict[str, MCPServerConfig] = {}
-    invalid: dict[str, tuple[Any, str]] = {}
+    enabled = data.get("enabled", True)
+    if not isinstance(enabled, bool):
+        return MCPFile(fatal="MCP config field enabled must be a boolean")
+    parsed, invalid = {}, {}
     for name, raw in servers_raw.items():
         if not isinstance(name, str):
             return MCPFile(fatal="MCP server names must be strings")
         try:
-            server = parse_server(name, raw)
+            parsed[name] = parse_server(name, raw)
         except MCPConfigError as exc:
             invalid[name] = (raw, str(exc))
-            continue
-        parsed[name] = server
-    extras = {key: value for key, value in data.items() if key not in {"servers", "enabled"}}
-    return MCPFile(servers=parsed, invalid=invalid, extras=extras, enabled=enabled)
+    return MCPFile(servers=parsed, invalid=invalid, extras={k: v for k, v in data.items() if k not in {"servers", "enabled"}}, enabled=enabled)
 
 
 def dumps_mcp_file(document: MCPFile) -> str:
@@ -235,52 +182,22 @@ def dumps_mcp_file(document: MCPFile) -> str:
 
 
 def atomic_write_text(path: Path, text: str) -> None:
-    """Replace path only after the new contents are flushed in the same directory."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".mcp-", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-    except Exception:
-        try:
-            os.unlink(temporary)
-        except OSError:
-            pass
-        raise
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
+    _core_atomic_write_text(path, text, mode=0o600)
 
 
 def _reject_secret_fields(name: str, raw: dict[str, Any]) -> None:
-    auth = raw.get("auth")
-    if isinstance(auth, dict):
-        for key in auth:
-            if key in {"type", "token_env"}:
-                continue
-            if _SECRET_FIELD.search(str(key)):
-                raise MCPConfigError(
-                    f"MCP server {name} keeps a secret field in auth; store only token_env"
-                )
-    env = raw.get("env")
-    if isinstance(env, dict) and env:
-        raise MCPConfigError(
-            f"MCP server {name} must not store environment values; use env_passthrough names"
-        )
+    if isinstance(auth := raw.get("auth"), dict) and any(k not in {"type", "token_env"} and _SECRET_FIELD.search(str(k)) for k in auth):
+        raise MCPConfigError(f"MCP server {name} keeps a secret field in auth; store only token_env")
+    if isinstance(env := raw.get("env"), dict) and env:
+        raise MCPConfigError(f"MCP server {name} must not store environment values; use env_passthrough names")
 
 
 def _http_url(name: str, value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not (url := value.strip()):
         raise MCPConfigError(f"MCP server {name} requires an http(s) url")
-    url = value.strip()
     try:
         parsed = urlparse(url)
-        _ = parsed.port  # Validate malformed authority/ports without echoing the URL.
+        _ = parsed.port
     except ValueError:
         raise MCPConfigError(f"MCP server {name} has an invalid URL authority") from None
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
@@ -297,12 +214,10 @@ def _auth(name: str, value: Any) -> MCPAuth | None:
         return None
     if not isinstance(value, dict):
         raise MCPConfigError(f"MCP server {name} auth must be an object")
-    kind = value.get("type")
-    if kind == "bearer":
-        token_env = value.get("token_env")
-        if not isinstance(token_env, str) or not valid_env_name(token_env):
+    if (kind := value.get("type")) == "bearer":
+        if not isinstance(te := value.get("token_env"), str) or not valid_env_name(te):
             raise MCPConfigError(f"MCP server {name} token_env must be an environment variable name")
-        return MCPAuth(type="bearer", token_env=token_env)
+        return MCPAuth(type="bearer", token_env=te)
     if kind == "oauth":
         if "token_env" in value:
             raise MCPConfigError(f"MCP server {name} OAuth auth cannot store token_env")
@@ -311,29 +226,26 @@ def _auth(name: str, value: Any) -> MCPAuth | None:
 
 
 def _command(name: str, value: Any) -> str:
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not (cmd := value.strip()):
         raise MCPConfigError(f"MCP server {name} requires a stdio command")
-    command = value.strip()
-    if any(char.isspace() for char in command):
+    if any(c.isspace() for c in cmd):
         raise MCPConfigError(f"MCP server {name} command must be one executable, with arguments in args")
-    return command
+    return cmd
 
 
 def _args(name: str, value: Any) -> tuple[str, ...]:
     if value is None:
         return ()
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+    if not isinstance(value, list) or not all(isinstance(i, str) for i in value):
         raise MCPConfigError(f"MCP server {name} args must be a list of strings")
-    if any(_SECRET_ARG.match(item) for item in value):
-        raise MCPConfigError(
-            f"MCP server {name} args must not contain credential flags; use env_passthrough"
-        )
+    if any(_SECRET_ARG.match(i) for i in value):
+        raise MCPConfigError(f"MCP server {name} args must not contain credential flags; use env_passthrough")
     return tuple(value)
 
 
 def _env_names(name: str, value: Any) -> tuple[str, ...]:
     if value is None:
         return ()
-    if not isinstance(value, list) or not all(isinstance(item, str) and valid_env_name(item) for item in value):
+    if not isinstance(value, list) or not all(isinstance(i, str) and valid_env_name(i) for i in value):
         raise MCPConfigError(f"MCP server {name} env_passthrough must be a list of environment variable names")
     return tuple(value)

@@ -2,7 +2,7 @@
 
 `deep_agent_cli` 使用 Deep Agents 和 LangGraph 执行 Agent 图。Harness 负责将模型、工具、工作区、人工干预、沙箱、会话和终端界面组织成可控制、可恢复的运行系统，不另行实现推理循环。使用入口是交互式 CLI；嵌入其他 Python 程序时走 [Python API](library.md)。
 
-本文描述当前实现与扩展边界。配置和操作说明见 [README](../README.md)、[沙箱与权限](sandbox.md)；Python 接入见 [library.md](library.md)。
+本文描述当前实现与扩展边界。配置与专题机制见 [文档总览](README.md)、[沙箱与权限](sandbox.md)、[交互式命令执行](execution.md)、[安全凭据管理](secrets.md)、[SubAgent 委派](subagents.md) 与 [Python API](library.md)。
 
 代码按领域目录组织；状态归属、依赖约束和模块接口见 [领域设计](domain-design.md)。
 
@@ -20,65 +20,35 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 ## 分层
 
-```mermaid
-flowchart TB
-    CLI["TUI / CLI · agent/cli"] --> RUN["AgentRunner"]
-    RUN <--> CONTROL["RunController · 取消 / 暂停 / 消息队列"]
-    RUN <--> SESSION["SessionRuntime / SessionStore / 会话租约"]
-    SESSION --> DB["SQLite checkpoint / catalog / 附件"]
-    RUN --> FACTORY["factory.build_agent"]
-    FACTORY --> GRAPH["Deep Agents / LangGraph"]
-    GRAPH --> MODEL["LLM 协议适配"]
-    GRAPH --> TOOLS["工具与 Middleware"]
-    GRAPH --> TASK["start_task / SubAgentRuntime"]
-    TASK --> MANAGER["SubAgentManager · 并发 / 取消"]
-    MANAGER --> CHILD["CompiledSubAgent · isolated"]
-    CHILD --> FILES
-    CHILD --> EXEC
-    CHILD --> LOGS["独立 JSONL 日志"]
-    TOOLS --> FILES["WorkspaceCompositeBackend · 文件路径路由"]
-    TOOLS --> EXEC["BubblewrapBackend / SandboxPool"]
-    EXEC --> WORKER["持久 Worker · Shell / argv 子进程"]
-```
-
-文件与进程是两条不同的访问通路：普通文件工具在宿主 Python 进程中通过 Backend 访问授权路径；Shell 命令在 Bubblewrap 内运行。模型工具表不包含 `grep` 和 `glob`。代码搜索和文件发现通过 `execute` 调用沙箱 `PATH` 上的 `rg`。
+文件与进程是两条不同的访问通路：普通文件工具在宿主 Python 进程中通过 Backend 访问授权路径；Shell 命令在 Bubblewrap 或已连接的远程 SSH 环境中运行。模型工具表不包含 `grep` 和 `glob`。代码搜索和文件发现通过 `execute` 调用沙箱 `PATH` 上的 `rg`。
 
 | 层 | 实现 | 职责 |
 |---|---|---|
-| 交互入口 | `agent/cli/` | 输入、渲染、审批与提问界面；挂载 Lain 侧栏 |
-| 运行控制 | `agent/runtime/` | Run 生命周期、中断恢复、取消、steering、统一事件 |
+| 基础内核 | `agent/core/`、`agent/redaction.py` | 零第三方依赖纯标准库基元：原子写盘、私有运行时目录与 `O_NOFOLLOW` 校验、路径规则、编辑批处理、错误分类、HTTP 环境、进程采样、仓库搜索与精确脱敏 |
+| 交互入口 | `agent/cli/`（含 `modal_host.py`、`ui_context.py`） | 输入、渲染、可编程弹窗宿主（`ModalHost`）、审批与提问界面；挂载 Lain 侧栏 |
+| 运行控制 | `agent/runtime/`（含 `runner.py`、`reconciler.py`） | Run 生命周期、配置协调与类型化端口（`runner.secrets` / `runner.executions` / `runner.tasks`）、中断恢复、取消、steering、统一事件 |
 | 子任务 | `agent/subagents/` | 独立图执行、并发许可、取消关联和日志持久化 |
-| 图装配 | `agent/bootstrap/factory.py`、`middleware/` | 工具、中间件、Backend 与 Deep Agents 的接线 |
+| 图装配 | `agent/bootstrap/factory.py`、`agent/middleware/` | 工具、中间件（含聚合后的 `model_hooks.py`）、Backend 与 Deep Agents 的接线 |
 | 模型适配 | `agent/models/` | API 协议、思考流、工具调用、附件与 usage |
 | 工具 | `agent/tools/`、上游文件工具、`agent/mcp/` | Schema、参数校验、结果与 artifact；MCP 在宿主注入 |
-| 文件与执行环境 | `agent/execution/` | 工作区真实路径、命名空间、持久进程、超时与清理 |
-| 会话状态 | `agent/sessions/` | Checkpoint、元数据、附件、独占租约、恢复与会话标题 |
+| 文件与执行环境 | `agent/execution/` | 工作区真实路径、命名空间、持久 Worker、Pipe/PTY、超时与清理 |
+| 远程执行 | `agent/ssh/` | 远程 SSH 工作区连接、远端扩展、文件路由与交互式命令执行 |
+| 安全凭据 | `agent/secrets/`、`agent/redaction.py` | 会话内存与 Fernet 持久化存储、作用域与消费者绑定、流式精确脱敏 |
+| 会话状态 | `agent/sessions/`（含 `reader.py`） | Checkpoint、只读快照读取、元数据、附件、独占租约、恢复与会话标题 |
 | Companion | `agent/companion/` | 侧栏监控、原始事件与统计、独立对话 Worker 与宿主只读 RPC |
 
 核心 Runtime 不依赖终端格式；`RunEvent` 不带 ANSI 样式，由 TUI 转换和展示。
 
-### 状态文案设计规范
+### TUI 展示职责与规范引用
 
-工具卡片和聚合摘要的状态标题统一遵循：**运行中使用进行式（`-ing`），成功完成后使用过去式；等待、失败、取消及完成未确认时不使用成功文案。** 新增或调整状态展示时沿用此口径。
+全部工具卡片的标题、状态标记、颜色、树形连接、行号对齐、聚合、折叠与输入区布局统一收敛在 [TUI 展示规范](tui-rendering-spec.md)（唯一规范文档，由 `tests/test_tui_golden_snapshots.py` 锁定回归），本文不再重复维护具体标题或渲染细则。
 
-| 操作 | 运行中 | 成功完成后 |
-|---|---|---|
-| 命令执行 | `Running <命令>` | `Ran <命令>` |
-| 编辑文件 | `Editing <路径>` | `Edited <路径>` |
-| 写入文件 | `Writing <路径>` | 根据结果显示 `Created <路径>` 或 `Wrote <路径>` |
-| 删除文件 | `Deleting <路径>` | `Deleted <路径>` |
-| 探索分组 | `Exploring N items` | `Explored N items`（单项用 `item`） |
-| 目录与读取 | `Listing` / `Reading <路径>` | `Listed` / `Read <路径>` |
-| 网页搜索与抓取 | `Searching Web "..."` / `Fetching <URL>` | `Searched Web "..."` / `Fetched <URL>` |
-| 外部 MCP | `Calling MCP <服务> · <工具>` | `Called MCP <服务> · <工具>` |
-| 向用户提问 | `Asking <问题>` | `Asked <问题>` |
-| 取消子任务 | `Cancelling Task <run_id>` | `Requested Task Cancellation <run_id>` |
+架构层面的职责划分如下：
 
-- **以执行状态为依据**：收到工具开始事件后才显示进行式；成功文案只依据成功的工具结果，不能从已有输出、拟议改动或整轮任务结束推断。新建与覆盖依赖结果中的 `artifact.operation`；旧结果缺少该字段时保留中性 `write`，不猜测为新建。`mcp_add` 与 `mcp_remove` 也不从返回文本推断服务器是否已经变更。`cancel_task` 的成功标题只表示取消请求已经返回。
-- **等待与异常单独表达**：等待审批使用进行式，并附 `waiting for input`。`request_human_input` 等待用户时标题已是 `Asking`，不再附这句。完成未确认使用进行式和 `interrupted (completion unconfirmed)`。失败标题只写一次 `Failed`，并使用进行式短语，例如 `Failed Reading <路径>`；命令失败、超时、取消、启动失败分别显示 `Failed (exit N)`、`Timed out`、`Cancelled`、`Failed to start`，不使用 `Ran`。
-- **聚合状态覆盖全部成员**：探索分组只包含 `ls` 和 `read`。有正在运行的成员时显示 `Exploring`；无运行成员但存在等待、失败或中断时使用中性 `Explore`，附带等待提示或失败、中断计数。仅全部成功后使用 `Explored`。每一行与展开后的单卡共用同一标题，所以一张仍在运行的卡片里可以同时出现 `Listed` 和 `Reading`。成功的连续同语义文件变更按路径合并为 `Created` / `Edited` / `Wrote N files`。多文件树与嵌套 SubAgent 共用同一套灰色树干；文件行用短的 `├` / `│` / `└`，并在每文件下展示 compact diff。`Ctrl+R` 与 `Ctrl+O` 都在这张卡片上展开全部变更行。
-- **标题来自预览**：工具名对应的进行式和过去式写在预览层。渲染层负责标记、颜色、折叠和审批等待后缀，不再按工具名选择动词。SubAgent 卡片仍使用 `Running SubAgent` / `SubAgent`。
-- **视图一致**：折叠、展开、输出流刷新和历史恢复使用同一状态语义；测试覆盖从开始到成功的切换，以及等待和异常状态，防止过早显示完成。
+- `agent/tools/catalog.py`：维护工具名称与基础分类。
+- `agent/cli/previews.py`：根据真实结构化工具状态生成预览语义、标题、统一行号槽宽及聚合数据，不硬编码树形连接符。
+- `agent/cli/rendering.py` 与 `agent/cli/highlighting.py`：负责 Rich 渲染、状态标记/颜色、树干连接、折行与语法/Diff 叠色，不重复判断工具业务语义。
+- `agent/cli/state.py` 与 `agent/sessions/transcript.py`：共享同一套执行状态投影规则，确保实时事件与历史恢复的卡片状态一致。
 
 ## 构图
 
@@ -91,6 +61,7 @@ flowchart TB
 | `ls`、`read` | Deep Agents 文件系统中间件 | 免审批 |
 | `write`、`edit`、`delete` | Deep Agents 文件系统中间件 | 执行前审批 |
 | `execute` | Backend 支持命令执行时注册 | 每次审批 |
+| `write_stdin` | Backend 支持交互式命令时注册 | 写入/关闭/取消按审批规则；空轮询不视为副作用 |
 | `web_search`、`web_fetch` | 配置 `llm.models.deepseek.api_key` 时注册 | 每次审批 |
 | `request_human_input` | 仅向主 Agent 注册 | 独立的人工输入中断 |
 | `start_task` | 能继续派发、且权限为 `auto` 或 `allow` | 任务正文是 `description`。Root 可传 `run_in_background`；同步子 Agent 只能同步派发 |
@@ -105,15 +76,15 @@ flowchart TB
 
 文件工具由 `WorkspaceFilesystemMiddleware` 提供。它用相同中间件名称替换上游的 `FilesystemMiddleware`，修正 Composite Backend 的执行能力判断，使单独注册的 `execute` 仍对模型可见。注册给模型的文件工具只有 `ls`、`read`、`write`、`edit` 和 `delete`，不包含 `grep` 或 `glob`。
 
-`ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地中文版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；`write` / `edit` / `delete` 明确同一 `file_path` 不可同轮并发、不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
+`ls`、`read`、`write`、`edit`、`delete` 的说明通过上游的 `custom_tool_descriptions` 替换为本地版本。上游 `ls` 要求读写文件前几乎总是先列目录，`read` 默认只读 100 行，两者都会让模型多出不必要的调用轮次。本地版本改为：已知路径直接读取，查找文件用 `rg --files`，阅读代码时按需传更大的 `limit`；同轮响应中指向同一 `file_path` 的多个 `edit` 自动合并为单次原子修改（按调用顺序在内存中合并应用，全成功才单次落盘，任一失败则零写盘回滚），而 `write` / `delete` 或与 `edit` 混合的同路径并发仍禁止，不同路径可以并行。调用方传入的 `custom_tool_descriptions` 优先于这些默认值。
 
-Harness Profile 禁用上游自动插入的 general-purpose 子 Agent。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。Todo 工具及配套状态、事件、Plan 展示已移除，没有 `write_todos`。
+主 Agent、同步子 Agent 和后台子 Agent 均经 `agent/bootstrap/factory.py` 的 `build_agent()` 建图。首次建图前，factory 在锁内替换进程级 `deepagents.graph._harness_profile_for_model(model, spec)`。DeepAgents 0.7.35 通过该私有绑定解析模型，公开构造函数没有逐图指定 HarnessProfile 的参数。项目统一返回仅设置 `general_purpose_subagent.enabled=False` 的 HarnessProfile，由本地提示词和工具策略决定行为。ProviderProfile 仍由 SDK 解析。本项目不注册子 Agent 类型，`start_task` 由本地工具直接调用 `SubAgentRuntime`。关闭 `subagents.enabled` 后不提供 `start_task`、`read_task` 或 `cancel_task`。
 
 ### 系统与委派提示词
 
-构图时依次读取 `agent/bootstrap/prompts/system.md`、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
+构图时依次读取 `agent/bootstrap/prompts/system.md`（内置基础执行约束、信任边界与五段式工程规范 `## Engineering standards`）、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
 
-`start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/approval/review.md`。
+`start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/review.md`。
 
 ### SubAgent 委派边界
 
@@ -150,10 +121,10 @@ Harness Profile 禁用上游自动插入的 general-purpose 子 Agent。本项�
 主 Agent 与后台子任务同时使用共享工作区，文件冲突仍只靠工具说明约束。进程退出时未完成或未送达的结果不进入 checkpoint，
 恢复后对应卡片显示中断，JSONL 日志仍可通过 `read_task` 查看。
 
-子任务使用已验证的 `SANDBOXED` Backend 和共享 Pool，以主任务的权限模式（`auto` 或 `allow`）执行文件工具、execute、
+子任务共享父级的本地沙箱或 SSH 工作区后端，以主任务的权限模式（`auto` 或 `allow`）执行文件工具、execute、
 已配置的网页工具和 Skills；不装载 MCP 或人工输入。在深度上限内可继续同步委派，并可读取自己直接子任务日志。
 子任务没有审批入口，所以主 Agent 处于 `ask` 时工厂不注册 `start_task`；`read_task` 和 `cancel_task` 仍然保留。
-`auto` 和 `allow` 本身要求已验证沙箱，委派不会落到宿主上。
+`auto` 和 `allow` 要求本地沙箱或已连接的 SSH 后端，委派不会落到宿主上。
 常规路径独立构造模型客户端，模型 Profile 可继承当前主模型，强度 `default/null` 使用模型原生默认，
 显式强度按目标模型校验；关闭子客户端不影响主客户端。自定义注入模型的兼容路径见 [配置参考](configuration.md#subagent-委派)。
 
@@ -175,6 +146,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 
 | 中间件 | 控制位置与作用 |
 |---|---|
+| `EditBatchPlanMiddleware` | 最外层（审批之后）识别同批次纯 `edit` 同文件调用并登记原子合并计划 |
 | `RuntimeConfigGateMiddleware` | 下一次模型调用前处理待生效的模型/权限切换 |
 | `PauseGateMiddleware` | 下一次模型调用前响应暂停 |
 | `RecoveryContextMiddleware` | 异常恢复后的首次模型请求附加说明，不写入 checkpoint |
@@ -183,6 +155,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 | `UsageIdentityMiddleware` | 模型响应进入 checkpoint 前标记来源 |
 | `SteeringMiddleware` | 注入运行中指令，必要时撤销尚未执行的工具提议并重新推理 |
 | `ToolCancelMiddleware` | 为工具传递可取消上下文 |
+| `EditBatchExecuteMiddleware` | 位于审批与取消门禁内层，执行已通过校验并原子预占的同文件 `edit` 合并计划 |
 | `ToolArgHintMiddleware` | 为工具参数校验错误提供提示 |
 | `WriteOperationMiddleware` | 标记 `write` 是新建还是覆盖 |
 | `AttachmentMaterializationMiddleware` | 仅请求模型时将图片引用展开为内容 |
@@ -191,7 +164,7 @@ TUI 将运行数量显示在 `Working…` 所在状态行，每个 task 显示�
 | `MCPMiddleware` | `mcp.json` 根级 `enabled` 为 true 且 Manager 无配置错误时注入管理工具和已连接服务的工具；全局关闭时不进入中间件列表 |
 | `HiddenToolsMiddleware` | 按 `tools.hidden` 从模型请求中过滤工具，不改变审批规则 |
 
-工具名称与基础分类的唯一来源是 `agent/tools/catalog.py`（副作用集合、文件系统有序名、MCP 保留名等）；Ask 的 `interrupt_on` 由 `ask_interrupt_on()` / `host_decision_rule()` 每次新建，避免共享可变 `allowed_decisions`。工具审批通过 `interrupt_on` 交给 Deep Agents HITL，不在各工具内部重复实现审批流程。`auto` 模式下由 `AutoApprovalMiddleware`（`agent/runtime/auto_approval.py` 与 `agent/runtime/approval/`）先按由 Ask 规则派生的静态规则判断，再把剩余调用交给 Flash 审查授权；被拦截的调用把原因返回给 Agent，仅将 `ask` 交给 HITL；决策与环境指纹写入 Session SQLite。全局关闭 MCP 或未传入 Manager 时，工具表与未配置 MCP 一致。权限可用性、降级文案与 CLI 展示元数据集中在 `permissions.py`。
+工具名称与基础分类的唯一来源是 `agent/tools/catalog.py`（副作用集合、文件系统有序名、MCP 保留名等）；Ask 的 `interrupt_on` 由 `ask_interrupt_on()` / `host_decision_rule()` 每次新建，避免共享可变 `allowed_decisions`。工具审批通过 `interrupt_on` 交给 Deep Agents HITL，不在各工具内部重复实现审批流程。`auto` 模式下由 `AutoApprovalMiddleware`（`agent/runtime/auto_approval.py` 与 `agent/runtime/approval_policy.py`）先按由 Ask 规则派生的静态规则判断，再把剩余调用交给 Flash 审查授权；被拦截的调用把原因返回给 Agent，仅将 `ask` 交给 HITL；决策与环境指纹写入 Session SQLite。全局关闭 MCP 或未传入 Manager 时，工具表与未配置 MCP 一致。权限可用性、降级文案与 CLI 展示元数据集中在 `permissions.py`。
 
 ## 运行与中断
 
@@ -221,7 +194,7 @@ sequenceDiagram
     R->>S: 记录结束原因或待恢复状态
 ```
 
-`AgentRunner._stream()` 驱动图，使用 `stream_mode=["updates", "values"]` 和 `durability="sync"`。中断分类、消息文本和 `RunEvent` 的构造在 `agent/runtime/events.py`；`RunResult` 与 `RunEvent` 仍从 `agent.runtime.runner` 导入。Runner 负责运行边界、待生效配置、恢复与后续消息。流式回答和思考通过既有流回调转发。`RunController` 仍是取消当前 Run 的唯一入口。
+`AgentRunner._stream()` 驱动图，使用 `stream_mode=["updates", "values"]` 和 `durability="sync"`。中断分类、消息文本和 `RunEvent` 的构造在 `agent/runtime/events.py`；`RunResult` 与 `RunEvent` 定义在 `agent/runtime/contracts.py` 并由根包 `agent` 导出。Runner 负责运行边界、待生效配置、恢复与后续消息，凭据、交互进程与后台任务操作分别收敛在 `reconciler.py` 的 `runner.secrets` / `runner.executions` / `runner.tasks` 端口。流式回答和思考通过既有流回调转发。`RunController` 仍是取消当前 Run 的唯一入口。
 
 终端侧的所有者也是分开的：`Keymap` 只做按键映射，`InputActionRouter` 决定 Ctrl+C、Esc、Ctrl+D 和 `/exit`，`CliApplication` 执行界面动作，`AppLifecycle` 在离开全屏之后收尾界面任务，`Runner.close()` 才释放 Session 租约。离开 `ACTIVE` 之后不再登记新的 Run、Session 等待或 MCP 操作；已经在跑的工作仍由各自的所有者取消。MCP 的忙闲和工具表发布状态在 `MCPController`，连接和宿主执行仍在 `MCPManager`。`Esc` 取消 Session 等待会回到选择器；CLI 退出只取消等待，不打开选择器。
 
@@ -243,11 +216,11 @@ sequenceDiagram
 | 概念 | 决定什么 | 实现位置 |
 |---|---|---|
 | `ask` / `auto` / `allow` | 工具调用前是否审批 | `agent/tools/catalog.py`（工具分类）、`agent/runtime/permissions.py`（可用性与 interrupt_on）、Deep Agents HITL |
-| `SANDBOXED` / `CUSTOM` | 进程在哪里运行、由谁隔离 | Backend 选择与沙箱配置 |
+| `SANDBOXED` / `REMOTE_SSH` / `CUSTOM` | 进程在哪里运行、由谁隔离 | Backend 选择与沙箱配置 |
 | `restricted` / `full-access` | 沙箱文件系统可见范围 | `SandboxConfig.mode` 与 Bubblewrap 挂载 |
 | `execute.network` | 选择有网或无网实例，受权限模式约束 | execute、网络上下文与 SandboxPool |
 
-`ask` 默认审批文件修改、每次 `execute`、每次 `web_search` 和 `web_fetch`，以及宿主 MCP 工具和 `mcp_add` / `mcp_remove`。`ls`、`read`、`mcp_list` 等只读查询免审批；通过 `execute` 调用 `rg` 的代码搜索仍需审批。`allow` 只在已知的 `SANDBOXED` 模式可用，免除工具审批，并使所有 execute 使用有网实例，即使参数为 `network=false`。`ask` 下的 `execute(network=true)` 仍需审批，获批后进入有网实例。
+`ask` 默认审批文件修改、每次 `execute`、每次 `web_search` 和 `web_fetch`，以及宿主 MCP 工具和 `mcp_add` / `mcp_remove`。`ls`、`read`、`mcp_list` 等只读查询免审批；通过 `execute` 调用 `rg` 的代码搜索仍需审批。`allow` 可在 `SANDBOXED` 或 `REMOTE_SSH` 下启用。在本地沙箱中，所有 execute 使用有网实例，即使参数为 `network=false`。`ask` 下的 `execute(network=true)` 仍需审批，获批后进入有网实例。
 
 找不到 `bwrap` 时启动失败，没有宿主机执行回退。`CUSTOM` 由调用方注入的 Backend 决定资源边界。`restricted` 与 `full-access` 只改变文件系统挂载，不改变审批，也不提权。`/sandbox` 在下一次模型调用前更换挂载并关闭当前会话的两个沙箱；模式不写入会话库，恢复会话时回到配置文件中的 `sandbox.mode`。
 
@@ -275,7 +248,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 | 模块 | 负责 | 不负责 |
 |---|---|---|
-| `agent/execution/mounts.py` | 按当前模式筛选用户挂载，并生成有效启动策略清单 | 启动沙箱、读取内核挂载表 |
+| `agent/execution/policy.py`、`layout.py` | 按当前模式筛选用户挂载，并生成有效启动策略清单与挂载布局 | 启动沙箱、读取内核挂载表 |
 | `agent/execution/backend.py` | 路径校验、挂载参数、文件工具路由、单次命令的输出收集与取消 | 跨会话复用沙箱进程 |
 | `agent/execution/pool.py` | 有网和无网实例的懒启动、复用、失效替换，以及关闭 Runner 时的清理 | 改写 restricted / full-access 的挂载规则 |
 | `agent/execution/worker.py` | 沙箱内常驻进程，按 request id 执行一条 shell 或 argv；`kill` 只作用于该命令 | import `agent`，或在 Worker 丢失后自动重放命令 |
@@ -309,7 +282,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 ### 隔离边界
 
-默认工作区和 `/skills` 可写。`restricted` 下系统运行时目录只读，`/tmp` 与 `/home` 是 `~/.deep-agent/sandbox/` 下的持久目录；工作区仍通过它的真实绝对路径挂载。`full-access` 映射当前文件系统，再把 Agent 安装目录重新挂成只读、用权限 `000` 的 tmpfs 遮住配置目录。两种模式的 `/dev` 默认都是沙箱自己的设备 tmpfs；宿主设备节点由 `extra_read_write_mounts` 的 `dev_bind` 覆盖。沙箱使用独立 PID、IPC、UTS namespace，无网实例另有 network namespace。环境变量按配置白名单传入，额外挂载和环境设置会影响实际可访问范围。完整挂载与配置见 [sandbox.md](sandbox.md)。
+默认工作区和 `/skills` 可写。`restricted` 下系统运行时目录只读，`/tmp` 与 `/home` 是 `~/.deep-agent/sandbox/` 下的持久目录；工作区仍通过它的真实绝对路径挂载。`full-access` 映射当前文件系统，再把 Agent 安装目录重新挂成只读、用权限 `000` 的 tmpfs 遮住配置目录及宿主私有运行时目录（承载 SSH `AskPass` / `ControlMaster` Socket）。两种模式的 `/dev` 默认都是沙箱自己的设备 tmpfs；宿主设备节点由 `extra_read_write_mounts` 的 `dev_bind` 覆盖。沙箱使用独立 PID、IPC、UTS namespace，无网实例另有 network namespace。环境变量按配置白名单传入，托管凭据默认不自动注入，仅通过显式 `execute(..., secret_refs=[...])` 按需注入单条命令子进程。完整挂载与配置见 [sandbox.md](sandbox.md) 与 [secrets.md](secrets.md)。
 
 无网实例阻断直接 IP 网络访问，不承诺阻断一切间接联网；共享工作区中的 Unix socket、FIFO 或普通文件可能成为通信通道。当前也没有资源硬配额。部署边界以 [sandbox.md](sandbox.md#网络) 为准，不能靠提示词补足。
 
@@ -317,7 +290,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 `grep` 和 `glob` 不在模型工具表中。模型用 `execute` 运行 `rg -n` 和 `rg --files -g`；这条命令的审批、网络和持久沙箱与其他 `execute` 相同。没有单独的本地搜索实现。
 
-`ripgrep-bin` 随 Python 依赖安装。`resolve_rg()` 先找当前 Python 环境里的 `rg`，再找系统 `PATH`。定位与安装见 [search.md](search.md)。
+`ripgrep-bin` 随 Python 依赖安装。`resolve_rg()` 先找当前 Python 环境里的 `rg`，再找系统 `PATH`。定位与安装见 [交互式命令执行与代码搜索](execution.md#内建代码搜索rg)。
 
 沙箱启动时将宿主 `rg` 只读挂载到 `/run/deep-agent/rg`，持久 Worker 与一次性命令共用这套挂载。自定义或继承 PATH 后仍将 `/run/deep-agent` 放在最前。`ask` 的无网实例和 `allow` 的有网实例挂载同一份二进制，模型直接执行 `rg`。宿主找不到 `rg` 时不挂载该路径，并在启动日志和 `execute` 说明中写明 `rg` 不可用。
 
@@ -351,8 +324,8 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 默认每个工作区对应 `~/.deep-agent/sessions/` 中的一份 SQLite 数据库；作为库使用且未传入持久 checkpointer 时，工厂使用 `InMemorySaver`。持久会话包含：
 
 - LangGraph `SqliteSaver` checkpoint：消息、图状态、中断；禁用 pickle fallback。
-- `session_catalog`：标题、时间、模型、推理强度、权限、待切换配置和上轮结束原因。数据库使用 WAL、权限 `0600`，仅接受当前表结构，不自动迁移旧数据库。
-- `<db>.locks/`：每 thread 一个 `flock` 独占租约，退出时由内核释放；锁文件保留，描述符 close-on-exec。
+- `session_catalog`：标题、时间、模型、推理强度、权限、待切换配置和上轮结束原因。数据库使用 WAL、权限 `0600` 并拒绝符号链接数据库路径，仅接受当前表结构，不自动迁移旧数据库。
+- `<db>.locks/`：权限 `0700`（拒绝符号链接目录），每 thread 一个以 `O_NOFOLLOW` 打开的 `flock` 独占租约，退出时由内核释放；锁文件保留，描述符 close-on-exec。
 - `<db>.attachments/`：按内容哈希保存的图片附件。
 
 `SessionRuntime` 负责租约、新会话延迟持久化、会话切换和恢复计划。切换先读取和准备目标，再提交绑定；读取失败保留原会话。尚在写 checkpoint 的运行不能提前失去租约。
@@ -363,7 +336,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展示、审批、提问及选择器。操作与显示见 [tui.md](tui.md)。
 
-宽终端下右侧挂载 Lain Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#lain-侧栏companion)、[companion-phase2.md](companion-phase2.md)。
+宽终端下右侧挂载 Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#lain-侧栏companion)、[companion.md](companion.md)。
 
 ## 观察与验证
 
@@ -391,13 +364,16 @@ TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展�
 
 ## 依赖
 
-主要依赖范围见 [pyproject.toml](../pyproject.toml)。`deepagents>=0.7.35,<0.8.0`、`langchain-openai>=1.7.4,<1.8.0` 的部分内部接口用于协议适配、文件系统能力和压缩；升级需针对这些契约回归验证，不以修改上游源码或建立平行执行引擎替代。
+DeepAgents 升级前须重新核对 graph 模块导入的解析函数、调用签名、主图与子图的调用点及 HarnessProfile 默认值，运行 bootstrap 隔离测试后同步更新版本锁定和运行时检查。
+
+主要依赖范围见 [pyproject.toml](../pyproject.toml)。`deepagents==0.7.35`、`langchain-openai>=1.7.4,<1.8.0` 的部分内部接口用于协议适配、文件系统能力和压缩；升级需针对这些契约回归验证，不以修改上游源码或建立平行执行引擎替代。
 
 ## 源码入口
 
-- 图与运行控制：[factory.py](../agent/bootstrap/factory.py)、[runner.py](../agent/runtime/runner.py)、[events.py](../agent/runtime/events.py)、[control.py](../agent/runtime/control.py)、[permissions.py](../agent/runtime/permissions.py)、[tools/catalog.py](../agent/tools/catalog.py)。
-- 文件与进程：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[execute.py](../agent/tools/execute.py)。
-- 终端控制：[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。
+- 基础内核与脱敏：[core/](../agent/core/)、[redaction.py](../agent/redaction.py)。
+- 图与运行控制：[factory.py](../agent/bootstrap/factory.py)、[model_hooks.py](../agent/middleware/model_hooks.py)、[runner.py](../agent/runtime/runner.py)、[reconciler.py](../agent/runtime/reconciler.py)、[events.py](../agent/runtime/events.py)、[control.py](../agent/runtime/control.py)、[permissions.py](../agent/runtime/permissions.py)、[tools/catalog.py](../agent/tools/catalog.py)。
+- 文件、进程与远程 SSH：[backend.py](../agent/execution/backend.py)、[pool.py](../agent/execution/pool.py)、[worker.py](../agent/execution/worker.py)、[ripgrep.py](../agent/execution/ripgrep.py)、[ssh/](../agent/ssh/)、[execute.py](../agent/tools/execute.py)。
+- 终端控制与弹窗：[cli/modal_host.py](../agent/cli/modal_host.py)、[cli/ui_context.py](../agent/cli/ui_context.py)、[cli/input_actions.py](../agent/cli/input_actions.py)、[cli/lifecycle.py](../agent/cli/lifecycle.py)、[cli/session_controller.py](../agent/cli/session_controller.py)。
 - Companion 侧栏：[companion/](../agent/companion/)、[cli 挂载与 RunEvent 转发](../agent/cli/app.py)。
-- 宿主 MCP：[mcp/](../agent/mcp/)、[cli/mcp_controller.py](../agent/cli/mcp_controller.py)、[cli/mcp_ui.py](../agent/cli/mcp_ui.py)。
-- 会话与模型：[store.py](../agent/sessions/store.py)、[lifecycle.py](../agent/sessions/lifecycle.py)、[locks.py](../agent/sessions/locks.py)、[summary.py](../agent/sessions/summary.py)、[client.py](../agent/models/client.py)。
+- 宿主 MCP：[mcp/](../agent/mcp/)、[cli/mcp_ui.py](../agent/cli/mcp_ui.py)。
+- 会话与模型：[store.py](../agent/sessions/store.py)、[reader.py](../agent/sessions/reader.py)、[lifecycle.py](../agent/sessions/lifecycle.py)、[locks.py](../agent/sessions/locks.py)、[summary.py](../agent/sessions/summary.py)、[client.py](../agent/models/client.py)。

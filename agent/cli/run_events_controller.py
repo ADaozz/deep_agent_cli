@@ -36,6 +36,7 @@ class RunEventsController:
         set_status: Callable[..., None],
         state: CliState,
         invalidate: Callable[[], None],
+        on_execution_finished: Callable[[str], None] | None = None,
     ) -> None:
         self.request_summary = request_summary
         self._allow_confirm_open = _allow_confirm_open
@@ -52,6 +53,7 @@ class RunEventsController:
         self.set_status = set_status
         self.state = state
         self.invalidate = invalidate
+        self._on_execution_finished = on_execution_finished
 
 
     def _apply_event(self, event: RunEvent, *, announce: bool = True) -> None:
@@ -86,6 +88,16 @@ class RunEventsController:
                 changes.append(f"sandbox: {event.result['sandbox_mode']}")
             if event.result.get("mcp_changed"):
                 self._announce_mcp_switch()
+            if event.result.get("ssh_changed") and announce:
+                status = event.result.get("ssh_status") or {}
+                if event.result.get("ssh_active"):
+                    self.state.add_system(
+                        f"SSH active: {status.get('alias')} ({status.get('target')}) at {status.get('remote_dir')}"
+                    )
+                else:
+                    self.state.add_system("SSH disconnected; execution returned to local workspace.")
+                for note in event.result.get("ssh_notices") or ():
+                    self.state.add_system(str(note))
             if announce:
                 if event.result.get("model_changed") or event.result.get("reasoning_changed"):
                     self.set_status("; ".join(changes))
@@ -95,6 +107,9 @@ class RunEventsController:
                     self.state.add_system(f"sandbox: {event.result['sandbox_mode']}")
         elif event.type == "runtime_config_failed":
             self.state.add_system(f"Pending runtime config failed: {event.content}", error=True)
+        elif event.type == "tool_output_delta" and event.stream == "execution_finished" and isinstance(event.result, dict):
+            if self._on_execution_finished is not None:
+                self._on_execution_finished(str(event.result.get("execution_id") or ""))
         elif (event.type == "subagent_finished" and isinstance(event.result, dict)
               and not self.state.running
               and (self.run_view.task is None or self.run_view.task.done())):
@@ -119,12 +134,18 @@ class RunEventsController:
         if result.status in {"waiting_confirmation", "waiting_human", "paused"}:
             if self._allow_confirm_open():
                 self._note_interrupt_behind_allow_confirm(result.status)
-            elif result.status == "waiting_confirmation" and (
-                self.buffer.text or self.state.attachments or self.dialogs.current is not None
+            elif self.dialogs.current is not None or (
+                result.status == "waiting_confirmation" and (self.buffer.text or self.state.attachments)
             ):
-                # An asynchronous approval must not take over an editor or picker.
+                # An asynchronous interrupt must not silently hijack an open picker/dialog
+                # (or an active editor/attachment draft for tool approvals).
                 self.state.running = False
-                self.set_status("Approval still pending · F2 to decide", transient=False)
+                label = {
+                    "waiting_confirmation": "Approval",
+                    "waiting_human": "Input",
+                    "paused": "Pause",
+                }[result.status]
+                self.set_status(f"{label} still pending · F2 to decide", transient=False)
             else:
                 self._reopen_pending_interaction()
         elif self.dialogs.deferred is not None:

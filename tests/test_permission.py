@@ -16,12 +16,12 @@ from agent.cli.app import CliApplication
 from agent.cli.interactions import InteractionController
 from agent.execution.policy import SandboxConfig
 from agent.bootstrap.factory import create_agent
-from agent.tools.examples import build_example_tools
+from tests.example_tools import build_example_tools
 from agent.execution.network import network_requested
 from agent.execution.network import get_execute_network
 from agent.tools.execute import build_execute_tool
 from deepagents.backends.protocol import ExecuteResponse, SandboxBackendProtocol
-from agent.mcp.names import host_interrupt_on
+from agent.mcp.contracts import host_interrupt_on
 from agent.runtime.permissions import (
     ask_interrupt_on,
     AUTO_FALLBACK_REASON,
@@ -42,6 +42,7 @@ from agent.tools.catalog import (
     FILESYSTEM_TOOL_NAMES,
     NATIVE_TOOL_NAMES,
     SIDE_EFFECT_TOOLS,
+    SSH_TRANSFER_TOOLS,
     WEB_TOOLS,
 )
 from agent.bootstrap.factory import DEFAULT_FS_TOOLS
@@ -101,7 +102,7 @@ def test_permission_availability_is_shared() -> None:
 
 def test_tool_catalog_drives_ask_interrupt_and_native_reserved() -> None:
     assert SIDE_EFFECT_TOOLS <= NATIVE_TOOL_NAMES
-    assert FILE_MUTATION_TOOLS | WEB_TOOLS | {"execute"} == SIDE_EFFECT_TOOLS
+    assert FILE_MUTATION_TOOLS | WEB_TOOLS | SSH_TRANSFER_TOOLS | {"execute", "write_stdin"} == SIDE_EFFECT_TOOLS
     for name in SIDE_EFFECT_TOOLS:
         assert name in ask_interrupt_on()
     assert "read" in NATIVE_TOOL_NAMES
@@ -152,7 +153,7 @@ def test_execute_network_setting_is_scoped_to_one_call() -> None:
     seen: list[bool] = []
 
     class Backend:
-        def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        def execute(self, command: str, *, timeout: int | None = None, **_kwargs) -> ExecuteResponse:
             seen.append(get_execute_network())
             return ExecuteResponse(command, 0, False)
 
@@ -167,7 +168,7 @@ def test_execute_tool_network_by_default_applies_without_declaration() -> None:
     seen: list[bool] = []
 
     class Backend:
-        def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        def execute(self, command: str, *, timeout: int | None = None, **_kwargs) -> ExecuteResponse:
             seen.append(get_execute_network())
             return ExecuteResponse(command, 0, False)
 
@@ -211,12 +212,12 @@ def test_custom_approval_survives_permission_round_trip() -> None:
             interrupt_on={"lookup_docs": True},
         )
         runner = AgentRunner(prepared=prepared)
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.pending_permission_mode() is PermissionMode.ALLOW
         assert runner.prepared.interrupt_on == {**ask_interrupt_on(), "lookup_docs": True}
         assert runner.invoke("x").status == "completed"
         assert runner.prepared.interrupt_on == {}
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         assert runner.invoke("y").status == "completed"
         assert runner.prepared.interrupt_on == {**ask_interrupt_on(), "lookup_docs": True}
 
@@ -362,7 +363,7 @@ def test_set_permission_mode_queues_while_busy() -> None:
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)):
         runner = AgentRunner(prepared=create_agent(model=scripted_model([AIMessage(content="unused")])))
     with runner._operation_lock:
-        mode = runner.set_permission_mode(PermissionMode.ALLOW)
+        mode = runner.request_permission_change(PermissionMode.ALLOW)
     assert mode is PermissionMode.ALLOW
     assert runner.permission_mode() is PermissionMode.ASK
     assert runner.pending_permission_mode() is PermissionMode.ALLOW
@@ -373,7 +374,7 @@ def test_set_permission_mode_deferred_keeps_pending_approval_recoverable() -> No
     with patch("agent.bootstrap.factory.select_backend", return_value=BackendSelection(StateBackend(), ExecutionMode.SANDBOXED)):
         runner = AgentRunner(prepared=create_agent(model=scripted_model(messages)), thread_id="legacy-allow")
     assert runner.invoke("run").status == "waiting_confirmation"
-    runner.set_permission_mode("allow")
+    runner.request_permission_change("allow")
     assert runner.permission_mode() is PermissionMode.ASK
     assert runner.pending_permission_mode() is PermissionMode.ALLOW
     assert runner.current_interrupt().pending_tools[0]["toolCallId"] == "old-legacy"
@@ -459,7 +460,7 @@ def test_sandboxed_ask_execute_with_network_interrupts(tmp_path: Path) -> None:
     assert call["name"] == "execute"
     assert network_requested(call.get("args") or {})
     ui = InteractionController.approval([call])
-    assert "Network: ON" in ui.question
+    assert "Network access: internet, localhost and LAN" in ui.question
     resumed = runner.approve_tool("ex-sb-net")
     assert resumed.status == "completed"
     assert resumed.output == "online"
@@ -468,7 +469,7 @@ def test_sandboxed_ask_execute_with_network_interrupts(tmp_path: Path) -> None:
 @pytest.mark.sandbox
 def test_sandboxed_allow_execute_without_network_runs(tmp_path: Path) -> None:
     runner = _sandboxed_runner(tmp_path, _execute_messages("ex-sb-allow"), thread_id="sb-allow-off")
-    runner.set_permission_mode(PermissionMode.ALLOW)
+    runner.request_permission_change(PermissionMode.ALLOW)
     result = runner.invoke("run")
     assert result.status == "completed"
 
@@ -478,7 +479,7 @@ def test_sandboxed_allow_execute_with_network_runs(tmp_path: Path) -> None:
     runner = _sandboxed_runner(
         tmp_path, _execute_messages("ex-sb-allow-net", network=True, final="online"), thread_id="sb-allow-net",
     )
-    runner.set_permission_mode(PermissionMode.ALLOW)
+    runner.request_permission_change(PermissionMode.ALLOW)
     result = runner.invoke("need net")
     assert result.status == "completed"
     assert result.output == "online"
@@ -493,7 +494,7 @@ class _RecordingSandboxBackend(StateBackend, SandboxBackendProtocol):
     def id(self) -> str:
         return "recording-sandbox"
 
-    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+    def execute(self, command: str, *, timeout: int | None = None, **_kwargs) -> ExecuteResponse:
         self.network_calls.append(get_execute_network())
         return ExecuteResponse(command, 0, False)
 
@@ -507,11 +508,11 @@ def test_allow_mode_opens_network_without_per_call_declaration() -> None:
     ):
         prepared = create_agent(model=scripted_model(messages))
         runner = AgentRunner(prepared=prepared, thread_id="perm-net-default")
-        runner.set_permission_mode("allow")
+        runner.request_permission_change("allow")
         assert runner.invoke("run").status == "completed"
         assert backend.network_calls == [True]
 
-        runner.set_permission_mode("ask")
+        runner.request_permission_change("ask")
         waiting = runner.invoke("run again")
         assert waiting.status == "waiting_confirmation"
         assert not network_requested(waiting.pending_tool_calls[0].get("args") or {})
@@ -534,7 +535,7 @@ def test_custom_rejects_allow_by_default(tmp_path: Path) -> None:
     runner = _custom_runner(tmp_path, [AIMessage(content="ok")], thread_id="cu-allow")
     assert runner.prepared.execution_mode is ExecutionMode.CUSTOM
     with pytest.raises(ValueError, match="SANDBOXED"):
-        runner.set_permission_mode(PermissionMode.ALLOW)
+        runner.request_permission_change(PermissionMode.ALLOW)
     assert runner.permission_mode() is PermissionMode.ASK
 
 
@@ -555,7 +556,7 @@ def test_approval_ui_mentions_declared_network() -> None:
         "name": "execute",
         "args": {"command": "curl example.com", "network": True},
     }])
-    assert "Network: ON" in interaction.question
+    assert "Network access: internet, localhost and LAN" in interaction.question
     assert len(interaction.fields[0]["options"]) == 2
     labels = {opt["label"] for opt in interaction.fields[0]["options"]}
     assert labels == {"Reject", "Run"}
@@ -668,15 +669,19 @@ def test_cli_permission_allow_reject_wrong_token(tmp_path: Path) -> None:
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("network,label", [(None, "OFF (default)"), (False, "OFF"), (True, "ON")])
+@pytest.mark.parametrize("network,label", [
+    (None, "off (default)"),
+    (False, "off"),
+    (True, "internet, localhost and LAN"),
+])
 def test_approval_execute_network_summary(network, label) -> None:
     args = {"command": "python -m pytest tests/ -q", "api_key": "must-not-render"}
     if network is not None:
         args["network"] = network
     ui = InteractionController.approval([{"name": "execute", "args": args}])
-    assert f"Network: {label}" in ui.question
-    assert "Tool: execute" in ui.question
-    assert "Command: python -m pytest tests/ -q" in ui.question
+    assert f"Network access: {label}" in ui.question
+    assert "Command:\npython -m pytest tests/ -q" in ui.question
+    assert "Execution scope:" in ui.question
     assert "must-not-render" not in ui.question
     assert "declared capabilities" not in ui.question
     assert ui.accept() and ui.values["approved"] == "reject"
@@ -698,11 +703,12 @@ def test_approval_multiple_tools_truncation_and_redaction() -> None:
         secrets=(SecretRef("SECRET", "private-value"),),
     )
     assert ui.tool_call_ids == ["a", "b", "c"]
-    assert "truncated" in ui.question and "Ctrl+O" in ui.question
+    assert "echo " + "x" * 1000 in ui.question
+    assert "truncated" not in ui.question
     assert "private-value" not in ui.question
     assert "$SECRET" in ui.question
     assert "private-file-content" not in ui.question
-    assert "Tool: write" in ui.question
+    assert "Write file: <not supplied>" in ui.question
     assert ui.option_index == 0
 
 
@@ -776,17 +782,20 @@ def test_cli_idle_permission_survives_restart(tmp_path, mode) -> None:
         store.close()
 
 
-@pytest.mark.parametrize("tool", ["write", "edit", "delete"])
+@pytest.mark.parametrize("tool,prefix", [
+    ("write", "Write file"),
+    ("edit", "Edit file"),
+    ("delete", "Delete file"),
+])
 @pytest.mark.parametrize("key", ["file_path", "path"])
-def test_approval_file_tool_shows_only_target(tool, key) -> None:
+def test_approval_file_tool_shows_only_target(tool, prefix, key) -> None:
     args = {key: "/workspace/report.md", "content": "private contents",
             "old_string": "private old text", "new_string": "private new text"}
     ui = InteractionController.approval([{"toolCallId": "file-1", "name": tool, "args": args}])
-    assert f"Tool: {tool}" in ui.question
     if key == "file_path":
-        assert "Target: /workspace/report.md" in ui.question
+        assert f"{prefix}: /workspace/report.md" in ui.question
     else:
-        assert "Target: <not supplied>" in ui.question
+        assert f"{prefix}: <not supplied>" in ui.question
         assert "/workspace/report.md" not in ui.question
     assert "private" not in ui.question
     assert ui.tool_call_ids == ["file-1"]
@@ -806,8 +815,10 @@ def test_approval_file_targets_bound_and_redact_summary() -> None:
         ],
         secrets=(SecretRef("SECRET", "private-value"),),
     )
-    assert "truncated; Ctrl+O" in ui.question
+    assert "/workspace/" + "x" * 400 in ui.question
+    assert "truncated" not in ui.question
     assert "\x1b" not in ui.question
+    assert r"Edit file: /workspace/line\n.txt" in ui.question
     assert "private-value" not in ui.question
     assert "$SECRET" in ui.question
-    assert "Target: <not supplied>" in ui.question
+    assert "Delete file: <not supplied>" in ui.question

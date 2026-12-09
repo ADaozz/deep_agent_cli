@@ -414,7 +414,7 @@ def test_attach_gate_considers_pending_vision_model(tmp_path) -> None:
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             assert not await app.attachments_controller._attach_path(str(image_path))
             assert "Current or pending model does not support image input" in app.state.status
-            runner.switch_model("vision")
+            runner.request_model_change("vision")
             assert await app.attachments_controller._attach_path(str(image_path))
             assert [ref.filename for ref in app.state.attachments] == ["shot.png"]
             app._io_executor.shutdown(wait=True)
@@ -931,8 +931,9 @@ def test_status_metrics_are_compact_indented_and_grouped_by_model_effort():
             {"model": "qwen", "tps": 200.0},
         ]:
             app.state.apply(RunEvent(type="model_metrics", result=metrics))
+        from agent.cli.ui_context import format_model_metrics
         assert "TPS" not in "".join(value for _, value in app._status_text())
-        text = app._model_metrics_lines()
+        text = format_model_metrics(app.runner, app.state)
         assert text.startswith("deepseek-flash-low\n  5% low TPS: 75.0")
         assert "\ndeepseek-flash-high\n  5% low TPS: 20.0" in text
         assert "\nqwen\n  5% low TPS: 200.0" in text
@@ -952,8 +953,9 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
     runner = AgentRunner(model=scripted_model([]), backend=StateBackend())
     try:
         with create_pipe_input() as pipe:
+            from agent.cli.ui_context import format_tool_usage
             app = CliApplication(runner, input=pipe, output=DummyOutput())
-            assert app._tool_usage_lines() == "Tool usage: none yet"
+            assert format_tool_usage(app.state) == "Tool usage: none yet"
             app.state.load_model_metrics([
                 {"model": "deepseek-flash", "reasoning_effort": "low", "tool_calls": ["execute", "read"]},
                 {"model": "deepseek-flash", "reasoning_effort": "high", "tool_calls": ["execute", "mcp__docs__search"]},
@@ -961,7 +963,7 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
                  "tool_calls": ["read", "grep", "start_task", "read_task"]},
                 {"model": "glm-5.3", "tps": 10.0},
             ])
-            assert app._tool_usage_lines().splitlines() == [
+            assert format_tool_usage(app.state).splitlines() == [
                 "Tool usage",
                 "  Tool     deepseek-flash  qwen3.8-max",
                 "  execute               2            0",
@@ -969,7 +971,7 @@ def test_status_tool_usage_table_has_a_column_per_model() -> None:
                 "  grep                  0            1",
             ]
             app.show_status_details()
-            assert app._tool_usage_lines() in app.state.blocks[-1].content
+            assert format_tool_usage(app.state) in app.state.blocks[-1].content
     finally:
         runner.close()
 
@@ -994,18 +996,19 @@ def test_status_metrics_restore_on_restart_switch_and_clear(tmp_path):
                          thread_id=first_id, settings=Settings())
     try:
         with create_pipe_input() as pipe:
+            from agent.cli.ui_context import format_model_metrics
             app = CliApplication(runner, input=pipe, output=DummyOutput())
             assert app.state.model_metrics_history == reports
-            assert "  Average TPS: 15.0" in app._model_metrics_lines()
-            assert "  5% low TPS: 10.0" in app._model_metrics_lines()
+            assert "  Average TPS: 15.0" in format_model_metrics(app.runner, app.state)
+            assert "  5% low TPS: 10.0" in format_model_metrics(app.runner, app.state)
             asyncio.run(_clear(app, ""))
             assert app.state.model_metrics_history == reports
             app.sessions.apply_snapshot(runner.switch_session(second_id))
-            assert app._model_metrics_lines().startswith("qwen\n")
-            assert "  Average TPS: 200.0" in app._model_metrics_lines()
-            assert "deepseek" not in app._model_metrics_lines()
+            assert format_model_metrics(app.runner, app.state).startswith("qwen\n")
+            assert "  Average TPS: 200.0" in format_model_metrics(app.runner, app.state)
+            assert "deepseek" not in format_model_metrics(app.runner, app.state)
             app.sessions.apply_snapshot(runner.switch_session(first_id))
-            assert "  Average TPS: 15.0" in app._model_metrics_lines()
+            assert "  Average TPS: 15.0" in format_model_metrics(app.runner, app.state)
             app.sessions.new_session()
             assert app.state.model_metrics_history == []
     finally:
@@ -1131,3 +1134,43 @@ def test_main_dies_from_terminating_signal_after_cleanup(
         "restore", "close", ("signal", sig, signal.SIG_DFL), ("kill", os.getpid(), sig),
     ]
     assert ("resume-hint" in capsys.readouterr().out) is prints_resume
+
+
+def test_help_shortcuts_status_hint_state_and_docs_mcp_schema_alignment(tmp_path) -> None:
+    from pathlib import Path
+    import re
+    from agent.mcp.config import load_mcp_file
+    from agent.tools.execute import _execute_description
+    from agent.runtime.permissions import PermissionMode
+
+    # 1. /help lists current shortcuts (Tab, Shift+Tab, Ctrl+Home/End, Ctrl+→/←, panel/queue scroll)
+    #    and set_status resets previous panel hints via state flag rather than English prefix matching.
+    runner = AgentRunner(model=scripted_model([AIMessage(content="done")]), backend=StateBackend())
+    with create_pipe_input() as pipe:
+        app = CliApplication(runner, input=pipe, output=DummyOutput())
+        app.show_help()
+        help_text = app.state.blocks[-1].content
+        for expected in ("Tab", "Shift+Tab", "Ctrl+Home / End", "Ctrl+→ / Ctrl+←", "overflowing panel"):
+            assert expected in help_text
+
+        app.set_status("任意语言的面板提示", transient=False, panel_hint=True)
+        assert app._status_is_panel_hint is True
+        app.set_status("Transient notice", transient=True)
+        assert app._status_before_notice == "Ready"
+    runner.close()
+
+    # 2. execute tool description reflects shared /tmp & /home with isolated PID/network namespaces.
+    desc = _execute_description(permission=PermissionMode.ASK, workspace_root="/ws")
+    assert "share the workspace (/ws), /tmp, /home" in desc
+    assert "separate PID and network namespaces" in desc
+
+    # 3. Every JSON example in docs/mcp.md parses cleanly through real load_mcp_file().
+    mcp_doc = (Path(__file__).resolve().parent.parent / "docs" / "mcp.md").read_text(encoding="utf-8")
+    json_blocks = re.findall(r"```json\n(.*?)\n```", mcp_doc, flags=re.DOTALL)
+    assert len(json_blocks) >= 2
+    for idx, block in enumerate(json_blocks):
+        sample = tmp_path / f"mcp_{idx}.json"
+        sample.write_text(block, encoding="utf-8")
+        parsed = load_mcp_file(sample)
+        assert parsed.fatal is None, (idx, parsed.fatal)
+        assert parsed.invalid == {}, (idx, parsed.invalid)
