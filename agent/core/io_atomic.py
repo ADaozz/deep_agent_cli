@@ -173,7 +173,10 @@ def atomic_write_bytes(
             view = memoryview(data)
             written = 0
             while written < len(view):
-                written += os.write(fd, view[written:])
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError(errno.EIO, f"Short write while writing {target}")
+                written += n
             os.fsync(fd)
         finally:
             os.close(fd)
