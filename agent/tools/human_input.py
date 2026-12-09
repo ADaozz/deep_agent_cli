@@ -264,6 +264,7 @@ _REQUEST_DESCRIPTION = (
     "For sensitive credentials, always use type='secret' with secret_name and secret_scope, "
     "and clearly state what credential is needed, which service it is for, and what operation it enables. "
     "Only the reference name is returned, never the secret value. "
+    "Sandbox-scoped credentials are not injected automatically; pass secret_refs=['NAME'] to execute only for commands that genuinely need them. "
     "Never ask the user to provide credentials as plain text. "
     "Pass nested arguments as native JSON values, not serialized strings."
 )

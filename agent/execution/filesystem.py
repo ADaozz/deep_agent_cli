@@ -44,6 +44,7 @@ from agent.execution.layout import (
     agent_install_paths,
     sandbox_config_dir,
     sandbox_environment,
+    sandbox_runtime_dir,
 )
 from agent.execution.mutations import (
     BatchEditResult,
@@ -410,7 +411,12 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         install_roots: tuple[Path, ...] = ()
         if full_access and isinstance(config, SandboxConfig):
             install_roots = agent_install_paths()
-            hidden_roots = tuple(dict.fromkeys([sandbox_config_dir(config), *(p for p in config.protected_files if p.is_dir())]))
+            cfg_dir = sandbox_config_dir(config)
+            rt_dir = sandbox_runtime_dir(config)
+            raw_hidden = [cfg_dir, *(p for p in config.protected_files if p.is_dir())]
+            if not _is_within(cfg_dir, rt_dir):
+                raw_hidden.append(rt_dir)
+            hidden_roots = tuple(dict.fromkeys(raw_hidden))
             for root in install_roots:
                 posix = root.as_posix()
                 if root.is_dir():
@@ -786,18 +792,44 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
     def supports_interactive_execution(self) -> bool:
         return self._interactive_executor() is not None
 
-    def execute(self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none") -> ExecuteResponse:
+    def execute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        yield_time: float | None = None,
+        stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
+    ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return ex.execute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            return ex.execute(command, **kwargs)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
+        if secret_refs:
+            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
         return self.executor.execute(command, timeout=timeout)
 
-    async def aexecute(self, command: str, *, timeout: int | None = None, yield_time: float | None = None, stdin_mode: str = "none") -> ExecuteResponse:
+    async def aexecute(
+        self,
+        command: str,
+        *,
+        timeout: int | None = None,
+        yield_time: float | None = None,
+        stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
+    ) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is not None:
-            return await ex.aexecute(command, timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode)
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            return await ex.aexecute(command, **kwargs)
         if yield_time is not None or stdin_mode != "none":
             raise NotImplementedError("Executor does not support interactive execution")
+        if secret_refs:
+            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
         return await self.executor.aexecute(command, timeout=timeout)
 
     def write_stdin(self, execution_id: str, *, chars: str = "", yield_time: float = 1.0, action: str = "write", write_timeout: float = 15.0, thread_id: str | None = None) -> ExecuteResponse:

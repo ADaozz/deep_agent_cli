@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from codecs import IncrementalDecoder, getincrementaldecoder
 from collections import deque
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import logging
@@ -407,7 +407,8 @@ def _run_in_sandbox(
     pool: SandboxPool, sandbox: PersistentSandbox, command: str, *, timeout: int | None,
     max_output_bytes: int, workspace: Path, yield_time: float | None = None, stdin_mode: str = "none",
     network: bool = False, sandbox_mode: str = "restricted",
-    sandbox_env_provider: Callable[[str], dict[str, str]] | None = None,
+    secret_refs: Sequence[str] | None = None,
+    sandbox_env_provider: Callable[[str, tuple[str, ...]], dict[str, str]] | None = None,
     redaction_provider: Callable[[], Iterable[SecretRef]] | None = None,
     redaction_hold_hooks: tuple[Callable[[], None], Callable[[], Any]] | None = None,
 ) -> ExecuteResponse:
@@ -418,7 +419,34 @@ def _run_in_sandbox(
         raise ValueError(f"yield_time must be non-negative, got {yield_time}")
     mode = stdin_mode if stdin_mode in {"none", "pipe", "pty"} else "none"
     thread_id, session_root = execution_thread_id(), root_session_id()
-    extra_env = sandbox_env_provider(session_root) if sandbox_env_provider is not None and session_root else {}
+
+    refs: tuple[str, ...] = ()
+    if secret_refs:
+        cleaned: list[str] = []
+        seen_refs: set[str] = set()
+        for raw_ref in secret_refs:
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                return LocalExecuteResponse(
+                    f"Error: Invalid credential reference in secret_refs: {raw_ref!r}",
+                    1, False, termination_reason="spawn_error",
+                )
+            ref = raw_ref.strip()
+            if ref not in seen_refs:
+                seen_refs.add(ref)
+                cleaned.append(ref)
+        refs = tuple(cleaned)
+
+    extra_env: dict[str, str] = {}
+    if refs:
+        if sandbox_env_provider is None:
+            return LocalExecuteResponse(
+                "Error: Sandbox credential injection is not available for this execution backend.",
+                1, False, termination_reason="spawn_error",
+            )
+        try:
+            extra_env = dict(sandbox_env_provider(session_root, refs))
+        except (PermissionError, ValueError, OSError) as exc:
+            return LocalExecuteResponse(f"Error: {exc}", 1, False, termination_reason="spawn_error")
     pinned = [SecretRef(name=k, value=v, raw=False) for k, v in extra_env.items() if k and v]
     if redaction_provider is not None:
         try:

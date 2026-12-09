@@ -62,9 +62,19 @@ class SecretsPort:
 
     def set(
         self, name: str, value: str, *, scope: SecretScope, storage: ManagedStorage = "session",
-        consumers: Sequence[str] = (), overwrite: bool = False,
+        consumers: Sequence[str] = (), overwrite: bool = False, preserve_consumers: bool = False,
     ) -> SecretMetadata:
-        meta = self._runner.secret_store.set_secret(name, value, scope=scope, storage=storage, session_id=self._runner.thread_id, consumers=consumers, overwrite=overwrite)
+        meta = self._runner.secret_store.set_secret(
+            name, value, scope=scope, storage=storage, session_id=self._runner.thread_id,
+            consumers=consumers, overwrite=overwrite, preserve_consumers=preserve_consumers,
+        )
+        self.notify_changed((meta.name,))
+        return meta
+
+    def rotate(
+        self, name: str, value: str, *, storage: ManagedStorage | None = None,
+    ) -> SecretMetadata:
+        meta = self._runner.secret_store.rotate_secret(name, value, storage=storage, session_id=self._runner.thread_id)
         self.notify_changed((meta.name,))
         return meta
 
@@ -76,6 +86,12 @@ class SecretsPort:
 
     def authorize_consumer(self, name: str, consumer: str, *, expected_scope: SecretScope = "host") -> bool:
         return self._runner.secret_store.authorize_consumer(name, consumer, expected_scope=expected_scope, session_id=self._runner.thread_id)
+
+    def revoke_consumer(self, name: str, consumer: str) -> bool:
+        changed = self._runner.secret_store.revoke_consumer(name, consumer, session_id=self._runner.thread_id)
+        if changed:
+            self.notify_changed((name,))
+        return changed
 
 
 class ExecutionsPort:

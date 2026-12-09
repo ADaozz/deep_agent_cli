@@ -52,6 +52,8 @@ class CommandSession:
     _hold_released: bool = field(default=False, repr=False)
     _execution_id: str = field(init=False, default="")
     _stdin_mode: str = field(init=False, default="none")
+    _sandbox: Any = field(init=False, default=None, repr=False)
+    _sandbox_id: str = field(init=False, default="")
     _cv: threading.Condition = field(default_factory=threading.Condition, repr=False)
     _done: bool = False
     _exit_code: int | None = None
@@ -75,6 +77,8 @@ class CommandSession:
             raise ValueError("CommandSession requires an active RemoteCommand handle")
         self._execution_id = self.handle.execution_id
         self._stdin_mode = self.handle.stdin_mode
+        self._sandbox = getattr(self.handle, "sandbox", None)
+        self._sandbox_id = str(getattr(self._sandbox, "id", "") or "")
         if self.cancel_context is not None:
             self.cancel_context.register_process(self)
 
@@ -90,6 +94,14 @@ class CommandSession:
     def is_done(self) -> bool:
         with self._cv:
             return self._done
+
+    @property
+    def terminal_confirmed(self) -> bool:
+        with self._cv:
+            if self._terminal_confirmed:
+                return True
+            sandbox = self._sandbox
+        return bool(sandbox is not None and getattr(sandbox, "_destroy_confirmed", False))
 
     @property
     def finished_at(self) -> float | None:
@@ -156,7 +168,8 @@ class CommandSession:
                 return
             self._hold_released = True
             callback, self.on_release_redaction_hold = self.on_release_redaction_hold, None
-            defer = bool(self.has_injected_secrets and sandbox is not None and callable(callback))
+            confirmed = self._terminal_confirmed or bool(sandbox is not None and getattr(sandbox, "_destroy_confirmed", False))
+            defer = bool((self.has_injected_secrets or not confirmed) and sandbox is not None and callable(callback))
         if defer:
             try:
                 sandbox.defer_redaction_release(callback)
@@ -203,11 +216,19 @@ class CommandSession:
             with self._cv:
                 self._terminal_confirmed = True
             return
+        destroyed = False
         try:
-            self.pool.discard(handle.sandbox, lost_reason or "sandbox worker did not confirm a command kill")
+            destroyed = bool(
+                self.pool.discard(handle.sandbox, lost_reason or "sandbox worker did not confirm a command kill")
+            )
         finally:
             with self._cv:
-                self._terminal_confirmed = True
+                self._terminal_confirmed = destroyed
+                if not destroyed:
+                    self._failure = (
+                        "Sandbox worker did not confirm termination and sandbox teardown could not be confirmed; "
+                        "processes may still be running"
+                    )
 
     def join_pump(self, timeout: float | None = 2.0) -> None:
         if (pump := self._pump) is not None and pump is not threading.current_thread():
@@ -293,11 +314,17 @@ class CommandSession:
         if kill_handle is not None:
             kill_handle.kill()
         if discard_sandbox is not None:
+            destroyed = False
             try:
-                self.pool.discard(discard_sandbox, "sandbox worker did not confirm a command kill")
+                destroyed = bool(self.pool.discard(discard_sandbox, "sandbox worker did not confirm a command kill"))
             finally:
                 with self._cv:
-                    self._terminal_confirmed = True
+                    self._terminal_confirmed = destroyed
+                    if not destroyed:
+                        self._failure = (
+                            "Sandbox worker did not confirm a command kill and sandbox teardown could not be "
+                            "confirmed; processes may still be running"
+                        )
             return True
         assert handle is not None
         if (event := handle.next_event(wait)) is None:
@@ -322,11 +349,19 @@ class CommandSession:
                 f"Sandbox worker stopped while this command was running ({payload}). "
                 "The command was not retried; the next execute starts a fresh sandbox."
             )
-            self._exit_code, self._terminal_confirmed = 125, True
+            self._exit_code = 125
+        destroyed = False
         try:
             self.collector.flush()
         finally:
-            self.pool.discard(handle.sandbox, str(payload))
+            destroyed = bool(self.pool.discard(handle.sandbox, str(payload)))
+            with self._cv:
+                self._terminal_confirmed = destroyed
+                if not destroyed:
+                    self._failure = (
+                        f"Sandbox worker stopped while this command was running ({payload}) and sandbox teardown "
+                        "could not be confirmed; processes may still be running."
+                    )
         return True
 
     def _release_resources(self) -> None:
@@ -416,7 +451,8 @@ class CommandSession:
             meta = self._metadata_locked()
             return {
                 "execution_id": meta["execution_id"], "running": meta["running"],
-                "network": bool(self.network), "sandbox_mode": self.sandbox_mode, "stdin_mode": self.stdin_mode,
+                "network": bool(self.network), "sandbox_mode": self.sandbox_mode,
+                "stdin_mode": self.stdin_mode, "has_injected_secrets": bool(self.has_injected_secrets),
             }
 
     def restore_snapshot(self) -> dict[str, Any]:
@@ -464,7 +500,8 @@ class ExecutionRegistry:
         for eid, session in self._items.items():
             with session._cv:
                 done, consumed, finished_at = session._done, session._result_consumed, session._finished_at
-            if not done:
+            pump_alive = session._pump is not None and session._pump.is_alive()
+            if not done or not session.terminal_confirmed or pump_alive:
                 continue
             if consumed or (finished_at is not None and (now - finished_at) >= self._terminal_ttl):
                 drop.append(eid)
@@ -476,6 +513,17 @@ class ExecutionRegistry:
             terminal.sort()
             for _, eid in terminal[: len(terminal) - self._max_terminal]:
                 self._items.pop(eid, None)
+
+    def has_unconfirmed(self, thread_id: str | None = None) -> bool:
+        with self._lock:
+            self._cleanup_locked()
+            for session in self._items.values():
+                if thread_id is not None and not session.owns(thread_id):
+                    continue
+                pump_alive = session._pump is not None and session._pump.is_alive()
+                if not session.is_done or not session.terminal_confirmed or pump_alive:
+                    return True
+            return False
 
     def register(self, session: CommandSession) -> CommandSession:
         with self._lock:
@@ -508,10 +556,12 @@ class ExecutionRegistry:
             self._cleanup_locked()
             for s in self._items.values():
                 with s._cv:
-                    if s._done:
-                        continue
+                    done = s._done
                     handle = s.handle
-                if handle is None or handle.sandbox.id != sandbox_id:
+                if done and s.terminal_confirmed:
+                    continue
+                sid = handle.sandbox.id if handle is not None else s._sandbox_id
+                if sid != sandbox_id:
                     continue
                 if require_secrets and not s.has_injected_secrets:
                     continue
@@ -536,26 +586,46 @@ class ExecutionRegistry:
         with self._lock:
             self._items.pop(execution_id, None)
 
-    def _cancel_and_join(self, sessions: list[CommandSession], *, timeout: float) -> None:
+    def _cancel_and_join(self, sessions: list[CommandSession], *, timeout: float) -> list[CommandSession]:
         for s in sessions:
             if not s.is_done:
                 s.cancel()
+        deadline = time.monotonic() + max(0.0, timeout)
         for s in sessions:
-            s.join_pump(timeout=timeout)
+            s.join_pump(timeout=max(0.0, deadline - time.monotonic()))
+        unconfirmed = [
+            s for s in sessions
+            if not s.is_done or not s.terminal_confirmed or (s._pump is not None and s._pump.is_alive())
+        ]
+        if unconfirmed:
+            LOG.warning(
+                "Execution cleanup did not confirm termination for %d command(s): %s",
+                len(unconfirmed),
+                ", ".join(s.execution_id for s in unconfirmed[:5]),
+            )
+        return unconfirmed
 
     def cleanup_owner(self, thread_id: str, *, join_timeout: float = 2.0) -> int:
         with self._lock:
-            owned = [(eid, s) for eid, s in self._items.items() if s.owns(thread_id)]
-            for eid, _ in owned:
-                self._items.pop(eid, None)
-        self._cancel_and_join([s for _, s in owned], timeout=join_timeout)
-        return len(owned)
+            owned = [s for s in self._items.values() if s.owns(thread_id)]
+        unconfirmed = self._cancel_and_join(owned, timeout=join_timeout)
+        unconfirmed_ids = {s.execution_id for s in unconfirmed}
+        with self._lock:
+            for s in owned:
+                if s.execution_id not in unconfirmed_ids and self._items.get(s.execution_id) is s:
+                    self._items.pop(s.execution_id, None)
+        return len(owned) - len(unconfirmed_ids)
 
-    def shutdown(self) -> None:
+    def shutdown(self) -> bool:
         with self._lock:
             items = list(self._items.values())
-            self._items.clear()
-        self._cancel_and_join(items, timeout=2.0)
+        unconfirmed = self._cancel_and_join(items, timeout=2.0)
+        unconfirmed_ids = {s.execution_id for s in unconfirmed}
+        with self._lock:
+            for s in items:
+                if s.execution_id not in unconfirmed_ids and self._items.get(s.execution_id) is s:
+                    self._items.pop(s.execution_id, None)
+        return not unconfirmed_ids and not self.has_unconfirmed()
 
 
 def interact(

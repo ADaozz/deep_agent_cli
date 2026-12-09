@@ -200,7 +200,7 @@ def test_mcp_manager_authorization_and_credential_invalidation(
         assert not manager.test("untrusted").ok
 
         # Rotating credential invalidates and disconnects referencing server; reconnect sees v2
-        store.set_secret("MCP_API_KEY", "mcp_tok_v2", scope="host", storage="persistent", overwrite=True)
+        store.rotate_secret("MCP_API_KEY", "mcp_tok_v2", storage="persistent")
         affected = manager.invalidate_credential("MCP_API_KEY")
         assert "trusted" in affected
         assert manager.get("trusted").status is ServerStatus.DISCONNECTED
@@ -345,7 +345,10 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
     backend = _require_bwrap_backend(tmp_path)
     executor: BubblewrapBackend = backend.executor
     store = SecretStore(tmp_path / "cfg", environ={})
-    backend.set_secret_provider(store.sandbox_env_for_session, lambda: store.redaction_refs())
+    backend.set_secret_provider(
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
+        lambda: store.redaction_refs(),
+    )
 
     tok_a = set_execution_thread_id("sess-a")
     root_a = set_root_session_id("sess-a")
@@ -368,8 +371,15 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
         store.set_secret("DEPLOY_TOKEN", sec_v1, scope="sandbox", storage="session", session_id="sess-a")
         store.set_secret("HOST_ONLY_SECRET", host_sec, scope="host", storage="session", session_id="sess-a")
 
-        # 3) Subsequent command in sess-a receives DEPLOY_TOKEN (verified via sha256)
-        #    NEVER receives HOST_ONLY_SECRET, Worker PID unchanged, Worker /proc/1/environ clean!
+        # 3a) Ordinary command WITHOUT secret_refs receives ZERO managed credentials!
+        plain_res = backend.execute(
+            "python3 -c 'import os; print(\"AMBIENT:\" + str(\"DEPLOY_TOKEN\" in os.environ))'",
+            timeout=15,
+        )
+        assert plain_res.exit_code == 0 and "AMBIENT:False" in plain_res.output
+
+        # 3b) Explicit secret_refs=['DEPLOY_TOKEN'] injects ONLY DEPLOY_TOKEN (verified via sha256)
+        #     NEVER receives HOST_ONLY_SECRET, Worker PID unchanged, Worker /proc/1/environ clean!
         expected_sha = hashlib.sha256(sec_v1.encode()).hexdigest()
         check_cmd = (
             "python3 -c 'import hashlib, os; "
@@ -381,7 +391,7 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
             "print(\"WORKER_HAS:\" + str(b\"DEPLOY_TOKEN\" in w)); "
             "print(\"RAW_ECHO:\" + v)'"
         )
-        res = backend.execute(check_cmd, timeout=15)
+        res = backend.execute(check_cmd, timeout=15, secret_refs=["DEPLOY_TOKEN"])
         assert res.exit_code == 0
         assert f"SHA:{expected_sha}" in res.output
         assert "HOST_EMPTY:True" in res.output
@@ -389,6 +399,11 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
         # Raw value echoed by command MUST be redacted before returning!
         assert sec_v1 not in res.output
         assert "RAW_ECHO:$DEPLOY_TOKEN" in res.output
+
+        # Requesting a host-scoped secret via secret_refs MUST return an explicit error!
+        host_err = backend.execute("echo nope", timeout=10, secret_refs=["HOST_ONLY_SECRET"])
+        assert host_err.exit_code != 0
+        assert "host" in host_err.output.lower() and "sandbox" in host_err.output.lower()
 
         # Worker was NOT restarted and earlier background command is still alive!
         worker_after = executor.pool.sandbox(False)
@@ -399,7 +414,7 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
 
         # 4) Cross-session /proc boundary guard:
         #    Start a secret-bearing command in sess-a; while active, sess-b is BLOCKED from sharing the Worker!
-        live_sec = backend.execute("sleep 5", stdin_mode="pipe", yield_time=0.2, timeout=15)
+        live_sec = backend.execute("sleep 5", stdin_mode="pipe", yield_time=0.2, timeout=15, secret_refs=["DEPLOY_TOKEN"])
         assert live_sec.running and live_sec.execution_id
         t_b = set_execution_thread_id("sess-b")
         r_b = set_root_session_id("sess-b")
@@ -432,16 +447,14 @@ def test_real_bwrap_dynamic_injection_worker_persistence_isolation_and_retired_r
             stdin_mode="pipe",
             yield_time=0.2,
             timeout=15,
+            secret_refs=["DEPLOY_TOKEN"],
         )
         assert ret_bg.running and ret_bg.execution_id
         assert store.delete_secret("DEPLOY_TOKEN", session_id="sess-a") is True
 
-        # New command no longer receives DEPLOY_TOKEN
-        after_del = backend.execute(
-            "python3 -c 'import os; print(\"HAS:\" + str(\"DEPLOY_TOKEN\" in os.environ))'",
-            timeout=10,
-        )
-        assert after_del.exit_code == 0 and "HAS:False" in after_del.output
+        # New command requesting deleted DEPLOY_TOKEN fails explicitly
+        after_del = backend.execute("echo nope", timeout=10, secret_refs=["DEPLOY_TOKEN"])
+        assert after_del.exit_code != 0 and "not available" in after_del.output.lower()
 
         # Trigger old running command to print its inherited env value -> STILL redacted!
         ret_done = backend.write_stdin(ret_bg.execution_id, chars="go\n", yield_time=2.0)
@@ -478,7 +491,7 @@ def test_real_bwrap_subagent_inherits_root_sandbox_secret_without_widening_scope
             "name": "start_task",
             "args": {"description": "check inherited sandbox secret"},
         }]),
-        # Subagent runs execute inside bwrap and writes digest to workspace file so we verify real execution!
+        # Subagent runs execute inside bwrap with explicit secret_refs=['SUB_SANDBOX_KEY']
         AIMessage(content="", tool_calls=[{
             "id": "call-exec",
             "name": "execute",
@@ -492,6 +505,7 @@ def test_real_bwrap_subagent_inherits_root_sandbox_secret_without_widening_scope
                     "\"HOST_EMPTY:\" + str(h == \"\") + \"\\n\"); "
                     "print(\"ECHO:\" + s)'"
                 ),
+                "secret_refs": ["SUB_SANDBOX_KEY"],
             },
         }]),
         # Subagent final answer

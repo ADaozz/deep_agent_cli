@@ -97,6 +97,13 @@ def validate_scope(scope: object | None) -> SSHScope:
     raise SSHConfigError(f"SSH scope must be restricted or full-access, got {scope!r}")
 
 
+def normalize_identity_path(path: str) -> str:
+    text = (path or "").strip()
+    if not text:
+        return ""
+    return str(Path(text).expanduser().resolve(strict=False))
+
+
 def default_credential_ref_for_alias(alias: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_]", "_", alias.upper()).strip("_") or "HOST"
     cand = f"SSH_CRED_{cleaned}"
@@ -152,6 +159,20 @@ class SSHHostProfile:
 
     def secret_consumer(self) -> str:
         return f"ssh:{self.alias}:{self.fingerprint()}"
+
+    def secret_consumer_for(
+        self,
+        effective_fingerprint: str,
+        *,
+        auth_kind: str = "password",
+        key_path: str = "",
+    ) -> str:
+        kind = (auth_kind or "password").strip().lower()
+        if kind == "passphrase" and key_path.strip():
+            key_norm = normalize_identity_path(key_path)
+            key_tag = hashlib.sha256(key_norm.encode("utf-8")).hexdigest()[:12]
+            return f"ssh:{self.alias}:{effective_fingerprint}:passphrase:{key_tag}"
+        return f"ssh:{self.alias}:{effective_fingerprint}:{kind}"
 
     def default_credential_ref(self) -> str:
         return self.credential_ref or default_credential_ref_for_alias(self.alias)

@@ -178,7 +178,8 @@ def test_secret_store_ssh_consumer_fingerprint_binding(tmp_path: Path) -> None:
     updated = manager.store_bound_credential(profile, "super-secret-pass", storage="persistent", session_id="s1")
 
     # Never leaks into sandbox command env!
-    assert secrets.sandbox_env_for_session("s1") == {}
+    with pytest.raises(SecretAccessError):
+        secrets.resolve_sandbox_secrets([updated.default_credential_ref()], session_id="s1")
     # Resolves cleanly when profile & host key fingerprint match.
     assert manager.resolve_bound_credential(updated, session_id="s1") == "super-secret-pass"
     # Redaction refs include the stored SSH secret!
@@ -1037,7 +1038,7 @@ def test_ssh_stale_saved_password_raises_auth_required_for_reauth(
     orig_conn_cls = SSHConnection
     monkeypatch.setattr(
         "agent.ssh.manager.SSHConnection",
-        lambda p, known_hosts=None: orig_conn_cls(p, known_hosts=known_hosts, ssh_bin=str(fake_ssh), connect_timeout=5.0),
+        lambda p, known_hosts=None, **kw: orig_conn_cls(p, known_hosts=known_hosts, ssh_bin=str(fake_ssh), connect_timeout=5.0, **kw),
     )
     with pytest.raises(SSHAuthRequiredError, match="Permission denied"):
         manager.prepare_connection(saved_profile, session_id="s1")

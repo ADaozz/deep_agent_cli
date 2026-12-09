@@ -177,9 +177,9 @@ pipx upgrade deep-agent-cli
 |---|---|---|
 | **权限模式** | `ask` / `auto` / `allow` | `ask` 对副作用工具逐次审批；`auto` 结合规则、Flash 审查与人工兜底；`allow` 免审批，可在已验证的本地沙箱或显式连接的 SSH 后端启用。运行中可通过 `/permission` 切换。 |
 | **沙箱隔离** | Bubblewrap（`restricted` / `full-access`） | 命令默认在无网、隔离 HOME 与显式挂载的持久沙箱中运行；启动自检失败时拒绝回落到宿主执行。运行中可通过 `/sandbox` 切换。 |
-| **凭据管理** | `SecretStore` + `StreamingSecretRedactor` | 通过 `request_human_input` 或 `/secrets` 以掩码输入录入凭据；Agent 只接收引用名，明文保存在宿主会话内存或 Fernet 加密存储（`0700`/`0600`）中，按 `sandbox`/`host` 作用域注入，并在流式输出、日志与审批面板中对已知值做精确替换。 |
+| **凭据管理** | `SecretStore` + `StreamingSecretRedactor` | 通过 `request_human_input` 或 `/secrets` 以掩码输入录入凭据；Agent 只接收引用名，明文保存在宿主会话内存或 Fernet 加密存储（`0700`/`0600`）中。普通命令默认零注入，需通过 `execute(..., secret_refs=[...])` 按需注入 `sandbox` 凭据；SSH `AskPass` / `ControlMaster` 端点隔离在受保护私有运行时目录并绑定有效配置、单公钥指纹与提示类型。 |
 
-已知边界：本机文件工具经本地 Backend 访问授权路径；SSH 工作区文件操作由远端 Worker 执行。Web 与 MCP 仍在 CLI 宿主侧运行；输出脱敏只针对已知凭据明文做精确匹配替换；沙箱内 `sudo` 提权保持禁用。详情见 [沙箱与权限](docs/sandbox.md) 与 [安全凭据管理](docs/secrets.md)。
+已知边界：本机文件工具经本地 Backend 访问授权路径；`full-access` 模式按当前系统用户权限读写宿主文件系统（仍遮罩配置目录与私有运行时目录、只读保护安装路径）；远程 SSH 执行无本地 Bubblewrap 沙箱隔离且不转发本地 `sandbox` 凭据；Web 与 MCP 在 CLI 宿主侧运行；输出脱敏仅针对已知凭据明文做精确匹配替换，不是完整的防泄露系统（DLP）；沙箱内 `sudo` 提权保持禁用。详情见 [沙箱与权限](docs/sandbox.md) 与 [安全凭据管理](docs/secrets.md)。
 
 ---
 

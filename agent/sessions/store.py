@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -65,6 +66,8 @@ class SessionStore:
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        if self.path.is_symlink():
+            raise OSError(errno.ELOOP, f"Refusing symlinked session database: {self.path}")
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
             os.chmod(self.path.parent, 0o700)

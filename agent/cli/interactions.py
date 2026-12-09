@@ -196,6 +196,10 @@ def _format_approval_call(
         cmd = _approval_text(args.get("command"), secrets=secrets, preserve_newlines=True)
         lines = ["Command:", *(cmd.splitlines() or [""]), *([""] if single_call else [])]
         lines.append("Network access: internet, localhost and LAN" if network_requested(args) else "Network access: off" + (" (default)" if "network" not in args else ""))
+        if isinstance(raw_refs := args.get("secret_refs"), list) and raw_refs:
+            safe_refs = ", ".join(clean(r) for r in raw_refs if r)
+            if safe_refs:
+                lines.append(f"Credentials: {safe_refs}")
         scope = (execution_scope or "Sandbox") + (" · interactive (PTY)" if args.get("tty") else " · interactive (pipe)" if args.get("interactive") else "")
         return [*lines, f"Execution scope: {scope}"]
 

@@ -86,7 +86,7 @@
 `full-access` 在用户挂载之后盖上自保护，额外挂载不能揭开或改写它们：
 
 - 安装文件只读：`agent` 包目录和已安装的 `deep-agent` 入口脚本。不保护整个 `site-packages`。可编辑安装时只有 `agent/` 只读。
-- 配置目录不可见：`paths.config_dir`，未设置时为 `~/.deep-agent`。配置目录上是空的、权限为 `000` 的 tmpfs；若 `source_path` 或 `state_path` 落在该目录之外，再单独遮住那一个文件。`/skills` 仍是 skills 的可写入口。
+- 配置目录与宿主私有运行时目录不可见：`paths.config_dir`（未设置时为 `~/.deep-agent`）及其关联的私有运行时目录（`<config_dir>/run`，或路径超长时回退的 `$XDG_RUNTIME_DIR/da-<digest>` / `/tmp/.da-rt-<uid>-<digest>`，用于承载 SSH `AskPass` 与 `ControlMaster` Socket）均以空目录、权限 `000` 的 tmpfs 遮罩；若 `source_path` 或 `state_path` 落在该目录之外，再单独遮住那一个文件。`/skills` 仍是 skills 的可写入口。额外挂载无法暴露或揭开上述受保护路径。
 
 自保护路径不能是 `/`，也不能包含工作区。工作区若位于安装目录内部，`full-access` 启动失败。tmpfs 的属主仍可 `chmod` 这个空挂载，但看到的只是空目录，读不到宿主配置文件。
 
@@ -149,7 +149,7 @@
 - 每次 `execute` 都启动一个新的 `/bin/sh -lc`：`cd`、shell 变量等状态不保留；保留的是沙箱环境本身——`/tmp`、`/home` 中的文件和后台进程（例如 `nohup cmd > log 2>&1 &`）在后续调用中仍然存在。这两个目录在有网沙箱和无网沙箱之间也是同一份：`restricted` 用专用持久目录，`full-access` 用当前环境的真实目录。PID 命名空间仍然分开。
 - 两个沙箱共享工作区真实路径、`/skills`、`/tmp`、`/home` 和启动时声明的额外挂载。
 - 沙箱的主进程是一个常驻 Worker，宿主只通过它继承的管道下发命令。这个控制通道不出现在文件系统或网络中，Worker 本身设为不可 dump，沙箱内的进程不能通过 `/proc` 接管它；无网沙箱看不到有网沙箱的进程，也连不上它的抽象 Unix socket（抽象 socket 随网络命名空间隔离）。
-- 取消和超时只杀掉当前命令的进程组（包括它启动的后台进程），沙箱继续可用。
+- 取消和超时只向当前命令的进程组发送终止信号（`SIGTERM` 后宽限期满 `SIGKILL`），并在宽限期内确认退出；若无法确认清理完成，工具结果显式报告未确认终止，绝不静默上报清理成功。显式脱离进程组的合法后台服务（如 `nohup ... &` / `setsid`）在持久沙箱内继续存活，直到被显式停止或沙箱关闭。
 - Worker 异常退出时，正在执行的命令返回 `sandbox_lost` 错误，不会自动重试；下一次 `execute` 启动新的沙箱。
 - 沙箱无法启动时，`execute` 返回错误，不会改在宿主机上运行。
 - 切换会话（`/resume`、`/new`）或等待其他窗口释放会话时，保留当前 Runner 的沙箱及后台进程，不会接管其他 CLI 进程的沙箱。`/new` 继承当前已生效的文件系统模式；`/resume` 恢复配置文件中的模式，若模式确实变化则重建沙箱。关闭 Runner 或退出 CLI 时，两个沙箱及其中所有进程都被销毁。`/tmp` 与 `/home` 里的文件保留。切换模型或权限模式不会重建沙箱。`/sandbox` 会关闭当前 Runner 的两个沙箱，下一次 `execute` 按新挂载启动。
@@ -157,7 +157,7 @@
 ## 交互式命令与动态凭据注入
 
 - **交互式执行（`execute` / `write_stdin` / `/stdin`）**：支持 `BubblewrapBackend` 的会话允许 `execute` 指定 `yield_time` 与 `stdin_mode`（`none` / `pipe` / `pty`），超时交还控制权后可通过 `write_stdin` 或 TUI `/stdin` 继续交互。所有 stdin 写入经由 `CommandSession -> RemoteCommand -> Worker 单一写队列` 串行化，受 1 MiB 队列上限与写确认（ACK）约束；不支持交互执行的 `CUSTOM` Backend 仅保留原有同步 `execute` 签名，不注册 `write_stdin`。
-- **按命令动态注入 `sandbox` 凭据**：通过 `SecretStore` 存入的 `scope=sandbox` 凭据仅在命令启动时注入该命令子进程环境，不修改常驻 Worker 的全局环境，不重启持久沙箱，也不中断已运行的后台命令。`scope=host` 凭据永远不会注入沙箱。SubAgent 继承根会话的 `sandbox` 凭据授权而不扩大作用域，同时保持各自的执行所有权与退出清理隔离。
+- **按命令显式按需注入 `sandbox` 凭据（`secret_refs`）**：普通 `execute` 命令默认**不注入任何**托管凭据。仅当调用方显式传入 `execute(..., secret_refs=["NAME"])` 时，才从 `SecretStore` 按需解析 `scope=sandbox` 凭据并注入该命令子进程环境，不修改常驻 Worker 的全局环境，不重启持久沙箱，也不中断已运行的后台命令。`scope=host` 凭据永远不会注入沙箱，本地 `sandbox` 凭据也不会传递给远程 SSH 主机。`auto` 模式下携带 `secret_refs` 的 `execute` 及对含凭据进程的副作用 `write_stdin` 均强制经 Flash 审查。SubAgent 继承根会话的 `sandbox` 凭据访问而不扩大作用域或权限，同时保持各自的执行所有权与退出清理隔离。
 - **共享 Worker 的 `/proc` 隔离边界**：由于 Linux 在 `execve("/bin/sh", ...)` 后会重置进程的 `PR_SET_DUMPABLE`，同一常驻 Worker 内同 UID 的并发进程可读取彼此的 `/proc/<pid>/environ`。因此同一根会话内的并发命令（含其 SubAgent）共享同一信任域；隔离检查、进程启动预留与执行注册在同一原子锁内完成。当另一根会话存在活动命令或先前在该 Worker 中运行过命令（即使父 shell 已退出但仍可能存在 `nohup ... &` 等存活后台子进程）时，系统必须由 Worker 主动核验 `/proc` 中除自身基线进程外无其他 PID 后才允许跨根会话共享；无法确认安全时一律 fail-closed 拒绝共享。
 - **Bubblewrap `NoNewPrivs` 与 `sudo` 限制**：实测非特权 Bubblewrap 在 `restricted` 与 `full-access` 模式下均强制设置内核 `PR_SET_NO_NEW_PRIVS`（`/proc/self/status` 中 `NoNewPrivs: 1`），setuid `sudo` 会直接因 `no new privileges` 失败；同时共享同 UID Worker 内无法建立不可伪造的 `SUDO_ASKPASS` 校验通道。为避免破坏沙箱隔离或退化为明文/PTY/环境变量注入，`sudo` 运行时密码提权保持禁用（由 `tests/test_process_input_and_sudo_probe.py` 实测锁定）。
 
@@ -214,7 +214,7 @@ CUSTOM backend 保留调用方自己的规则。
 | 模式 | 需要确认的工具 | 可用条件 |
 |---|---|---|
 | `ask`（默认） | 副作用工具（`agent/tools/catalog.py` 的 `SIDE_EFFECT_TOOLS`：`execute`、`web_search`、`web_fetch`、`write`、`edit`、`delete`、有副作用的 `write_stdin`、`ssh_upload`、`ssh_download`）、MCP 工具及 `mcp_add` / `mcp_remove`（`mcp_list` 免审批） | 所有执行模式 |
-| `auto` | 本地沙箱中，Ask 不拦的工具、`web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网的 `execute` 直接放行。联网或 `full-access` 下的 `execute`、工作区外的文件变更由独立的 DeepSeek Flash 判断是否在用户授权范围内。未信任的 MCP 工具、`mcp_add` / `mcp_remove` 和自定义工具需人工确认 | `SANDBOXED` 或 `REMOTE_SSH`，并已配置 DeepSeek 来源级凭据 |
+| `auto` | 本地沙箱中，Ask 不拦的工具、`web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网且未声明 `secret_refs` 的 `execute`（及对应无凭据离线进程上的 `write_stdin`）直接放行。联网、声明 `secret_refs` 或 `full-access` 下的 `execute`、工作区外的文件变更、以及远程 SSH 下的全部变更/执行/传输由独立的 DeepSeek Flash 判断是否在用户授权范围内。未信任的 MCP 工具、`mcp_add` / `mcp_remove` 和自定义工具需人工确认 | `SANDBOXED` 或 `REMOTE_SSH`，并已配置 DeepSeek 来源级凭据 |
 | `allow` | 所有工具自动批准，包括宿主 MCP 工具、`mcp_add` 和 `mcp_remove`；本地 `execute` 使用有网实例 | `SANDBOXED` 或 `REMOTE_SSH`；开启时需输入 `ALLOW` |
 
 - `/permission ask|auto|allow` 切换。空闲时立即生效；有任务运行或有待处理的审批、暂停时，在下一次模型调用前生效。切到 `allow` 不会自动批准已经在等待的审批。
@@ -228,8 +228,8 @@ CUSTOM backend 保留调用方自己的规则。
 Auto 按三层判断，前一层给出结论就不再往下走。
 
 1. **沿用 Ask 的规则。** Ask 不需要确认的工具，Auto 也不拦。自定义工具、未信任的宿主 MCP 工具和 `mcp_add` / `mcp_remove` 在沙箱之外生效，始终人工确认。
-2. **沙箱已经限定范围的操作直接放行。** 包括 `web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网的 `execute`。这类命令没有网络，能写到的只有工作区、读写挂载和沙箱自己的 `/tmp`、`/home`。额外的读写挂载也在这个范围内，不希望被自动改写的目录不要以读写方式挂载。
-3. **其余调用交给 Flash。** 即联网的 `execute`、`full-access` 下的 `execute`，以及工作区外的文件变更。
+2. **沙箱已经限定范围的操作直接放行。** 包括 `web_search` / `web_fetch`、工作区内的 `write` / `edit` / `delete`，以及 `restricted` 下不联网且未携带 `secret_refs` 的 `execute`。这类命令没有网络、不接触托管凭据，能写到的只有工作区、读写挂载和沙箱自己的 `/tmp`、`/home`。额外的读写挂载也在这个范围内，不希望被自动改写的目录不要以读写方式挂载。
+3. **其余调用交给 Flash。** 即联网的 `execute`、携带 `secret_refs` 的 `execute`（及含凭据进程上的副作用 `write_stdin`）、`full-access` 下的 `execute`、工作区外的文件变更，以及远程 SSH 下的写操作、命令执行与文件传输。
 
 Flash 是独立的审批员，判断待审调用是否在用户授权范围内。它看到的只有用户消息、此前的工具调用（名称和参数）、待审调用，以及工作区、沙箱模式、网络策略和读写挂载。主 Agent 的文字和工具输出不发送，避免 Agent 的自我解释或工具结果里的注入内容影响判断。子任务证据沿用根 Agent 收到的真实用户请求，委派说明单独放在 `delegated_task`。发送前按[脱敏配置](configuration.md#脱敏redaction)替换已知字面量。替换先于截断，截断边界不会切断 `$名称`。过长的参数会截断并标记；证据仍超过上限时转人工。
 

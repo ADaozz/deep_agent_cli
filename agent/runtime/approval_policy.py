@@ -108,6 +108,8 @@ def static_rule(
     if name == EXECUTE_TOOL:
         if is_remote_ssh:
             return None
+        if args.get("secret_refs"):
+            return None
         return ALLOW_SANDBOXED if sandbox_mode == "restricted" and not network_requested(args) else None
     if name == WRITE_STDIN_TOOL:
         if not write_stdin_is_side_effect(args):
@@ -122,6 +124,7 @@ def static_rule(
             sandbox_mode == "restricted"
             and info.get("sandbox_mode") == "restricted"
             and not info.get("network", True)
+            and not info.get("has_injected_secrets", False)
             and info.get("running", False)
         ):
             return ALLOW_SANDBOXED

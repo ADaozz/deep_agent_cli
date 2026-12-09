@@ -11,6 +11,8 @@ import time
 from typing import Any, Callable, Generic, TypeVar
 from weakref import WeakKeyDictionary, ref
 
+from agent.core.io_atomic import open_private_dir
+
 
 WAIT_POLL_SECONDS = 0.05
 _L = TypeVar("_L", "SessionLease", "InProcessSessionLease")
@@ -142,17 +144,18 @@ class SessionLockManager(_BaseLockManager[SessionLease]):
     def __init__(self, database: Path) -> None:
         super().__init__()
         self._root = database.parent / f"{database.name}.locks"
-        self._root.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self._root, 0o700)
-        except OSError:
-            pass
+        fd = open_private_dir(self._root, mode=0o700, create=True)
+        os.close(fd)
 
     def lock_path(self, thread_id: str) -> Path:
         return self._root / f"{hashlib.sha256(thread_id.encode('utf-8')).hexdigest()}.lock"
 
     def try_acquire(self, thread_id: str) -> SessionLease | None:
-        fd = os.open(self.lock_path(thread_id), os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        fd = os.open(
+            self.lock_path(thread_id),
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+            0o600,
+        )
         try:
             handle = os.fdopen(fd, "r+b")
         except BaseException:

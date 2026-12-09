@@ -8,6 +8,7 @@ and ``full-access`` mounts are decided here; pool reuse does not change them.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 import logging
 from pathlib import Path
@@ -15,6 +16,7 @@ import uuid
 
 from deepagents.backends.protocol import BackendProtocol, ExecuteResponse, SandboxBackendProtocol
 
+from agent.core.io_atomic import ensure_private_runtime_dir
 from agent.execution.filesystem import LineNumberedFilesystemBackend, WorkspaceCompositeBackend
 from agent.execution.layout import WORKER_SANDBOX_PATH
 from agent.execution.ports import ManagedExecutor, PooledExecutionMixin
@@ -33,6 +35,7 @@ from agent.execution.layout import (
     _validate_config,
     _validated_skills_dir,
     ensure_sandbox_state_dirs,
+    sandbox_config_dir,
     sandbox_environment,
 )
 from agent.execution.process import LocalExecuteResponse, _effective_timeout, _run_in_sandbox
@@ -84,7 +87,8 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         self._redaction_hold_hooks = redaction_hold_hooks
 
     def reconfigure(self, config: SandboxConfig, skills: Path | None, environment: dict[str, str]) -> None:
-        self.pool.shutdown("sandbox mode changed")
+        if not self.pool.shutdown("sandbox mode changed"):
+            raise RuntimeError("previous sandbox did not confirm termination")
         self.config = config
         self.skills_dir = skills
         self._env = environment
@@ -122,6 +126,8 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         if not network:
             args.append("--unshare-net")
         if self.config.mode == "full-access":
+            ensure_sandbox_state_dirs(self.config)
+            ensure_private_runtime_dir(sandbox_config_dir(self.config))
             args += _host_root_mirror_args(
                 self.workspace_root,
                 _full_access_created_dirs(self.config, self.workspace_root, self.skills_dir),
@@ -181,6 +187,7 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
         timeout: int | None = None,
         yield_time: float | None = None,
         stdin_mode: str = "none",
+        secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
         if not command or not isinstance(command, str):
             return LocalExecuteResponse(
@@ -201,6 +208,7 @@ class BubblewrapBackend(PooledExecutionMixin, LineNumberedFilesystemBackend, San
                 stdin_mode=stdin_mode,
                 network=network,
                 sandbox_mode=self.config.mode,
+                secret_refs=secret_refs,
                 sandbox_env_provider=self._sandbox_env_provider,
                 redaction_provider=self._redaction_provider,
                 redaction_hold_hooks=self._redaction_hold_hooks,

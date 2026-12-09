@@ -14,7 +14,7 @@ from typing import Literal
 
 from cryptography.fernet import Fernet, InvalidToken
 
-from agent.core.io_atomic import atomic_write_bytes, open_private_dir
+from agent.core.io_atomic import atomic_write_bytes, fsync_dir_fd, open_private_dir, read_private_bytes
 from agent.core.path_rules import valid_env_name
 from agent.redaction import SecretRef
 
@@ -42,6 +42,31 @@ class SecretExistsError(ValueError):
 
 class SecretAccessError(PermissionError):
     """Raised when a managed secret's scope or authorized consumers reject a caller."""
+
+
+class SecretRollbackError(OSError):
+    """Raised when rolling back a failed multi-credential persistent write fails.
+
+    Single-file writes use temp + fsync + os.replace + dir fsync; multi-entry
+    batches are NOT cross-file crash-atomic transactions and rely on best-effort
+    rollback under the store file lock. When rollback itself fails, this error
+    surfaces both the original failure and the unrestored credential names so
+    partial disk state is never silently hidden.
+    """
+
+    def __init__(
+        self,
+        cause: BaseException,
+        rollback_errors: Mapping[str, str],
+    ) -> None:
+        self.cause = cause
+        self.rollback_errors = dict(rollback_errors)
+        self.unrestored_names = tuple(sorted(rollback_errors))
+        details = "; ".join(f"{k}: {v}" for k, v in sorted(rollback_errors.items()))
+        super().__init__(
+            f"Secret batch failed ({cause}) and rollback failed for {', '.join(self.unrestored_names)} ({details}); "
+            "encrypted disk state may be partially updated"
+        )
 
 
 def valid_secret_name(name: object) -> bool:
@@ -193,8 +218,7 @@ class SecretStore:
         if path.is_symlink():
             raise OSError(f"Refusing symlinked secret entry: {path}")
         cipher = fernet or load_or_create_fernet(self.directory)
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
-            token = handle.read()
+        token = read_private_bytes(path)
         try:
             raw = json.loads(cipher.decrypt(token).decode("utf-8"))
         except (InvalidToken, UnicodeError, ValueError):
@@ -208,11 +232,18 @@ class SecretStore:
         consumers = tuple(dict.fromkeys(str(i) for i in craw if i)) if isinstance(craw, list) else ()
         return _SecretRecord(name, value, scope, "persistent", None, consumers, str(raw.get("updated_at") or ""))
 
+    def _encrypt_record(self, rec: _SecretRecord, fernet: Fernet) -> bytes:
+        payload = json.dumps(
+            {"name": rec.name, "scope": rec.scope, "value": rec.value, "consumers": list(rec.consumers), "updated_at": rec.updated_at},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return fernet.encrypt(payload)
+
     def _write_persistent_locked(self, rec: _SecretRecord, fernet: Fernet | None = None) -> None:
         cipher = fernet or load_or_create_fernet(self.directory)
-        payload = json.dumps({"name": rec.name, "scope": rec.scope, "value": rec.value, "consumers": list(rec.consumers), "updated_at": rec.updated_at}, ensure_ascii=False).encode("utf-8")
+        encrypted = self._encrypt_record(rec, cipher)
         target = self._entry_path(rec.name)
-        atomic_write_bytes(target, cipher.encrypt(payload), mode=0o600, dir_mode=0o700)
+        atomic_write_bytes(target, encrypted, mode=0o600, dir_mode=0o700)
         st = os.lstat(target)
         self._persistent_cache[rec.name] = ((st.st_ino, st.st_mtime_ns, st.st_size), rec)
         self._persistent_loaded = True
@@ -327,12 +358,56 @@ class SecretStore:
     def set_secret(
         self, name: str, value: str, *, scope: SecretScope, storage: ManagedStorage = "session",
         session_id: str | None = None, consumers: Iterable[str] = (), overwrite: bool = False,
+        preserve_consumers: bool = False,
     ) -> SecretMetadata:
-        return self.set_secrets_atomic([(name, value, scope, storage, tuple(consumers))], session_id=session_id, overwrite=overwrite)[0]
+        return self.set_secrets_atomic(
+            [(name, value, scope, storage, tuple(consumers))],
+            session_id=session_id,
+            overwrite=overwrite,
+            preserve_consumers=preserve_consumers,
+        )[0]
+
+    def rotate_secret(
+        self,
+        name: str,
+        value: str,
+        *,
+        storage: ManagedStorage | None = None,
+        session_id: str | None = None,
+    ) -> SecretMetadata:
+        """Rotate the value of an existing credential while preserving its scope, storage, and consumers."""
+        v = validate_secret_name(name)
+        if not isinstance(value, str) or value == "":
+            raise ValueError(f"Credential {v} must not be empty")
+        if storage is not None and storage not in MANAGED_STORAGES:
+            raise ValueError(f"Unsupported credential storage {storage!r}")
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            if storage in (None, "session") and session_id:
+                bucket = self._session_entries.get(session_id, {})
+                if (old := bucket.get(v)) is not None:
+                    rec = _SecretRecord(v, value, old.scope, "session", session_id, old.consumers, now)
+                    bucket[v] = rec
+                    if old.value != value:
+                        self._retire_locked(v, old.value)
+                    return rec.metadata()
+                if storage == "session":
+                    raise KeyError(f"Session credential {v!r} does not exist to rotate")
+            if storage in (None, "persistent") and self.entries_dir.is_dir():
+                with self._file_lock():
+                    fernet = load_or_create_fernet(self.directory)
+                    old = self._read_persistent_locked(v, fernet)
+                    if old is not None:
+                        rec = _SecretRecord(v, value, old.scope, "persistent", None, old.consumers, now)
+                        self._write_persistent_locked(rec, fernet)
+                        if old.value != value:
+                            self._retire_locked(v, old.value)
+                        return rec.metadata()
+        raise KeyError(f"Credential {v!r} does not exist to rotate")
 
     def set_secrets_atomic(
         self, entries: Sequence[tuple[str, str, SecretScope, ManagedStorage, Sequence[str]]],
-        *, session_id: str | None = None, overwrite: bool = False,
+        *, session_id: str | None = None, overwrite: bool = False, preserve_consumers: bool = False,
     ) -> list[SecretMetadata]:
         if not entries:
             return []
@@ -366,62 +441,92 @@ class SecretStore:
                     ]
                     if conflicts:
                         raise SecretExistsError(conflicts)
-                prev_sess: dict[str, _SecretRecord | None] = {}
                 prev_pers: dict[str, bytes | None] = {}
-                for name, _, _, storage, _ in normalized:
-                    if storage == "session" and session_id:
-                        prev_sess[name] = self._session_entries.get(session_id, {}).get(name)
-                    elif storage == "persistent":
+                planned_pers: list[tuple[_SecretRecord, bytes, _SecretRecord | None]] = []
+                planned_sess: list[tuple[_SecretRecord, _SecretRecord | None]] = []
+                order: list[str] = []
+
+                # Phase 1: Read prior state and prepare/encrypt every record BEFORE mutating disk or memory.
+                for name, val, scope, storage, cons in normalized:
+                    order.append(name)
+                    if storage == "session":
+                        assert session_id is not None
+                        old = self._session_entries.get(session_id, {}).get(name)
+                        merged = (
+                            tuple(dict.fromkeys([*old.consumers, *cons]))
+                            if (preserve_consumers and old is not None and old.scope == scope)
+                            else cons
+                        )
+                        rec = _SecretRecord(name, val, scope, "session", session_id, merged, now)
+                        planned_sess.append((rec, old))
+                    else:
+                        assert fernet is not None
                         p = self._entry_path(name)
                         if p.is_symlink():
                             raise OSError(f"Refusing symlinked secret entry: {p}")
-                        prev_pers[name] = os.fdopen(os.open(p, os.O_RDONLY | os.O_NOFOLLOW), "rb").read() if p.exists() else None
-                results, w_pers, w_sess = [], [], []
+                        prev_pers[name] = read_private_bytes(p) if p.exists() else None
+                        try:
+                            old = self._read_persistent_locked(name, fernet)
+                        except (OSError, ValueError):
+                            if not overwrite:
+                                raise
+                            old = None
+                        merged = (
+                            tuple(dict.fromkeys([*old.consumers, *cons]))
+                            if (preserve_consumers and old is not None and old.scope == scope)
+                            else cons
+                        )
+                        rec = _SecretRecord(name, val, scope, "persistent", None, merged, now)
+                        encrypted = self._encrypt_record(rec, fernet)
+                        planned_pers.append((rec, encrypted, old))
+
+                # Phase 2: Write all persistent entries first (each single file atomically replaced);
+                # only commit in-memory session entries after all persistent disk writes succeed.
+                w_pers: list[str] = []
+                meta_by_name: dict[str, SecretMetadata] = {}
+                pending_retires: list[tuple[str, str]] = []
                 try:
-                    for name, val, scope, storage, cons in normalized:
-                        if storage == "session":
-                            assert session_id is not None
-                            bucket = self._session_entries.setdefault(session_id, {})
-                            old = bucket.get(name)
-                            merged = tuple(dict.fromkeys([*old.consumers, *cons])) if (old and old.scope == scope) else cons
-                            rec = _SecretRecord(name, val, scope, "session", session_id, merged, now)
-                            bucket[name] = rec
-                            w_sess.append(name)
-                        else:
-                            try:
-                                old = self._read_persistent_locked(name, fernet)
-                            except (OSError, ValueError):
-                                if not overwrite:
-                                    raise
-                                old = None
-                            merged = tuple(dict.fromkeys([*old.consumers, *cons])) if (old and old.scope == scope) else cons
-                            rec = _SecretRecord(name, val, scope, "persistent", None, merged, now)
-                            self._write_persistent_locked(rec, fernet)
-                            w_pers.append(name)
-                        if old is not None and old.value != val:
-                            self._retire_locked(name, old.value)
-                        results.append(rec.metadata())
-                except BaseException:
-                    if session_id and w_sess:
-                        bucket = self._session_entries.get(session_id, {})
-                        for name in w_sess:
-                            if (prior := prev_sess.get(name)) is None:
-                                bucket.pop(name, None)
-                            else:
-                                bucket[name] = prior
-                    for name in w_pers:
+                    for rec, _encrypted, old in planned_pers:
+                        self._write_persistent_locked(rec, fernet)
+                        w_pers.append(rec.name)
+                        if old is not None and old.value != rec.value:
+                            pending_retires.append((rec.name, old.value))
+                        meta_by_name[rec.name] = rec.metadata()
+                    if planned_sess:
+                        assert session_id is not None
+                        bucket = self._session_entries.setdefault(session_id, {})
+                        for rec, old in planned_sess:
+                            bucket[rec.name] = rec
+                            if old is not None and old.value != rec.value:
+                                pending_retires.append((rec.name, old.value))
+                            meta_by_name[rec.name] = rec.metadata()
+                except BaseException as exc:
+                    rollback_errors: dict[str, str] = {}
+                    for name in reversed(w_pers):
                         p, pb = self._entry_path(name), prev_pers.get(name)
+                        self._persistent_cache.pop(name, None)
                         try:
                             if pb is None:
                                 p.unlink(missing_ok=True)
+                                dir_fd = open_private_dir(self.entries_dir, mode=0o700, create=False)
+                                try:
+                                    fsync_dir_fd(dir_fd)
+                                finally:
+                                    os.close(dir_fd)
                             else:
                                 atomic_write_bytes(p, pb, mode=0o600, dir_mode=0o700)
-                                self._persistent_loaded = False
-                            self._persistent_cache.pop(name, None)
-                        except OSError:
-                            pass
+                        except OSError as rb_exc:
+                            rollback_errors[name] = str(rb_exc)
+                    if w_pers:
+                        self._persistent_loaded = False
+                        self._record_entries_mtime_locked()
+                    if rollback_errors:
+                        raise SecretRollbackError(exc, rollback_errors) from exc
                     raise
-                return results
+
+                for r_name, r_val in pending_retires:
+                    self._retire_locked(r_name, r_val)
+                return [meta_by_name[n] for n in order]
             finally:
                 if lock_ctx is not None:
                     lock_ctx.close()
@@ -490,17 +595,48 @@ class SecretStore:
                 return ResolvedSecret(v, env_val, target_scope, "environment")
         return None
 
-    def sandbox_env_for_session(self, session_id: str | None) -> dict[str, str]:
-        merged: dict[str, str] = {}
+    def resolve_sandbox_secrets(
+        self, names: Sequence[str], *, session_id: str | None = None,
+    ) -> dict[str, str]:
+        """Resolve only the explicitly requested sandbox-scoped credentials (least-privilege, fail-closed)."""
+        if not names:
+            return {}
+        requested: list[str] = []
+        seen: set[str] = set()
+        for raw in names:
+            if not isinstance(raw, str):
+                raise SecretAccessError(f"Invalid credential reference name: {raw!r}")
+            try:
+                name = validate_secret_name(raw)
+            except ValueError as exc:
+                raise SecretAccessError(str(exc)) from exc
+            if name not in seen:
+                seen.add(name)
+                requested.append(name)
+        resolved: dict[str, str] = {}
         with self._lock:
-            sess = self._session_entries.get(session_id, {}) if session_id else {}
-            pers = self._refresh_persistent_cache_locked(strict=True)
-            for name, rec in [*sorted(sess.items()), *((n, r) for n, r in sorted(pers.items()) if n not in sess)]:
-                try:
-                    merged[name] = self._resolve_record_locked(rec, target_scope="sandbox", consumer="sandbox", allow_session=True).value
-                except SecretAccessError:
-                    continue
-        return merged
+            sess_bucket = self._session_entries.get(session_id, {}) if session_id else {}
+            need_disk = [n for n in requested if n not in sess_bucket]
+            disk_records: dict[str, _SecretRecord | None] = {}
+            if need_disk and self.entries_dir.is_dir():
+                with self._file_lock():
+                    fernet = load_or_create_fernet(self.directory)
+                    for name in need_disk:
+                        try:
+                            disk_records[name] = self._read_persistent_locked(name, fernet)
+                        except (OSError, ValueError) as exc:
+                            raise SecretAccessError(
+                                f"Sandbox credential {name!r} could not be verified from encrypted store: {exc}"
+                            ) from exc
+            for name in requested:
+                rec = sess_bucket.get(name) if name in sess_bucket else disk_records.get(name)
+                if rec is None:
+                    raise SecretAccessError(
+                        f"Sandbox credential {name!r} is not available in this session or encrypted store"
+                    )
+                sec = self._resolve_record_locked(rec, target_scope="sandbox", consumer="sandbox", allow_session=True)
+                resolved[name] = sec.value
+        return resolved
 
     def delete_secret(self, name: str, *, storage: ManagedStorage | None = None, session_id: str | None = None) -> bool:
         v, removed = validate_secret_name(name), False
@@ -524,6 +660,12 @@ class SecretStore:
                         if retired_val:
                             self._retire_locked(v, retired_val)
                         path.unlink(missing_ok=True)
+                        dir_fd = open_private_dir(self.entries_dir, mode=0o700, create=False)
+                        try:
+                            fsync_dir_fd(dir_fd)
+                        finally:
+                            os.close(dir_fd)
+                        self._record_entries_mtime_locked()
                         removed = True
                     elif cached is not None:
                         self._retire_locked(v, cached[1].value)

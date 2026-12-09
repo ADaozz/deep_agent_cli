@@ -35,7 +35,7 @@ from agent.mcp.contracts import ServerStatus
 from agent.mcp.manager import MCPManager
 from agent.redaction import SecretRef
 from agent.runtime.runner import AgentRunner
-from agent.secrets import SecretStore
+from agent.secrets import SecretAccessError, SecretStore
 from tests.conftest import scripted_model
 
 
@@ -61,7 +61,7 @@ def test_concurrent_cross_session_sandbox_launches_cannot_both_pass_isolation(tm
     store = SecretStore(tmp_path / "cfg", environ={})
     store.set_secret("RACE_TOKEN", "race_secret_val_12345", scope="sandbox", storage="session", session_id="sess-a")
     backend.set_secret_provider(
-        store.sandbox_env_for_session,
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
         lambda: store.redaction_refs(),
         (store.acquire_redaction_hold, store.release_redaction_hold),
     )
@@ -84,7 +84,8 @@ def test_concurrent_cross_session_sandbox_launches_cannot_both_pass_isolation(tm
             r_tok = set_root_session_id(session_id)
             try:
                 barrier.wait(timeout=5)
-                return backend.execute("sleep 0.6; echo DONE", timeout=10)
+                refs = ["RACE_TOKEN"] if session_id == "sess-a" else None
+                return backend.execute("sleep 0.6; echo DONE", timeout=10, secret_refs=refs)
             finally:
                 reset_root_session_id(r_tok)
                 reset_execution_thread_id(t_tok)
@@ -113,12 +114,15 @@ def test_surviving_background_subprocess_blocks_cross_session_sharing_both_direc
     backend1 = _require_bwrap(tmp_path / "d1")
     store1 = SecretStore(tmp_path / "cfg1", environ={})
     store1.set_secret("BG_SECRET", "bg_orphan_secret_999", scope="sandbox", storage="session", session_id="sess-a")
-    backend1.set_secret_provider(store1.sandbox_env_for_session, lambda: store1.redaction_refs())
+    backend1.set_secret_provider(
+        lambda sid, refs: store1.resolve_sandbox_secrets(refs, session_id=sid),
+        lambda: store1.redaction_refs(),
+    )
     try:
         ta = set_execution_thread_id("sess-a")
         ra = set_root_session_id("sess-a")
         try:
-            launched = backend1.execute("nohup sleep 20 >/dev/null 2>&1 &", timeout=10)
+            launched = backend1.execute("nohup sleep 20 >/dev/null 2>&1 &", timeout=10, secret_refs=["BG_SECRET"])
             assert launched.exit_code == 0
             assert not launched.running
             # Confirm ExecutionRegistry reports zero active sessions for sess-a!
@@ -144,7 +148,10 @@ def test_surviving_background_subprocess_blocks_cross_session_sharing_both_direc
     backend2 = _require_bwrap(tmp_path / "d2")
     store2 = SecretStore(tmp_path / "cfg2", environ={})
     store2.set_secret("BG_SECRET_2", "bg_orphan_secret_888", scope="sandbox", storage="session", session_id="sess-a")
-    backend2.set_secret_provider(store2.sandbox_env_for_session, lambda: store2.redaction_refs())
+    backend2.set_secret_provider(
+        lambda sid, refs: store2.resolve_sandbox_secrets(refs, session_id=sid),
+        lambda: store2.redaction_refs(),
+    )
     try:
         tb = set_execution_thread_id("sess-b")
         rb = set_root_session_id("sess-b")
@@ -158,7 +165,7 @@ def test_surviving_background_subprocess_blocks_cross_session_sharing_both_direc
         ta = set_execution_thread_id("sess-a")
         ra = set_root_session_id("sess-a")
         try:
-            blocked = backend2.execute("echo secret-must-not-inject", timeout=10)
+            blocked = backend2.execute("echo secret-must-not-inject", timeout=10, secret_refs=["BG_SECRET_2"])
             assert blocked.exit_code != 0
             assert "surviving background" in blocked.output and "/proc boundary" in blocked.output
         finally:
@@ -173,12 +180,15 @@ def test_surviving_background_subprocess_blocks_cross_session_sharing_both_direc
     backend3 = _require_bwrap(tmp_path / "d3")
     store3 = SecretStore(tmp_path / "cfg3", environ={})
     store3.set_secret("FC_SECRET", "fc_secret_777", scope="sandbox", storage="session", session_id="sess-a")
-    backend3.set_secret_provider(store3.sandbox_env_for_session, lambda: store3.redaction_refs())
+    backend3.set_secret_provider(
+        lambda sid, refs: store3.resolve_sandbox_secrets(refs, session_id=sid),
+        lambda: store3.redaction_refs(),
+    )
     try:
         ta = set_execution_thread_id("sess-a")
         ra = set_root_session_id("sess-a")
         try:
-            assert backend3.execute("nohup sleep 20 >/dev/null 2>&1 &", timeout=10).exit_code == 0
+            assert backend3.execute("nohup sleep 20 >/dev/null 2>&1 &", timeout=10, secret_refs=["FC_SECRET"]).exit_code == 0
         finally:
             reset_root_session_id(ra)
             reset_execution_thread_id(ta)
@@ -300,7 +310,7 @@ def test_execution_redaction_survives_store_corruption_and_avoids_per_chunk_decr
     secret_val = "pers_pinned_secret_value_554433"
     store.set_secret("PINNED_KEY", secret_val, scope="sandbox", storage="persistent")
     backend.set_secret_provider(
-        store.sandbox_env_for_session,
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
         lambda: store.redaction_refs(session_id="sess-pin"),
         (store.acquire_redaction_hold, store.release_redaction_hold),
     )
@@ -345,6 +355,7 @@ def test_execution_redaction_survives_store_corruption_and_avoids_per_chunk_decr
             stdin_mode="pipe",
             yield_time=0.2,
             timeout=15,
+            secret_refs=["PINNED_KEY"],
         )
         assert bg.running and bg.execution_id
 
@@ -382,7 +393,7 @@ def test_sandbox_injection_fail_closed_while_redaction_keeps_last_known(tmp_path
 
     # Warm fail-open cache used by redaction.
     assert any(r.value == secret_val for r in store.redaction_refs())
-    assert store.sandbox_env_for_session("sess-inject")["INJECT_KEY"] == secret_val
+    assert store.resolve_sandbox_secrets(["INJECT_KEY"], session_id="sess-inject") == {"INJECT_KEY": secret_val}
 
     # Corrupt on-disk entry (auth/value no longer verifiable).
     entry = tmp_path / "cfg" / "secrets" / "entries" / "INJECT_KEY.enc"
@@ -390,12 +401,13 @@ def test_sandbox_injection_fail_closed_while_redaction_keeps_last_known(tmp_path
 
     # Redaction still masks via last-known cache.
     assert any(r.value == secret_val for r in store.redaction_refs())
-    # New-process injection must NOT reuse the expired cache.
-    assert store.sandbox_env_for_session("sess-inject") == {}
+    # New-process injection must NOT reuse the expired cache (fail-closed).
+    with pytest.raises(SecretAccessError):
+        store.resolve_sandbox_secrets(["INJECT_KEY"], session_id="sess-inject")
 
     backend = _require_bwrap(tmp_path / "inj")
     backend.set_secret_provider(
-        store.sandbox_env_for_session,
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
         lambda: store.redaction_refs(session_id="sess-inject"),
         (store.acquire_redaction_hold, store.release_redaction_hold),
     )
@@ -405,9 +417,10 @@ def test_sandbox_injection_fail_closed_while_redaction_keeps_last_known(tmp_path
         result = backend.execute(
             'python3 -c "import os; print(os.environ.get(\'INJECT_KEY\', \'MISSING\'))"',
             timeout=10,
+            secret_refs=["INJECT_KEY"],
         )
-        assert result.exit_code == 0
-        assert "MISSING" in result.output
+        assert result.exit_code != 0
+        assert "could not be verified" in result.output.lower()
         assert secret_val not in result.output
     finally:
         reset_root_session_id(r_tok)
@@ -422,7 +435,7 @@ def test_retired_redaction_hold_waits_for_orphan_idle_or_sandbox_stop(tmp_path: 
     secret_val = "orphan_hold_secret_778899"
     store.set_secret("ORPHAN_HOLD", secret_val, scope="sandbox", storage="persistent")
     backend.set_secret_provider(
-        store.sandbox_env_for_session,
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
         lambda: store.redaction_refs(),
         (store.acquire_redaction_hold, store.release_redaction_hold),
     )
@@ -430,7 +443,7 @@ def test_retired_redaction_hold_waits_for_orphan_idle_or_sandbox_stop(tmp_path: 
     t_tok = set_execution_thread_id("sess-orphan-hold")
     r_tok = set_root_session_id("sess-orphan-hold")
     try:
-        launched = backend.execute("nohup sleep 30 >/dev/null 2>&1 &", timeout=10)
+        launched = backend.execute("nohup sleep 30 >/dev/null 2>&1 &", timeout=10, secret_refs=["ORPHAN_HOLD"])
         assert launched.exit_code == 0
         assert not launched.running
         assert backend.list_active_executions("sess-orphan-hold") == []
@@ -469,7 +482,7 @@ def test_sandbox_lost_does_not_release_redaction_holds_until_destroy_confirmed(
     secret_val = "lost_hold_secret_445566"
     store.set_secret("LOST_HOLD", secret_val, scope="sandbox", storage="persistent")
     backend.set_secret_provider(
-        store.sandbox_env_for_session,
+        lambda sid, refs: store.resolve_sandbox_secrets(refs, session_id=sid),
         lambda: store.redaction_refs(),
         (store.acquire_redaction_hold, store.release_redaction_hold),
     )
@@ -477,7 +490,7 @@ def test_sandbox_lost_does_not_release_redaction_holds_until_destroy_confirmed(
     t_tok = set_execution_thread_id("sess-lost-hold")
     r_tok = set_root_session_id("sess-lost-hold")
     try:
-        launched = backend.execute("nohup sleep 30 >/dev/null 2>&1 &", timeout=10)
+        launched = backend.execute("nohup sleep 30 >/dev/null 2>&1 &", timeout=10, secret_refs=["LOST_HOLD"])
         assert launched.exit_code == 0
         store.set_secret(
             "LOST_HOLD", "rotated_lost_hold_002", scope="sandbox", storage="persistent", overwrite=True,

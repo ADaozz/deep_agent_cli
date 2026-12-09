@@ -18,6 +18,7 @@ from langgraph.types import Command
 
 from agent.bootstrap.config import Settings
 from agent.bootstrap.factory import AgentSpec, PreparedAgent, build_agent
+from agent.core.io_atomic import private_runtime_dir
 from agent.execution.backend import BackendSelection, sandbox_pool_of
 from agent.execution.environment import (
     EnvironmentCache,
@@ -253,8 +254,10 @@ class AgentRunner:
         protected_local: list[Path] = [*(self._sandbox_config.protected_files if self._sandbox_config else ())]
         if self._sandbox_config is not None and self._sandbox_config.protected_config_dir is not None:
             protected_local.append(self._sandbox_config.protected_config_dir)
+            protected_local.append(private_runtime_dir(self._sandbox_config.protected_config_dir))
         if secrets_dir is not None:
             protected_local.append(secrets_dir)
+        protected_local.append(private_runtime_dir(secrets_dir))
         self.ssh = SSHManager(config_dir=secrets_dir, secret_store=self.secret_store, local_workspace=local_ws, protected_local_paths=protected_local)
         self._bind_backend_secrets()
         self._checkpointer, self._chat_model = self.prepared.checkpointer, initial_model
@@ -546,18 +549,26 @@ class AgentRunner:
 
     def _bind_backend_secrets(self) -> None:
         if callable(bind := getattr(self.prepared.backend, "set_secret_provider", None)):
-            bind(self.secret_store.sandbox_env_for_session, self.summary_secrets, (self.secret_store.acquire_redaction_hold, self.secret_store.release_redaction_hold))
+            bind(
+                lambda sid, refs: self.secret_store.resolve_sandbox_secrets(refs, session_id=sid),
+                self.summary_secrets,
+                (self.secret_store.acquire_redaction_hold, self.secret_store.release_redaction_hold),
+            )
 
     @property
     def sandbox_pool(self) -> SandboxPool | None:
         return self.executions.pool
 
-    def _end_sandbox_session(self, reason: str) -> None:
+    def _end_sandbox_session(self, reason: str) -> bool:
+        confirmed = True
         pool = self.executions.pool
         if pool is not None:
-            pool.shutdown(reason)
+            if not pool.shutdown(reason):
+                confirmed = False
         if self._local_backend_selection is not None and (lp := sandbox_pool_of(self._local_backend_selection.backend)) is not None and lp is not pool:
-            lp.shutdown(reason)
+            if not lp.shutdown(reason):
+                confirmed = False
+        return confirmed
 
     def _close_mcp(self) -> None:
         if (m := getattr(self, "mcp", None)) is not None:
@@ -697,11 +708,13 @@ class AgentRunner:
         self.tasks.drop(wait=MODEL_STREAM_CLOSE_SECONDS)
         if drained := self._operation_lock.acquire(timeout=CLOSE_DRAIN_SECONDS):
             self._operation_lock.release()
-        self._end_sandbox_session("agent session closed")
+        sandbox_closed = self._end_sandbox_session("agent session closed")
         if not drained:
             raise RuntimeError("Runner close timed out with a run still active; the session lease is kept until the run drains and close is retried")
         if not self.control.wait_model_streams_closed(MODEL_STREAM_CLOSE_SECONDS):
             raise RuntimeError("Runner close could not confirm the model request stopped; the session lease is kept until it closes and close is retried")
+        if not sandbox_closed:
+            raise RuntimeError("Runner close could not confirm sandbox termination; the session lease is kept until sandbox cleanup succeeds and close is retried")
         if (mgr := self.tasks._manager()) is not None:
             mgr.reap_closed()
         self._close_mcp()

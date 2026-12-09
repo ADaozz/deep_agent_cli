@@ -181,8 +181,11 @@ def test_sandbox_env_batch_reuses_single_secret_resolution_priority_and_auth(
         session_id="sid", overwrite=True,
     )
 
-    env = store.sandbox_env_for_session("sid")
-    assert env == {"PERSIST": "session"}
+    assert store.resolve_sandbox_secrets([], session_id="sid") == {}
+    assert store.resolve_sandbox_secrets(["PERSIST"], session_id="sid") == {"PERSIST": "session"}
+    for denied in ("HOST_ONLY", "SHADOW", "ENV_ONLY"):
+        with pytest.raises(SecretAccessError):
+            store.resolve_sandbox_secrets([denied], session_id="sid")
     for name in ("PERSIST", "HOST_ONLY", "SHADOW", "ENV_ONLY"):
         try:
             resolved = store.resolve_secret(
@@ -190,7 +193,10 @@ def test_sandbox_env_batch_reuses_single_secret_resolution_priority_and_auth(
             )
         except SecretAccessError:
             resolved = None
-        assert env.get(name) == (resolved.value if resolved is not None else None)
+        if name == "PERSIST":
+            assert resolved is not None and resolved.value == "session"
+        else:
+            assert resolved is None
 
 
 def test_secret_store_overwrite_guard_atomic_rollback_and_retired_redaction(

@@ -6,8 +6,8 @@
 
 | 上下文 | 状态与规则 | 适配与协调 |
 |---|---|---|
-| `core` | 纯标准库基元（原子写盘、路径规则、编辑操作、错误分类、HTTP 环境、进程采样、仓库搜索）与精确脱敏（`agent/redaction.py`） | 零第三方依赖，不依赖上层任何 `agent.*` 领域或适配器 |
-| `secrets` | 凭据命名、作用域、存储元数据与消费者授权规则 | 会话内存与 Fernet 持久化加密存储 |
+| `core` | 纯标准库基元（原子写盘、私有运行时目录与 `O_NOFOLLOW` 守卫、路径规则、编辑操作、错误分类、HTTP 环境、进程采样、仓库搜索）与精确脱敏（`agent/redaction.py`） | 零第三方依赖，不依赖上层任何 `agent.*` 领域或适配器 |
+| `secrets` | 凭据命名、作用域、显式轮换与覆盖授权隔离、按需解析（`resolve_sandbox_secrets`）与消费者授权规则 | 会话内存与 Fernet 持久化加密存储（含 `SecretRollbackError` 显式回滚故障传播） |
 | `models` | 模型能力、推理参数、模型目录查找 | 协议客户端、流生命周期、消息解析和 HTTP 环境 |
 | `sessions` | 会话元数据、存储契约、图片引用、恢复规则、快照结果 | SQLite 存储、租约、附件文件存储、只读快照读取（`reader.py`） |
 | `runtime` | 运行契约、当前和待生效配置、审批规则 | Runner 用例入口、配置协调与类型化端口（`reconciler.py`）、图执行、取消与队列、事件和计时 |
@@ -72,4 +72,4 @@ CLI 的功能入口位于对应控制器，例如 `app.model_selection.select_mo
 
 完整验证包含本地 HTTP 模拟服务、真实 Bubblewrap、PTY 和浏览器场景。运行这些测试需要对应系统权限及运行时；跳过与失败必须分别记录。构建还需验证 sdist/wheel 中包含新模块、配置模板和独立 Worker，并从安装环境而非源码工作区检查导入及入口。
 
-最新架构重构与性能验收记录见 [架构重构与性能优化验收报告（2026-12-06）](reports/architecture-perf-overhaul-2026-12-06.md)；早期领域拆分记录见 [领域重构验证记录](reports/domain-refactor-validation.md)。
+最新 0.4.0 发布前安全审计、缺陷修复与系统级验收记录见 [0.4.0 发布加固与安全审计报告](reports/release-hardening-0.4.0.md)；架构重构与性能验收记录见 [架构重构与性能优化验收报告（2026-12-06）](reports/architecture-perf-overhaul-2026-12-06.md)；早期领域拆分记录见 [领域重构验证记录](reports/domain-refactor-validation.md)。

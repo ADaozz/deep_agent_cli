@@ -10,7 +10,7 @@ from agent.cli.interactions import InteractionController
 from agent.cli.lifecycle import TaskStop
 from agent.cli.modal_host import ModalResult
 from agent.secrets.store import ManagedStorage, SecretAccessError
-from agent.ssh.askpass import KnownHostStatus
+from agent.ssh.askpass import AskPassPromptKind, KnownHostStatus
 from agent.ssh.config import SSHConfigError, SSHHostProfile, validate_alias, validate_scope
 from agent.ssh.transport import SSHAuthRequiredError, SSHDisconnectedError, SSHError
 
@@ -307,8 +307,10 @@ def _trigger_git_refresh(app: Any) -> None:
 
 
 def _spawn_connect(
-    app: Any, profile: SSHHostProfile, *, secret: str | None = None, save_storage: ManagedStorage | None = None,
-    verified_fingerprint: str = "", skip_host_check: bool = False, is_reconnect: bool = False,
+    app: Any, profile: SSHHostProfile, *, secret: str | None = None, secret_kind: AskPassPromptKind | None = None,
+    secret_key_path: str = "", expected_prompt: str = "",
+    save_storage: ManagedStorage | None = None, verified_fingerprint: str = "",
+    skip_host_check: bool = False, is_reconnect: bool = False,
 ) -> None:
     async def _run() -> None:
         app.set_status(f"Connecting to SSH {profile.alias} ({profile.display_target()})…", transient=False)
@@ -344,22 +346,52 @@ def _spawn_connect(
             fp = status.fingerprint
         try:
             if is_reconnect:
-                backend = await app._run_blocking(app.runner.ssh.prepare_reconnect, session_id=app.runner.thread_id, secret=secret, save_storage=save_storage)
+                backend = await app._run_blocking(
+                    app.runner.ssh.prepare_reconnect,
+                    session_id=app.runner.thread_id, secret=secret, secret_kind=secret_kind,
+                    secret_key_path=secret_key_path, expected_prompt=expected_prompt, save_storage=save_storage,
+                )
             else:
-                backend = await app._run_blocking(app.runner.ssh.prepare_connection, profile, session_id=app.runner.thread_id, secret=secret, save_storage=save_storage, verified_fingerprint=fp)
+                backend = await app._run_blocking(
+                    app.runner.ssh.prepare_connection,
+                    profile, session_id=app.runner.thread_id, secret=secret, secret_kind=secret_kind,
+                    secret_key_path=secret_key_path, expected_prompt=expected_prompt,
+                    save_storage=save_storage, verified_fingerprint=fp,
+                )
         except (SSHAuthRequiredError, SecretAccessError) as exc:
-            reason = (
-                f"Saved credential was rejected ({exc}). Enter password or key passphrase." if isinstance(exc, SecretAccessError)
-                else (f"Authentication failed for {profile.display_target()}. Enter password or key passphrase again (Esc to cancel)." if secret is not None
-                      else f"Authentication required for {profile.display_target()}. Enter password or key passphrase.")
+            prompt_kind: AskPassPromptKind | None = (
+                exc.auth_kind if isinstance(exc, SSHAuthRequiredError) and exc.auth_kind != "host_confirm" else None
             )
+            req_key_path = exc.key_path if isinstance(exc, SSHAuthRequiredError) else ""
+            req_prompt = exc.prompt if isinstance(exc, SSHAuthRequiredError) else ""
+            if isinstance(exc, SecretAccessError):
+                reason = f"Saved credential was rejected ({exc}). Enter password or key passphrase to re-authorize."
+                prompt_kind = None
+            elif prompt_kind == "passphrase":
+                key_note = f" ({req_key_path})" if req_key_path else ""
+                reason = f"Enter private key passphrase{key_note} for {profile.display_target()}."
+            elif prompt_kind == "keyboard_interactive":
+                prompt_text = f": {req_prompt}" if req_prompt else ""
+                reason = f"Keyboard-interactive challenge for {profile.display_target()}{prompt_text} (one-time, not saved)."
+            elif prompt_kind == "unknown" and req_prompt:
+                reason = f"SSH authentication prompt for {profile.display_target()}: {req_prompt} (one-time, not saved)."
+            elif secret is not None:
+                reason = f"Authentication failed for {profile.display_target()}. Enter password or key passphrase again (Esc to cancel)."
+            else:
+                reason = f"Authentication required for {profile.display_target()}. Enter password or key passphrase."
 
             def _on_secret(ctrl: InteractionController, res: ModalResult[Any]) -> None:
                 sub = ctrl.secret_submissions().get("secret") if res.submitted else None
                 if sub is None or not sub.value:
                     app.set_status("SSH authentication cancelled" if res.submitted else "SSH action cancelled")
                     return
-                _spawn_connect(app, profile, secret=sub.value, save_storage=sub.storage, verified_fingerprint=fp, skip_host_check=True, is_reconnect=is_reconnect)
+                eff_storage = sub.storage if prompt_kind in {"password", "passphrase"} else None
+                eff_kind = prompt_kind if (prompt_kind != "unknown" or req_prompt) else None
+                _spawn_connect(
+                    app, profile, secret=sub.value, secret_kind=eff_kind,
+                    secret_key_path=req_key_path, expected_prompt=req_prompt, save_storage=eff_storage,
+                    verified_fingerprint=fp, skip_host_check=True, is_reconnect=is_reconnect,
+                )
 
             app.dialogs.show_secret(
                 f"SSH authentication ({profile.alias})",
