@@ -32,7 +32,8 @@ from agent.runtime.permissions import (
     permission_available,
 )
 from agent.secrets.store import SecretAccessError, SecretStore
-from agent.ssh.askpass import AskPassSession, KnownHostStatus, check_known_host, trust_known_host
+from agent.ssh.askpass import AskPassSession
+from agent.ssh.known_hosts import KnownHostStatus, check_known_host, trust_known_host
 from agent.ssh.backend import RemoteTelemetrySnapshot, SSHExecutionBackend
 from agent.ssh.config import (
     SSHConfigError,
@@ -233,11 +234,11 @@ def test_known_hosts_tofu_and_changed_key_hard_reject(tmp_path: Path, monkeypatc
     key_line_2 = "example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKeyTwo"
 
     monkeypatch.setattr(
-        "agent.ssh.askpass._scan_host_keys",
+        "agent.ssh.known_hosts._scan_host_keys",
         lambda host, port, timeout=6.0: [("SHA256:fp1", "ssh-ed25519", key_line_1)],
     )
     monkeypatch.setattr(
-        "agent.ssh.askpass._lookup_known_hosts",
+        "agent.ssh.known_hosts._lookup_known_hosts",
         lambda host, port, path: (
             [("SHA256:fp1", "ssh-ed25519", key_line_1)]
             if path.is_file() and key_line_1 in path.read_text(encoding="utf-8")
@@ -257,7 +258,7 @@ def test_known_hosts_tofu_and_changed_key_hard_reject(tmp_path: Path, monkeypatc
 
     # Now simulate remote host presenting a different key -> MUST hard-reject as changed!
     monkeypatch.setattr(
-        "agent.ssh.askpass._scan_host_keys",
+        "agent.ssh.known_hosts._scan_host_keys",
         lambda host, port, timeout=6.0: [("SHA256:fp-mitm", "ssh-ed25519", key_line_2)],
     )
     changed = check_known_host("example.com", 22, known_hosts=kh)

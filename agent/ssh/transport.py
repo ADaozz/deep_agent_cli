@@ -23,10 +23,10 @@ from agent.ssh.askpass import (
     AskPassPromptInfo,
     AskPassPromptKind,
     AskPassSession,
-    SSHResolvedConfig,
     classify_askpass_prompt,
 )
 from agent.ssh.config import SSHHostProfile
+from agent.ssh.known_hosts import SSHResolvedConfig
 
 _MAX_CONTROL_SOCK_BYTES = 88
 

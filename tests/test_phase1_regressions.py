@@ -33,7 +33,8 @@ from agent.secrets.store import SecretStore
 from agent.sessions.locks import InProcessSessionLockManager
 from agent.sessions.reader import _slice_tail_preserving_turns
 from agent.sessions.store import SessionStore
-from agent.ssh.askpass import AskPassSession, _key_fingerprints
+from agent.ssh.askpass import AskPassSession
+from agent.ssh.known_hosts import _key_fingerprints
 from agent.ssh.backend import SSHExecutionBackend
 from agent.ssh.config import SSHHostProfile
 

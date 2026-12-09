@@ -15,14 +15,7 @@ from agent.ssh.askpass import (
     AskPassPromptInfo,
     AskPassPromptKind,
     AskPassSession,
-    KnownHostStatus,
-    SSHResolvedConfig,
-    _lookup_known_hosts_entries,
-    _partition_known_hosts_entries,
-    check_known_host,
     classify_askpass_prompt,
-    resolve_ssh_effective_config,
-    trust_known_host,
 )
 from agent.ssh.backend import SSHExecutionBackend
 from agent.ssh.config import (
@@ -33,6 +26,15 @@ from agent.ssh.config import (
     normalize_identity_path,
     parse_ssh_spec,
     valid_alias,
+)
+from agent.ssh.known_hosts import (
+    KnownHostStatus,
+    SSHResolvedConfig,
+    _lookup_known_hosts_entries,
+    _partition_known_hosts_entries,
+    check_known_host,
+    resolve_ssh_effective_config,
+    trust_known_host,
 )
 from agent.ssh.transport import SSHAuthRequiredError, SSHConnection, SSHDisconnectedError, SSHError
 

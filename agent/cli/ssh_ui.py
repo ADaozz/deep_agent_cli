@@ -10,7 +10,8 @@ from agent.cli.interactions import InteractionController
 from agent.cli.lifecycle import TaskStop
 from agent.cli.modal_host import ModalResult
 from agent.secrets.store import ManagedStorage, SecretAccessError
-from agent.ssh.askpass import AskPassPromptKind, KnownHostStatus
+from agent.ssh.askpass import AskPassPromptKind
+from agent.ssh.known_hosts import KnownHostStatus
 from agent.ssh.config import SSHConfigError, SSHHostProfile, validate_alias, validate_scope
 from agent.ssh.transport import SSHAuthRequiredError, SSHDisconnectedError, SSHError
 

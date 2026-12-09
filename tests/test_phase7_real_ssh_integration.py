@@ -15,8 +15,9 @@ import time
 import pytest
 
 from agent.secrets.store import SecretAccessError, SecretStore
-from agent.ssh.askpass import AskPassSession, _key_fingerprints
+from agent.ssh.askpass import AskPassSession
 from agent.ssh.config import SSHHostProfile
+from agent.ssh.known_hosts import _key_fingerprints
 from agent.ssh.manager import SSHManager
 from agent.ssh.transport import SSHAuthRequiredError, SSHConnection, SSHDisconnectedError, SSHError
 from tests.test_ssh_real_sshd_integration import (

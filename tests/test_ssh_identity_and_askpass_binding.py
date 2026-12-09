@@ -12,14 +12,9 @@ import time
 import pytest
 
 from agent.secrets.store import SecretAccessError, SecretStore
-from agent.ssh.askpass import (
-    AskPassSession,
-    _key_fingerprints,
-    check_known_host,
-    classify_askpass_prompt,
-    resolve_ssh_effective_config,
-)
+from agent.ssh.askpass import AskPassSession, classify_askpass_prompt
 from agent.ssh.config import SSHHostProfile
+from agent.ssh.known_hosts import _key_fingerprints, check_known_host, resolve_ssh_effective_config
 from agent.ssh.manager import SSHManager
 from agent.ssh.transport import SSHAuthRequiredError, SSHConnection, SSHDisconnectedError, SSHError
 from tests.test_ssh_real_sshd_integration import EphemeralSSHD, start_ephemeral_sshd
@@ -169,7 +164,7 @@ def test_saved_passphrase_never_sent_to_password_or_other_key_or_kbdint_or_unkno
             lambda p, **kw: orig_cls(p, ssh_bin=str(fake_ssh), connect_timeout=5.0, **kw),
         )
         # Skip live ssh-keyscan in check_known_host since port 22222 is fake.
-        monkeypatch.setattr("agent.ssh.askpass._scan_host_keys", lambda *a, **k: [])
+        monkeypatch.setattr("agent.ssh.known_hosts._scan_host_keys", lambda *a, **k: [])
         exc_caught: Exception | None = None
         try:
             manager.prepare_connection(saved, session_id="s1", verified_fingerprint=host_fp)
