@@ -121,6 +121,8 @@ class EnvironmentSnapshot:
 class EnvironmentCache:
     """Per-thread snapshots; permission edits update without re-probing."""
 
+    _MAX_ENTRIES = 64
+
     snapshot: EnvironmentSnapshot | None = None
     _entries: dict[str, tuple[EnvironmentFingerprint, EnvironmentSnapshot]] = field(default_factory=dict)
 
@@ -131,6 +133,7 @@ class EnvironmentCache:
         fp = environment_fingerprint(config)
         if (cached := self._entries.get(thread_id)) is not None and cached[0] == fp:
             updated = with_permission(cached[1], permission)
+            self._entries.pop(thread_id, None)
             self._entries[thread_id] = (fp, updated)
             if activate:
                 self.snapshot = updated
@@ -141,7 +144,10 @@ class EnvironmentCache:
             LOG.warning("sandbox environment probe failed", exc_info=True)
             output = None
         snap = collect_environment(config, permission, probe_output=output, runtime=runtime)
+        self._entries.pop(thread_id, None)
         self._entries[thread_id] = (fp, snap)
+        while len(self._entries) > self._MAX_ENTRIES:
+            self._entries.pop(next(iter(self._entries)))
         if activate:
             self.snapshot = snap
         return snap
