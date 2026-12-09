@@ -12,6 +12,7 @@ import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -27,9 +28,22 @@ from agent.core.io_atomic import ensure_private_runtime_dir, make_private_runtim
 from agent.ssh.config import SSHHostProfile
 
 KnownHostState = Literal["trusted", "unknown", "changed", "error"]
+AskPassPromptKind = Literal["password", "passphrase", "keyboard_interactive", "host_confirm", "unknown"]
 _DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 _KEY_PREFERENCE = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
 _MAX_ASKPASS_SOCK_BYTES = 100
+
+_PASSPHRASE_KEY_SINGLE_RE = re.compile(r"(?i)enter passphrase for key\s+'([^']+)'")
+_PASSPHRASE_KEY_DOUBLE_RE = re.compile(r'(?i)enter passphrase for key\s+"([^"]+)"')
+_PASSPHRASE_GENERIC_RE = re.compile(r"(?i)\benter passphrase for\b")
+_KBDINT_PREFIX_RE = re.compile(r"^\([^()\n]+@[^()\n]+\)\s+")
+_KBDINT_TOKENS_RE = re.compile(
+    r"(?i)(verification\s+code|one[- ]time|\botp\b|passcode|token\s+code|"
+    r"authenticator|security\s+key|enter\s+pin|\b2fa\b|\bmfa\b|\bduo\b|"
+    r"challenge|keyboard[- ]interactive)"
+)
+_PASSWORD_USER_HOST_RE = re.compile(r"(?i)^[^\s:()]+@[^\s:()]+'s password:\s*$")
+_PASSWORD_PLAIN_RE = re.compile(r"(?i)^password(?:\s+for\s+[^\n:]+)?:\s*$")
 
 _ASKPASS_HELPER_TEMPLATE = """#!/bin/sh
 exec {python_quoted} -I -c '
@@ -55,6 +69,89 @@ finally: client.close()
 
 
 @dataclass(frozen=True)
+class AskPassPromptInfo:
+    kind: AskPassPromptKind
+    raw_prompt: str
+    key_path: str = ""
+
+
+def classify_askpass_prompt(prompt: str) -> AskPassPromptInfo:
+    """Strictly classify OpenSSH SSH_ASKPASS prompts before deciding credential eligibility."""
+    text = (prompt or "").strip()
+    if not text:
+        return AskPassPromptInfo("unknown", text)
+    low = text.lower()
+    if any(tok in low for tok in (
+        "are you sure you want to continue connecting",
+        "authenticity of host",
+        "(yes/no",
+        "please type 'yes', 'no'",
+    )):
+        return AskPassPromptInfo("host_confirm", text)
+    if (m := _PASSPHRASE_KEY_SINGLE_RE.search(text)) is not None:
+        return AskPassPromptInfo("passphrase", text, key_path=m.group(1).strip())
+    if (m := _PASSPHRASE_KEY_DOUBLE_RE.search(text)) is not None:
+        return AskPassPromptInfo("passphrase", text, key_path=m.group(1).strip())
+    if _PASSPHRASE_GENERIC_RE.search(text):
+        return AskPassPromptInfo("passphrase", text)
+    if _KBDINT_PREFIX_RE.match(text) or _KBDINT_TOKENS_RE.search(text):
+        return AskPassPromptInfo("keyboard_interactive", text)
+    if _PASSWORD_USER_HOST_RE.match(text) or _PASSWORD_PLAIN_RE.match(text):
+        return AskPassPromptInfo("password", text)
+    return AskPassPromptInfo("unknown", text)
+
+
+@dataclass(frozen=True)
+class SSHResolvedConfig:
+    """Effective OpenSSH target configuration resolved via ``ssh -G``."""
+
+    hostname: str
+    port: int
+    user: str
+    host_key_alias: str = ""
+    proxy_jump: str = ""
+    proxy_command: str = ""
+    identity_files: tuple[str, ...] = ()
+    user_known_hosts_files: tuple[str, ...] = ()
+    resolved_from_ssh: bool = False
+
+    @property
+    def uses_proxy(self) -> bool:
+        return bool(self.proxy_jump or self.proxy_command)
+
+    @property
+    def known_hosts_lookup_host(self) -> str:
+        # OpenSSH 9.6 looks up HostKeyAlias verbatim (without [alias]:port), and
+        # falls back to [hostname]:port (for non-22) or hostname otherwise.
+        return self.host_key_alias if self.host_key_alias else format_known_hosts_host(self.hostname, self.port)
+
+    def config_fingerprint(self) -> str:
+        payload = {
+            "hostname": self.hostname,
+            "port": self.port,
+            "user": self.user,
+            "host_key_alias": self.host_key_alias,
+            "proxy_jump": self.proxy_jump,
+            "proxy_command": self.proxy_command,
+            "identity_files": list(self.identity_files),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+    def identity_fingerprint(self, host_key_fingerprint: str = "") -> str:
+        payload = {
+            "hostname": self.hostname,
+            "port": self.port,
+            "user": self.user,
+            "host_key_alias": self.host_key_alias,
+            "proxy_jump": self.proxy_jump,
+            "proxy_command": self.proxy_command,
+            "identity_files": list(self.identity_files),
+            "host_key_fingerprint": host_key_fingerprint.strip(),
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
 class KnownHostStatus:
     status: KnownHostState
     host: str
@@ -64,14 +161,26 @@ class KnownHostStatus:
     key_line: str = ""
     expected_fingerprints: tuple[str, ...] = ()
     error: str = ""
+    matched_entries: tuple[tuple[str, str, str], ...] = ()
+    lookup_host: str = ""
+    resolved_config: SSHResolvedConfig | None = None
 
 
 def format_known_hosts_host(host: str, port: int) -> str:
     return f"[{host}]:{port}" if port != 22 else host
 
 
-def resolve_ssh_effective_host_port(profile: SSHHostProfile, *, ssh_bin: str = "ssh", timeout: float = 5.0) -> tuple[str, int, bool]:
-    cmd = [ssh_bin, "-G"]
+def resolve_ssh_effective_config(
+    profile: SSHHostProfile,
+    *,
+    ssh_bin: str = "ssh",
+    ssh_config_path: Path | None = None,
+    timeout: float = 5.0,
+) -> SSHResolvedConfig:
+    cmd = [ssh_bin]
+    if ssh_config_path is not None:
+        cmd += ["-F", str(ssh_config_path.expanduser())]
+    cmd.append("-G")
     if profile.port is not None:
         cmd += ["-p", str(profile.port)]
     if profile.user is not None:
@@ -79,24 +188,70 @@ def resolve_ssh_effective_host_port(profile: SSHHostProfile, *, ssh_bin: str = "
     if profile.identity_file:
         cmd += ["-i", str(Path(profile.identity_file).expanduser())]
     cmd += ["--", profile.host]
-    host, port, uses_proxy = profile.host, profile.port or 22, False
+    hostname = profile.host
+    port = profile.port or 22
+    user = profile.user or ""
+    host_key_alias = ""
+    proxy_jump = ""
+    proxy_command = ""
+    identity_files: list[str] = []
+    known_hosts_files: list[str] = []
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
     except (OSError, subprocess.SubprocessError):
-        return host, port, False
+        ident = (str(Path(profile.identity_file).expanduser()),) if profile.identity_file else ()
+        return SSHResolvedConfig(hostname=hostname, port=port, user=user, identity_files=ident, resolved_from_ssh=False)
     if proc.returncode != 0:
-        return host, port, False
+        ident = (str(Path(profile.identity_file).expanduser()),) if profile.identity_file else ()
+        return SSHResolvedConfig(hostname=hostname, port=port, user=user, identity_files=ident, resolved_from_ssh=False)
     for line in proc.stdout.splitlines():
         if len(parts := line.strip().split(None, 1)) != 2:
             continue
         k, v = parts[0].lower(), parts[1].strip()
         if k == "hostname" and v:
-            host = v
+            hostname = v
         elif k == "port" and v.isdigit():
             port = int(v)
-        elif k in {"proxyjump", "proxycommand"} and v.lower() not in {"", "none"}:
-            uses_proxy = True
-    return host, port, uses_proxy
+        elif k == "user" and v:
+            user = v
+        elif k == "hostkeyalias" and v:
+            host_key_alias = v
+        elif k == "proxyjump":
+            proxy_jump = "" if v.lower() in {"", "none"} else v
+        elif k == "proxycommand":
+            proxy_command = "" if v.lower() in {"", "none"} else v
+        elif k == "identityfile" and v:
+            expanded = str(Path(v).expanduser())
+            if expanded not in identity_files:
+                identity_files.append(expanded)
+        elif k == "userknownhostsfile" and v:
+            for tok in v.split():
+                if tok.lower() != "none":
+                    expanded = str(Path(tok).expanduser())
+                    if expanded not in known_hosts_files:
+                        known_hosts_files.append(expanded)
+    return SSHResolvedConfig(
+        hostname=hostname,
+        port=port,
+        user=user,
+        host_key_alias=host_key_alias,
+        proxy_jump=proxy_jump,
+        proxy_command=proxy_command,
+        identity_files=tuple(identity_files),
+        user_known_hosts_files=tuple(known_hosts_files),
+        resolved_from_ssh=True,
+    )
+
+
+def resolve_ssh_effective_host_port(
+    profile: SSHHostProfile,
+    *,
+    ssh_bin: str = "ssh",
+    ssh_config_path: Path | None = None,
+    timeout: float = 5.0,
+) -> tuple[str, int, bool]:
+    resolved = resolve_ssh_effective_config(profile, ssh_bin=ssh_bin, ssh_config_path=ssh_config_path, timeout=timeout)
+    return resolved.hostname, resolved.port, resolved.uses_proxy
 
 
 def _key_fingerprints(key_lines: list[str], *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
@@ -120,14 +275,27 @@ def _key_fingerprints(key_lines: list[str], *, ssh_keygen: str = "ssh-keygen") -
     return entries
 
 
-def _lookup_known_hosts(host: str, port: int, known_hosts: Path, *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
+def _lookup_known_hosts_token(lookup_host: str, known_hosts: Path, *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
     if not known_hosts.is_file():
         return []
     try:
-        proc = subprocess.run([ssh_keygen, "-F", format_known_hosts_host(host, port), "-f", str(known_hosts)], capture_output=True, text=True, timeout=5.0, check=False)
+        proc = subprocess.run([ssh_keygen, "-F", lookup_host, "-f", str(known_hosts)], capture_output=True, text=True, timeout=5.0, check=False)
     except (OSError, subprocess.SubprocessError):
         return []
     return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen) if proc.returncode == 0 and proc.stdout.strip() else []
+
+
+def _lookup_known_hosts(host: str, port: int, known_hosts: Path, *, ssh_keygen: str = "ssh-keygen") -> list[tuple[str, str, str]]:
+    return _lookup_known_hosts_token(format_known_hosts_host(host, port), known_hosts, ssh_keygen=ssh_keygen)
+
+
+def _rewrite_key_line_host(key_line: str, lookup_host: str) -> str:
+    parts = key_line.strip().split()
+    if len(parts) < 3:
+        return key_line.strip()
+    if parts[0].startswith("@") and len(parts) >= 4:
+        return " ".join([parts[0], lookup_host, *parts[2:]])
+    return " ".join([lookup_host, *parts[1:]])
 
 
 def _scan_host_keys(host: str, port: int, *, ssh_keyscan: str = "ssh-keyscan", ssh_keygen: str = "ssh-keygen", timeout: float = 6.0) -> list[tuple[str, str, str]]:
@@ -138,35 +306,73 @@ def _scan_host_keys(host: str, port: int, *, ssh_keyscan: str = "ssh-keyscan", s
     return _key_fingerprints(proc.stdout.splitlines(), ssh_keygen=ssh_keygen) if proc.returncode == 0 and proc.stdout.strip() else []
 
 
-def _pick_preferred_key(entries: list[tuple[str, str, str]]) -> tuple[str, str, str]:
+def _pick_preferred_key(entries: list[tuple[str, str, str]], *, preferred_fingerprint: str = "") -> tuple[str, str, str]:
+    if preferred_fingerprint:
+        for entry in entries:
+            if entry[0] == preferred_fingerprint:
+                return entry
     return min(entries, key=lambda it: _KEY_PREFERENCE.index(it[1]) if it[1] in _KEY_PREFERENCE else len(_KEY_PREFERENCE))
 
 
-def check_known_host(host: str, port: int = 22, *, uses_proxy: bool = False, known_hosts: Path | None = None, timeout: float = 6.0) -> KnownHostStatus:
+def check_known_host(
+    host: str,
+    port: int = 22,
+    *,
+    uses_proxy: bool = False,
+    known_hosts: Path | None = None,
+    timeout: float = 6.0,
+    host_key_alias: str = "",
+    expected_fingerprint: str = "",
+    resolved_config: SSHResolvedConfig | None = None,
+) -> KnownHostStatus:
     kh = (known_hosts or _DEFAULT_KNOWN_HOSTS).expanduser()
-    known = _lookup_known_hosts(host, port, kh)
+    alias = host_key_alias.strip()
+    lookup = alias if alias else format_known_hosts_host(host, port)
+    known = _lookup_known_hosts_token(lookup, kh) if alias else _lookup_known_hosts(host, port, kh)
     known_fps = {fp for fp, _, _ in known}
     if uses_proxy and known:
-        fp, kt, line = _pick_preferred_key(known)
-        return KnownHostStatus("trusted", host, port, fp, kt, line)
+        fp, kt, line = _pick_preferred_key(known, preferred_fingerprint=expected_fingerprint)
+        return KnownHostStatus(
+            "trusted", host, port, fp, kt, line,
+            matched_entries=tuple(known), lookup_host=lookup, resolved_config=resolved_config,
+        )
     if not (scanned := _scan_host_keys(host, port, timeout=timeout)):
         if known:
-            fp, kt, line = _pick_preferred_key(known)
-            return KnownHostStatus("trusted", host, port, fp, kt, line)
+            fp, kt, line = _pick_preferred_key(known, preferred_fingerprint=expected_fingerprint)
+            return KnownHostStatus(
+                "trusted", host, port, fp, kt, line,
+                matched_entries=tuple(known), lookup_host=lookup, resolved_config=resolved_config,
+            )
         hint = " (host uses ProxyJump/ProxyCommand; connect once in your terminal to record its host key)" if uses_proxy else ""
-        return KnownHostStatus("error", host, port, error=f"Could not scan SSH host key for {host}:{port}{hint}")
+        return KnownHostStatus(
+            "error", host, port,
+            error=f"Could not scan SSH host key for {host}:{port}{hint}",
+            lookup_host=lookup, resolved_config=resolved_config,
+        )
     if known:
-        if (matched := [it for it in scanned if it[0] in known_fps]):
-            fp, kt, line = _pick_preferred_key(matched)
-            return KnownHostStatus("trusted", host, port, fp, kt, line)
+        scanned_fps = {fp for fp, _, _ in scanned}
+        if (matched_known := [it for it in known if it[0] in scanned_fps]):
+            fp, kt, line = _pick_preferred_key(matched_known, preferred_fingerprint=expected_fingerprint)
+            return KnownHostStatus(
+                "trusted", host, port, fp, kt, line,
+                matched_entries=tuple(matched_known), lookup_host=lookup, resolved_config=resolved_config,
+            )
         fp, kt, line = _pick_preferred_key(scanned)
+        if alias:
+            line = _rewrite_key_line_host(line, alias)
         expected = tuple(sorted(known_fps))
         return KnownHostStatus(
             "changed", host, port, fp, kt, line, expected_fingerprints=expected,
-            error=f"HOST KEY CHANGED for {format_known_hosts_host(host, port)}! Presented {fp}, expected {', '.join(expected)}. Refusing connection to prevent MITM.",
+            error=f"HOST KEY CHANGED for {lookup}! Presented {fp}, expected {', '.join(expected)}. Refusing connection to prevent MITM.",
+            lookup_host=lookup, resolved_config=resolved_config,
         )
     fp, kt, line = _pick_preferred_key(scanned)
-    return KnownHostStatus("unknown", host, port, fp, kt, line)
+    if alias:
+        line = _rewrite_key_line_host(line, alias)
+    return KnownHostStatus(
+        "unknown", host, port, fp, kt, line,
+        lookup_host=lookup, resolved_config=resolved_config,
+    )
 
 
 def trust_known_host(key_line: str, *, known_hosts: Path | None = None) -> Path:

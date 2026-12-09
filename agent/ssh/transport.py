@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
+from collections.abc import Sequence
 import logging
 import os
 from pathlib import Path
@@ -18,7 +19,13 @@ import weakref
 import zlib
 
 from agent.core.io_atomic import ensure_private_runtime_dir, make_private_runtime_subdir
-from agent.ssh.askpass import AskPassSession
+from agent.ssh.askpass import (
+    AskPassPromptInfo,
+    AskPassPromptKind,
+    AskPassSession,
+    SSHResolvedConfig,
+    classify_askpass_prompt,
+)
 from agent.ssh.config import SSHHostProfile
 
 _MAX_CONTROL_SOCK_BYTES = 88
@@ -64,6 +71,19 @@ class SSHError(RuntimeError):
 
 class SSHAuthRequiredError(SSHError):
     """Authentication requires interactive secret input."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        auth_kind: AskPassPromptKind = "unknown",
+        prompt: str = "",
+        key_path: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.auth_kind: AskPassPromptKind = auth_kind
+        self.prompt = prompt
+        self.key_path = key_path
 
 
 class SSHDisconnectedError(SSHError):
@@ -115,14 +135,22 @@ class SSHConnection:
         self, profile: SSHHostProfile, *, known_hosts: Path | None = None,
         ssh_bin: str = "ssh", sftp_bin: str = "sftp", connect_timeout: float = DEFAULT_CONNECT_TIMEOUT,
         runtime_dir: Path | None = None, config_dir: Path | None = None,
+        ssh_config_path: Path | None = None,
+        pinned_known_hosts_lines: Sequence[str] = (),
+        resolved_config: SSHResolvedConfig | None = None,
     ) -> None:
         self.profile = profile
         self.known_hosts = known_hosts.expanduser() if known_hosts is not None else None
+        self.ssh_config_path = ssh_config_path.expanduser() if ssh_config_path is not None else None
         self.ssh_bin = ssh_bin
         self.sftp_bin = sftp_bin
         self.connect_timeout = connect_timeout
         self._runtime_dir = runtime_dir
         self._config_dir = config_dir
+        self._pinned_known_hosts_lines = tuple(ln.strip() for ln in pinned_known_hosts_lines if ln and ln.strip())
+        self._pinned_known_hosts_path: Path | None = None
+        self._resolved_config = resolved_config
+        self.auth_prompt_info: AskPassPromptInfo | None = None
         self._lock = threading.RLock()
         self._sock_dir: Path | None = None
         self._socket_path: Path | None = None
@@ -147,19 +175,62 @@ class SSHConnection:
         return self._last_error
 
     def _base_ssh_options(self) -> list[str]:
-        opts = [
-            "-o", "StrictHostKeyChecking=yes", "-o", f"ConnectTimeout={max(3, int(self.connect_timeout))}",
-            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3",
+        opts: list[str] = []
+        if self.ssh_config_path is not None:
+            opts += ["-F", str(self.ssh_config_path)]
+        opts += [
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no",
+            "-o", f"ConnectTimeout={max(3, int(self.connect_timeout))}",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
         ]
-        if self.known_hosts is not None:
-            opts += ["-o", f'UserKnownHostsFile="{self.known_hosts}"']
-        if self.profile.port is not None:
-            opts += ["-p", str(self.profile.port)]
-        if self.profile.user is not None:
-            opts += ["-l", self.profile.user]
+        effective_kh = self._pinned_known_hosts_path or self.known_hosts
+        if effective_kh is not None:
+            opts += [
+                "-o", f'UserKnownHostsFile="{effective_kh}"',
+                "-o", "GlobalKnownHostsFile=/dev/null",
+            ]
+        if self._resolved_config is not None and self._resolved_config.resolved_from_ssh:
+            rc = self._resolved_config
+            opts += [
+                "-o", f"HostName={rc.hostname}",
+                "-o", f"Port={rc.port}",
+                "-o", f"ProxyJump={rc.proxy_jump or 'none'}",
+                "-o", f"ProxyCommand={rc.proxy_command or 'none'}",
+            ]
+            if rc.user:
+                opts += ["-o", f"User={rc.user}"]
+            if rc.host_key_alias:
+                opts += ["-o", f"HostKeyAlias={rc.host_key_alias}"]
+        else:
+            if self.profile.port is not None:
+                opts += ["-p", str(self.profile.port)]
+            if self.profile.user is not None:
+                opts += ["-l", self.profile.user]
         if self.profile.identity_file:
             opts += ["-i", str(Path(self.profile.identity_file).expanduser())]
         return opts
+
+    def _write_pinned_known_hosts(self, sock_dir: Path) -> Path | None:
+        if not self._pinned_known_hosts_lines:
+            return None
+        pinned_path = sock_dir / "known_hosts"
+        fd = os.open(
+            pinned_path,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
+            0o600,
+        )
+        try:
+            handle = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write("\n".join(self._pinned_known_hosts_lines) + "\n")
+            handle.flush()
+        return pinned_path
 
     def start(self, *, askpass: AskPassSession | None = None, timeout: float | None = None) -> None:
         try:
@@ -176,6 +247,7 @@ class SSHConnection:
                     shutil.rmtree(sock_dir, ignore_errors=True)
                     raise SSHError(f"SSH ControlMaster socket path exceeds safe AF_UNIX length: {sock_path}")
                 self._sock_dir, self._socket_path = sock_dir, sock_path
+                self._pinned_known_hosts_path = self._write_pinned_known_hosts(sock_dir)
                 cmd = [
                     self.ssh_bin, "-M", "-N", "-S", str(sock_path), "-o", "ControlPersist=no",
                     "-o", "ExitOnForwardFailure=yes", *self._base_ssh_options(),
@@ -223,7 +295,17 @@ class SSHConnection:
                     self._last_error = stderr_text or f"ssh exited with code {proc.returncode}"
                     self.close()
                     if _looks_like_auth_failure(self._last_error):
-                        raise SSHAuthRequiredError(self._last_error)
+                        pinfo = (
+                            classify_askpass_prompt(askpass.prompts_seen[-1])
+                            if askpass is not None and askpass.prompts_seen
+                            else AskPassPromptInfo("unknown", "")
+                        )
+                        raise SSHAuthRequiredError(
+                            self._last_error,
+                            auth_kind=pinfo.kind,
+                            prompt=pinfo.raw_prompt,
+                            key_path=pinfo.key_path,
+                        )
                     raise SSHError(f"SSH connection to {self.profile.alias} failed: {self._last_error}")
                 if sock_path.exists() and self.check_alive(timeout=2.0):
                     return
@@ -310,10 +392,16 @@ class SSHConnection:
 
     def _run_sftp_batch(self, batch: str, *, timeout: float) -> None:
         assert self._socket_path is not None
-        cmd = [self.sftp_bin, "-b", "-", "-o", f"ControlPath={self._socket_path}", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
-        if self.known_hosts is not None:
-            cmd += ["-o", f'UserKnownHostsFile="{self.known_hosts}"']
-        if self.profile.port is not None:
+        cmd = [self.sftp_bin]
+        if self.ssh_config_path is not None:
+            cmd += ["-F", str(self.ssh_config_path)]
+        cmd += ["-b", "-", "-o", f"ControlPath={self._socket_path}", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes"]
+        effective_kh = self._pinned_known_hosts_path or self.known_hosts
+        if effective_kh is not None:
+            cmd += ["-o", f'UserKnownHostsFile="{effective_kh}"', "-o", "GlobalKnownHostsFile=/dev/null"]
+        if self._resolved_config is not None and self._resolved_config.resolved_from_ssh:
+            cmd += ["-P", str(self._resolved_config.port)]
+        elif self.profile.port is not None:
             cmd += ["-P", str(self.profile.port)]
         if self.profile.identity_file:
             cmd += ["-i", str(Path(self.profile.identity_file).expanduser())]
@@ -438,7 +526,7 @@ class SSHConnection:
             self._cleanup_dir()
 
     def _cleanup_dir(self) -> None:
-        sock_dir, self._sock_dir, self._socket_path = self._sock_dir, None, None
+        sock_dir, self._sock_dir, self._socket_path, self._pinned_known_hosts_path = self._sock_dir, None, None, None
         if sock_dir is not None:
             shutil.rmtree(sock_dir, ignore_errors=True)
 

@@ -153,6 +153,20 @@ class SSHHostProfile:
     def secret_consumer(self) -> str:
         return f"ssh:{self.alias}:{self.fingerprint()}"
 
+    def secret_consumer_for(
+        self,
+        effective_fingerprint: str,
+        *,
+        auth_kind: str = "password",
+        key_path: str = "",
+    ) -> str:
+        kind = (auth_kind or "password").strip().lower()
+        if kind == "passphrase" and key_path.strip():
+            key_norm = str(Path(key_path.strip()).expanduser())
+            key_tag = hashlib.sha256(key_norm.encode("utf-8")).hexdigest()[:12]
+            return f"ssh:{self.alias}:{effective_fingerprint}:passphrase:{key_tag}"
+        return f"ssh:{self.alias}:{effective_fingerprint}:{kind}"
+
     def default_credential_ref(self) -> str:
         return self.credential_ref or default_credential_ref_for_alias(self.alias)
 
