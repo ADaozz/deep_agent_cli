@@ -515,3 +515,179 @@ def test_owner_cleanup_retains_unconfirmed_session_and_secret_taint_until_confir
     assert sb._secret_tainted_sessions == set()
     assert store.retired_count == 0
     assert pool.has_pending_cleanup is False
+
+
+def test_shutdown_during_sandbox_startup_waits_for_confirmed_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First shutdown() during an in-flight _acquire()/start() must NOT return True before the starting sandbox is confirmed dead."""
+    import subprocess as _sp
+
+    from agent.execution.pool import PersistentSandbox, SandboxLostError, SandboxPool
+
+    # --- Case 1: startup completes after shutdown begins -> first shutdown() must wait until sandbox is confirmed dead ---
+    entered_start = threading.Event()
+    release_start = threading.Event()
+    created: list[PersistentSandbox] = []
+
+    class _ManagedProc:
+        def __init__(self, *, stubborn: bool = False) -> None:
+            self.pid = 77001
+            self.stdin = None
+            self.stdout = None
+            self.stderr = None
+            self.returncode: int | None = None
+            self._stubborn = stubborn
+            self.exited = False
+
+        def poll(self) -> int | None:
+            return 0 if self.exited else None
+
+        def wait(self, timeout: float | None = None) -> int:
+            if not self.exited:
+                raise _sp.TimeoutExpired(cmd="fake", timeout=timeout or 0.0)
+            return 0
+
+    proc1 = _ManagedProc()
+
+    def _start_case1(self: PersistentSandbox, timeout: float = 10.0) -> None:
+        created.append(self)
+        self.process = proc1  # type: ignore[assignment]
+        entered_start.set()
+        release_start.wait(timeout=5.0)
+        # Emulate start() having just finished handshake right before returning to _acquire().
+        self._ready.set()
+
+    def _killpg_case1(_pid: int) -> None:
+        if not proc1._stubborn:
+            proc1.exited = True
+
+    monkeypatch.setattr(PersistentSandbox, "start", _start_case1)
+    monkeypatch.setattr("agent.execution.pool._killpg", _killpg_case1)
+
+    pool1 = SandboxPool(lambda _net: ["/bin/true"])
+    acquire_err: list[BaseException] = []
+
+    def _run_acquire1() -> None:
+        try:
+            pool1.run(False, lambda _sb: "ok")
+        except BaseException as exc:  # noqa: BLE001
+            acquire_err.append(exc)
+
+    t_acq = threading.Thread(target=_run_acquire1)
+    t_acq.start()
+    assert entered_start.wait(timeout=3.0)
+
+    shutdown_done = threading.Event()
+    shutdown_result: list[tuple[bool, bool, bool]] = []
+
+    def _run_shutdown1() -> None:
+        ok = pool1.shutdown("shutdown during startup")
+        # Capture exact state AT THE MOMENT first shutdown() returned!
+        shutdown_result.append((ok, proc1.exited, created[0]._destroy_confirmed))
+        shutdown_done.set()
+
+    t_sd = threading.Thread(target=_run_shutdown1)
+    t_sd.start()
+
+    # While startup is still blocked and proc1 is still alive, shutdown() MUST NOT have returned True prematurely!
+    assert not shutdown_done.wait(timeout=0.15), (
+        f"first shutdown() returned prematurely while starting sandbox was still alive: {shutdown_result}"
+    )
+
+    release_start.set()
+    t_sd.join(timeout=5.0)
+    t_acq.join(timeout=5.0)
+    assert shutdown_done.is_set()
+    ok1, exited_at_return, confirmed_at_return = shutdown_result[0]
+    assert ok1 is True
+    assert exited_at_return is True
+    assert confirmed_at_return is True
+    assert len(acquire_err) == 1 and isinstance(acquire_err[0], SandboxLostError)
+    assert pool1.sandbox(False) is None
+    assert pool1.has_pending_cleanup is False
+
+    # --- Case 2: starting sandbox refuses SIGKILL on first stop -> first shutdown() MUST return False and retain ownership ---
+    entered_start2 = threading.Event()
+    release_start2 = threading.Event()
+    created2: list[PersistentSandbox] = []
+    proc2 = _ManagedProc(stubborn=True)
+
+    def _start_case2(self: PersistentSandbox, timeout: float = 10.0) -> None:
+        created2.append(self)
+        self.process = proc2  # type: ignore[assignment]
+        entered_start2.set()
+        release_start2.wait(timeout=5.0)
+        self._ready.set()
+
+    def _killpg_case2(_pid: int) -> None:
+        if not proc2._stubborn:
+            proc2.exited = True
+
+    monkeypatch.setattr(PersistentSandbox, "start", _start_case2)
+    monkeypatch.setattr("agent.execution.pool._killpg", _killpg_case2)
+
+    pool2 = SandboxPool(lambda _net: ["/bin/true"])
+    acquire_err2: list[BaseException] = []
+
+    t_acq2 = threading.Thread(target=lambda: _capture(lambda: pool2.run(False, lambda _sb: "ok"), acquire_err2))
+    t_acq2.start()
+    assert entered_start2.wait(timeout=3.0)
+
+    sd2_res: list[bool] = []
+    t_sd2 = threading.Thread(target=lambda: sd2_res.append(pool2.shutdown("shutdown during stubborn startup")))
+    t_sd2.start()
+    time.sleep(0.1)
+    release_start2.set()
+    t_sd2.join(timeout=15.0)
+    t_acq2.join(timeout=15.0)
+
+    assert sd2_res == [False], "first shutdown() must return False when starting sandbox fails to terminate"
+    assert pool2.has_pending_cleanup is True
+    assert created2[0] in pool2._retiring
+    assert pool2.sandbox(False) is None
+
+    # Once the stubborn process finally yields to SIGKILL, a retry shutdown() succeeds and releases ownership!
+    proc2._stubborn = False
+    assert pool2.shutdown("retry after stubborn startup") is True
+    assert pool2.has_pending_cleanup is False
+    assert created2[0]._destroy_confirmed is True
+
+    # --- Case 3: wedged startup exceeding stop timeout -> stop() returns False & has_pending_cleanup stays True ---
+    entered_start3 = threading.Event()
+    release_start3 = threading.Event()
+    proc3 = _ManagedProc()
+
+    def _start_case3(self: PersistentSandbox, timeout: float = 10.0) -> None:
+        self.process = proc3  # type: ignore[assignment]
+        entered_start3.set()
+        release_start3.wait(timeout=5.0)
+        self._ready.set()
+
+    def _killpg_case3(_pid: int) -> None:
+        proc3.exited = True
+
+    monkeypatch.setattr(PersistentSandbox, "start", _start_case3)
+    monkeypatch.setattr("agent.execution.pool._killpg", _killpg_case3)
+    monkeypatch.setattr("agent.execution.pool.STOP_TIMEOUT_SECONDS", 0.15)
+
+    pool3 = SandboxPool(lambda _net: ["/bin/true"])
+    acquire_err3: list[BaseException] = []
+    t_acq3 = threading.Thread(target=lambda: _capture(lambda: pool3.run(False, lambda _sb: "ok"), acquire_err3))
+    t_acq3.start()
+    assert entered_start3.wait(timeout=3.0)
+
+    assert pool3.stop(False, "stop during wedged startup") is False
+    assert pool3.has_pending_cleanup is True
+    release_start3.set()
+    t_acq3.join(timeout=5.0)
+    assert pool3.shutdown("cleanup after wedged startup unblocked") is True
+    assert pool3.has_pending_cleanup is False
+    assert proc3.exited is True
+
+
+def _capture(fn, bucket: list[BaseException]) -> None:
+    try:
+        fn()
+    except BaseException as exc:  # noqa: BLE001
+        bucket.append(exc)

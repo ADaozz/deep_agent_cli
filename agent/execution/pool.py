@@ -652,6 +652,7 @@ class SandboxPool:
         self._lock = threading.RLock()
         self._net_locks: dict[bool, threading.Lock] = {False: threading.Lock(), True: threading.Lock()}
         self._sandboxes: dict[bool, PersistentSandbox] = {}
+        self._starting: dict[PersistentSandbox, threading.Event] = {}
         self._retiring: set[PersistentSandbox] = set()
         self._stop_epochs: dict[bool, int] = {False: 0, True: 0}
         self.executions = ExecutionRegistry()
@@ -660,7 +661,7 @@ class SandboxPool:
     @property
     def has_pending_cleanup(self) -> bool:
         with self._lock:
-            if self._retiring:
+            if self._retiring or any(sb.lost_reason is not None for sb in self._starting):
                 return True
         return self.executions.has_unconfirmed()
 
@@ -703,6 +704,29 @@ class SandboxPool:
                 confirmed = False
         return confirmed
 
+    def _drain_starting(
+        self,
+        starting: list[tuple[PersistentSandbox, threading.Event]],
+        reason: str,
+        *,
+        timeout: float | None = None,
+    ) -> bool:
+        if not starting:
+            return True
+        eff_timeout = STOP_TIMEOUT_SECONDS if timeout is None else timeout
+        for sb, _ in starting:
+            sb._mark_lost(reason)
+        deadline = time.monotonic() + max(0.0, eff_timeout)
+        all_finished = True
+        for _sb, done_ev in starting:
+            rem = max(0.0, deadline - time.monotonic())
+            if not done_ev.wait(timeout=rem):
+                all_finished = False
+        with self._lock:
+            retired_after = [sb for sb, _ in starting if sb in self._retiring]
+        stopped_ok = self._stop_retiring_list(retired_after, reason, timeout=eff_timeout) if retired_after else True
+        return bool(all_finished and stopped_ok)
+
     def discard(self, sandbox: PersistentSandbox, reason: str) -> bool:
         with self._lock:
             if self._sandboxes.get(sandbox.network) is sandbox:
@@ -718,12 +742,14 @@ class SandboxPool:
             if sandbox is not None:
                 self._retiring.add(sandbox)
             targets = [sb for sb in self._retiring if sb.network == network]
-        if not targets:
-            return True
-        all_stopped = self._stop_retiring_list(targets, reason)
+            starting = [(sb, ev) for sb, ev in self._starting.items() if sb.network == network]
+        all_stopped = self._stop_retiring_list(targets, reason) if targets else True
+        starting_ok = self._drain_starting(starting, reason)
         with self._lock:
-            remaining = any(sb.network == network for sb in self._retiring)
-        return bool(all_stopped and not remaining)
+            remaining = any(sb.network == network for sb in self._retiring) or any(
+                sb.network == network and sb.lost_reason is not None for sb in self._starting
+            )
+        return bool(all_stopped and starting_ok and not remaining)
 
     def shutdown(self, reason: str = "agent session ended") -> bool:
         exec_ok = self.executions.shutdown()
@@ -734,12 +760,16 @@ class SandboxPool:
                 self._retiring.add(sb)
             self._sandboxes.clear()
             targets = list(self._retiring)
+            starting = list(self._starting.items())
         sandboxes_ok = self._stop_retiring_list(targets, reason)
+        starting_ok = self._drain_starting(starting, reason)
         if not exec_ok:
             exec_ok = self.executions.shutdown()
         with self._lock:
-            remaining_retiring = bool(self._retiring)
-        return bool(exec_ok and sandboxes_ok and not remaining_retiring)
+            remaining_retiring = bool(self._retiring) or any(
+                sb.lost_reason is not None for sb in self._starting
+            )
+        return bool(exec_ok and sandboxes_ok and starting_ok and not remaining_retiring)
 
     def _acquire(self, network: bool, *, deadline: float | None = None) -> PersistentSandbox:
         with self._lock:
@@ -766,20 +796,30 @@ class SandboxPool:
         bootstrap = self._bootstrap_provider(network) if self._bootstrap_provider is not None else b""
         sandbox = PersistentSandbox(self._launch_args(network), network=network, bootstrap_bytes=bootstrap, id_prefix=self._id_prefix)
         timeout = self._start_timeout if deadline is None else min(self._start_timeout, max(0.0, deadline - time.monotonic()))
+        start_done = threading.Event()
+        with self._lock:
+            if self._stop_epochs.get(network, 0) != start_epoch or any(sb.network == network for sb in self._retiring):
+                raise SandboxLostError("sandbox pool was stopped during startup")
+            self._starting[sandbox] = start_done
         try:
             sandbox.start(timeout=timeout)
         except BaseException:
-            if not sandbox._destroy_confirmed and sandbox.process is not None and sandbox.process.poll() is None:
-                with self._lock:
+            with self._lock:
+                self._starting.pop(sandbox, None)
+                if not sandbox._destroy_confirmed and sandbox.process is not None and sandbox.process.poll() is None:
                     self._retiring.add(sandbox)
+                start_done.set()
             raise
         with self._lock:
+            self._starting.pop(sandbox, None)
             epoch_changed = self._stop_epochs.get(network, 0) != start_epoch
             still_retiring = any(sb.network == network for sb in self._retiring)
-            if not epoch_changed and not still_retiring:
+            if not epoch_changed and not still_retiring and sandbox.lost_reason is None:
                 self._sandboxes[network] = sandbox
+                start_done.set()
                 return sandbox
             self._retiring.add(sandbox)
+            start_done.set()
         self._stop_retiring_list([sandbox], "sandbox pool stopped during startup")
         raise SandboxLostError("sandbox pool was stopped during startup")
 

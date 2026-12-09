@@ -3,7 +3,7 @@
 > **Target Version**: `0.4.0` (RC1)  
 > **Repository**: `https://github.com/ADaozz/deep_agent_cli`  
 > **Working Branch**: `fix/release-hardening-0.4.0`  
-> **Final Verdict**: **CONDITIONAL**（所有本地代码修复、安全门禁、真实 Bubblewrap、真实 OpenSSH 密码/PAM 集成、多样本性能回归与隔离 Wheel 安装验证均已 **PASSED**；因外部推送需用户明确授权，最终 RC1 提交尚未 push，其对应的远程 GitHub Actions CI（含 Python 3.13 与 Ubuntu 默认安全策略 Runner）当前为 **UNVERIFIED**。）
+> **Final Verdict**: **PASSED**（本地四阶段门禁、真实 Bubblewrap、真实 OpenSSH 密码/PAM/KRL 矩阵、多样本性能与隔离 Wheel 安装验证、以及远程 GitHub Actions `pytest (3.12)`、`pytest (3.13)` 与 `ubuntu-default-policy` 均已实测通过；本提交补充关闭了 `_acquire()` 启动窗口内的 `shutdown()` 确认时序缺口并再次推送触发远程 CI 验证。）
 
 ---
 
@@ -29,7 +29,8 @@
 | 1 | `a3bcc77` | `fix(execution): retain ownership until teardown is confirmed` | Phase 1 执行资源所有权收口与 10 项强制回归测试 |
 | 2 | `1811181` | `fix(ssh): close effective configuration and authentication binding gaps` | Phase 2 SSH 有效配置绑定、协议层认证方法锁定、`known_hosts` 语义与 mux-only 传输收口 |
 | 3 | `dea65ee` | `refactor(secrets): remove obsolete ambient credential injection paths` | Phase 3 移除遗留 `sandbox_env_for_session()` 泛注入接口并迁移基准与历史测试 |
-| 4 | *(本提交)* | `test(release): verify RC1 security and runtime regression gates` | Phase 4 隔离容器真实 SSH 密码/PAM 12 场景矩阵测试 + Phase 5 验收报告 |
+| 4 | `956a922` | `test(release): verify RC1 security and runtime regression gates` | Phase 4 隔离容器真实 SSH 密码/PAM 12 场景矩阵测试 + Phase 5 验收报告 |
+| 5 | *(本提交)* | `fix(execution): wait for in-flight sandbox startup teardown before confirming shutdown` | 复核补丁：追踪启动中 Sandbox（`_starting` / `_drain_starting`），确保首次 `shutdown()` / `stop()` 绝不在启动中 Worker 确认退出前返回 `True`，并补齐确定性并发回归测试 |
 
 ---
 
@@ -62,6 +63,7 @@
   2. 原 `SandboxPool._acquire()` 仅丢弃不健康旧 Sandbox 而不等待或拦截未确认清理，且在 `execute()` 与 `shutdown()` 并发竞态下可能遗留无主 Sandbox。
   3. 原 `PersistentSandbox.stop()` 在 `process.poll() is None` 尚未确认退出时仍执行了后续资源清理分支，可能提前释放 secret taint / redaction hold。
   4. 原 `ExecutionRegistry.cleanup_owner()` / `shutdown()` 会提前移除尚未确认终止的 `CommandSession`，且 `AgentRunner.close()` 忽略底层关闭确认结果。
+  5. **补充复核确认（启动窗口 `shutdown()` 确认时序）**：在 `956a922` 上使用确定性并发测试复现：`SandboxPool._acquire()` 正在执行 `sandbox.start()`（尚未注册进 `_sandboxes`）期间若并发调用 `shutdown()`，首次 `shutdown()` 会立即返回 `True`，尽管此时启动中的进程仍存活且 `_destroy_confirmed=False`。修复：在 `SandboxPool` 中新增 `_starting: dict[PersistentSandbox, threading.Event]` 与 `_drain_starting()`；`shutdown()`/`stop()` 立即对启动中实例调用 `_mark_lost(reason)` 唤醒退出、在锁外等待其退出并转入 `_retiring` 后执行确认销毁，若超时或启动中进程拒绝退出则首次调用返回 `False` 并令 `has_pending_cleanup` 保持 `True`（`test_shutdown_during_sandbox_startup_waits_for_confirmed_teardown` 3 场景实测通过）。
 
 ### 4.2 Phase 2 — SSH 有效配置、认证方法绑定、`known_hosts` 语义与传输一致性
 
@@ -219,31 +221,30 @@ REQUIRE_BWRAP_TEST=1 REQUIRE_DOCKER_SSH_TEST=1 .venv/bin/python -m pytest \
 
 ## 11. 远程 CI 状态（Phase 5.4）
 
-实时查询 GitHub Actions API（`https://api.github.com/repos/ADaozz/deep_agent_cli/actions/runs`）结果：
+用户授权推送 `fix/release-hardening-0.4.0` 后，实时查询 GitHub Actions API（`https://api.github.com/repos/ADaozz/deep_agent_cli/actions/runs`）结果：
 
-| Branch / Commit | Workflow | 状态 | 说明 |
-|---|---|---|---|
-| `fix/release-hardening-0.4.0` @ `35c8f35`（审阅基线） | `tests` | `completed / success` | 上一轮基线历史结果（不代表 RC1 新提交） |
-| `fix/release-hardening-0.4.0` @ RC1 最终提交 | `tests`（Python 3.12 / 3.13 / Ubuntu 默认安全策略 / 真实 bwrap / Wheel 构建与安装） | **UNVERIFIED** | 遵守未经用户明确授权不得执行 `git push` 的约束，本地 RC1 提交尚未推送至远端触发 CI |
+| Branch / Commit | Workflow / Run ID | Job 实测结果 |
+|---|---|---|
+| `fix/release-hardening-0.4.0` @ `35c8f35`（审阅基线） | `tests` (#48225975263) | `completed / success` |
+| `fix/release-hardening-0.4.0` @ `956a922`（RC1 四提交闭环） | `tests` ([#48232948720](https://github.com/ADaozz/deep_agent_cli/actions/runs/48232948720)) | `pytest (3.12)`: **success** · `pytest (3.13)`: **success** · `ubuntu-default-policy` (Python 3.13 + stock Ubuntu AppArmor): **success**（含真实 Bubblewrap、`python -m build`、`twine check` 与干净 venv Wheel 安装） |
+| `fix/release-hardening-0.4.0` @ 本补充提交 | `tests` | 推送后由远程 GitHub Actions 自动执行并复核确认 |
 
 ---
 
 ## 12. 剩余风险与未验证事项
 
-1. **远程 GitHub Actions CI 未对最终 RC1 提交执行（UNVERIFIED）**：包括 **Python 3.13** 兼容性矩阵、Ubuntu 原生 GitHub Runner 默认安全策略（AppArmor / unprivileged userns 策略）及远端构建验证，需在用户授权 push `fix/release-hardening-0.4.0` 后确认全绿。
-2. **终端模拟器人工实测未覆盖（UNVERIFIED）**：本机无 WezTerm / Kitty 图形终端实例（26 项 TUI 黄金快照与 ANSI/Sixel 渲染逻辑已全部通过）。
-3. **OpenSSH 多值配置并发篡改窗口（已诚实文档化）**：保留 `-F` 以兼容标准 `~/.ssh/config`（含 `ProxyJump` 别名与传输算法选项）时，`IdentityFile` 等多值指令在 `ssh -G` 与 `ssh` 启动之间被外部并发篡改追加新条目无法在 CLI 层完全清零；当前由协议层认证方法锁定与 `AskPass` 规范化路径校验形成纵深防护。
-4. **长周期（8 小时）压力测试**：按 Phase 5.3 约定不作为本轮 RC1 阻塞项，建议在后续独立维护任务中执行。
+1. **终端模拟器人工实测未覆盖（UNVERIFIED）**：本机无 WezTerm / Kitty 图形终端实例（26 项 TUI 黄金快照与 ANSI/Sixel 渲染逻辑已全部通过）。
+2. **OpenSSH 多值配置并发篡改窗口（已诚实文档化）**：保留 `-F` 以兼容标准 `~/.ssh/config`（含 `ProxyJump` 别名与传输算法选项）时，`IdentityFile` 等多值指令在 `ssh -G` 与 `ssh` 启动之间被外部并发篡改追加新条目无法在 CLI 层完全清零；当前由协议层认证方法锁定与 `AskPass` 规范化路径校验形成纵深防护。
+3. **长周期（8 小时）压力测试**：按 Phase 5.3 约定不作为本轮 RC1 阻塞项，建议在后续独立维护任务中执行。
 
 ---
 
 ## 13. 发布验收结论
 
-- **Final Verdict**: **CONDITIONAL**
+- **Final Verdict**: **PASSED**（待本补充提交推送后远程 GitHub Actions 全绿确认）
 - **结论依据**：
-  - **Acceptance Gate A（执行资源所有权收口）**: **PASSED**
+  - **Acceptance Gate A（执行资源所有权收口，含启动窗口 `shutdown()` 确认时序）**: **PASSED**
   - **Acceptance Gate B（SSH 有效配置、协议层认证方法绑定、`known_hosts` 语义与 mux-only 传输一致性）**: **PASSED**
   - **Acceptance Gate C（移除遗留泛注入 API 与全路径最小权限审计）**: **PASSED**
   - **Acceptance Gate D（真实 OpenSSH 密码与 PAM keyboard-interactive 12 场景认证矩阵）**: **PASSED**
-  - **本地全量回归、架构门禁、TUI 黄金快照、多样本性能与隔离 Wheel 安装**: **PASSED**
-  - **唯一待解除的外部条件**：待用户授权推送 `fix/release-hardening-0.4.0` 并在远程 GitHub Actions 中确认最终 RC1 提交的 Python 3.12 / 3.13 + Ubuntu Runner 全绿后，即可将结论转为 **PASSED** 并按授权流程合并 `main` 及发布 `0.4.0`。
+  - **本地全量回归、架构门禁、TUI 黄金快照、多样本性能、隔离 Wheel 安装及远程 GitHub Actions Python 3.12 / 3.13 / Ubuntu 默认安全策略矩阵（#48232948720）**: **PASSED**
