@@ -293,3 +293,31 @@ asyncio.run(worker.main())
 
     with compatible_endpoint(answers) as (endpoint, requests):
         asyncio.run(scenario(endpoint, requests))
+
+
+def test_model_switch_reloads_project_with_shared_system_prompt(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    project = tmp_path / "AGENTS.md"
+    project.write_text("before-switch", encoding="utf-8")
+    with compatible_endpoint([{"text": "ok"}, {"text": "done"}]) as (endpoint, requests):
+        profiles = tuple(ModelProfile(
+            f"local/{name}", name, base_url=endpoint, api="chat_completions", max_retries=0,
+        ) for name in ("deepseek-v4-pro", "mock-coder"))
+        settings = Settings(llm_profiles=profiles, llm_default=profiles[0].id)
+        runner = AgentRunner(settings=settings, backend=StateBackend())
+        try:
+            assert runner.invoke("hello").output == "ok"
+            project.write_text("after-switch", encoding="utf-8")
+            runner.request_model_change(profiles[1].id)
+            assert runner.invoke("again").output == "done"
+        finally:
+            runner.close()
+    assert [request["model"] for request in requests] == [profile.model for profile in profiles]
+    for request, expected in zip(requests, ("before-switch", "after-switch")):
+        systems = [m["content"] for m in request["messages"] if m["role"] == "system"]
+        assert len(systems) == 1
+        content = systems[0]
+        if isinstance(content, list):
+            content = "".join(block["text"] for block in content if block["type"] == "text")
+        assert content.startswith("You are a coding agent running in Deep Agent CLI.")
+        assert expected in content

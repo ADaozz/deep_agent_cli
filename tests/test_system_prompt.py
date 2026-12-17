@@ -222,3 +222,35 @@ def test_global_agents_md_seeded_and_local_overrides_global_with_status_display(
     global_agents.unlink()
     global_agents.symlink_to(target)
     assert resolve_agents_md(work, config_dir=cfg_dir) is None
+
+
+@pytest.mark.parametrize("role", ["main", "subagent"])
+def test_project_snapshot_on_agent_rebuild(tmp_path, role):
+    project = tmp_path / "AGENTS.md"
+    project.write_text("project-before", encoding="utf-8")
+    (tmp_path / "AGENT.md").write_text("singular-ignored", encoding="utf-8")
+
+    def prepare():
+        model = scripted_model([AIMessage(content="ok"), AIMessage(content="ok")])
+        return create_agent(
+            model=model, role=role, skills=[], permission_mode="ask",
+            backend=FilesystemBackend(root_dir=tmp_path, virtual_mode=True),
+            sandbox_config=SandboxConfig(workspace=tmp_path),
+        )
+
+    capture = CaptureSystem()
+    config = {"configurable": {"thread_id": "snapshot"}, "callbacks": [capture]}
+
+    def invoke(prepared):
+        prepared.graph.invoke({"messages": [HumanMessage(content="hello")]}, config)
+
+    prepared = prepare()
+    invoke(prepared)
+    project.write_text("project-after", encoding="utf-8")
+    invoke(prepared)
+    invoke(prepare())
+    assert len(capture.messages) == 3
+    for message, expected in zip(capture.messages, ("project-before", "project-before", "project-after")):
+        content = message.text
+        assert content.count(expected) == 1
+        assert "singular-ignored" not in content

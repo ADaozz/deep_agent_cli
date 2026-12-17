@@ -83,7 +83,13 @@ Harness 的职责包括图装配、运行控制、工具审批、命令隔离、
 
 ### 系统与委派提示词
 
-构图时依次读取 `agent/bootstrap/prompts/system.md`（内置基础执行约束、信任边界与五段式工程规范 `## Engineering standards`）、子 Agent 专用的 `subagent.md`（仅子 Agent）、`agent.instructions` 和工作区根目录的 `AGENTS.md`。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
+构图时，主 Agent 和子 Agent 按以下顺序组装系统提示词。
+
+1. 加载 `agent/bootstrap/prompts/system.md`，子 Agent 再追加 `subagent.md`。
+2. 追加非空的 `agent.instructions`。
+3. 自动读取工作区根目录的 `AGENTS.md`。文件不存在、读取发生 I/O 错误或内容全为空白时，回退到配置目录下的 `AGENTS.md`（默认 `~/.deep-agent/AGENTS.md`，全局文件不接受符号链接）。两者不合并，单数 `AGENT.md` 不参与加载。
+
+每次模型调用都会携带已组装的系统提示词。复用同一张图时不会逐轮重读文件，重启或切换模型等触发重新构图后才会读取修改。主 Agent 注入 MCP 工具时追加宿主运行说明，运行时环境快照由中间件随模型调用附加。
 
 `start_task` 的工具描述由 `agent/tools/prompts/delegation.md` 与当前角色适用的 `delegation_root.md` 或 `delegation_sync.md` 组成。当前容量由 `read_task` 返回。Flash 审查使用独立的 `agent/runtime/review.md`。
 
