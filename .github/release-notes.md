@@ -1,5 +1,35 @@
 ## v0.4.1 更新内容
 
+### 升级前请检查配置
+
+若使用旧字段 `agent.compaction_threshold`，请将原值迁移到 `agent.compaction.threshold` 并删除旧键，否则启动时会报告配置错误。已有配置和自定义文案不会自动覆盖。
+
+```yaml
+agent:
+  compaction:
+    threshold: 0.60
+```
+
+### Companion 与终端体验
+
+- 本机玲音和 SSH 向日葵的空闲摘要精简至四行。长分支保留变更数，服务列表只绘制可见行，工具热力图突出失败次数。SSH 断连时隐藏旧服务。
+- Kitty Graphics 和 Sixel 支持动画，直连 iTerm2 使用静态首帧。复用器、单色终端与窄窗口分别使用像素、单色和颜文字回退。
+- 手动输入完整斜杠命令时保留补全菜单。运行状态文案支持 `quotes`，兼容旧的 `fgo`。
+
+[本机截图](https://raw.githubusercontent.com/ADaozz/deep_agent_cli/v0.4.1/docs/companion-local.png) · [SSH 截图](https://raw.githubusercontent.com/ADaozz/deep_agent_cli/v0.4.1/docs/companion-ssh.png) · [窄栏截图](https://raw.githubusercontent.com/ADaozz/deep_agent_cli/v0.4.1/docs/companion-compact.png) · [Companion 使用指南](https://github.com/ADaozz/deep_agent_cli/blob/v0.4.1/docs/companion.md)
+
+### 长会话和项目指令
+
+- 自动压缩先精简重复工具输出，仍达到阈值时再生成摘要。支持独立摘要模型和超出上下文窗口后的恢复。
+- 使用 `/compact [摘要重点]` 主动压缩已完成的对话。Python API 新增 `runner.context_budget()` 和 `runner.compact_context()`。
+- 默认工程规范移至全局 `AGENTS.md`。工作区同名文件优先，两者不合并。使用 `/status` 查看指令来源。
+
+### 交互式命令、SSH 与凭据
+
+- 长命令支持增量输出、后台运行和交互式输入。用 `/stdin` 接管进程输入，按 `Esc` 脱离。
+- `/ssh` 支持远端执行、文件传输和端口转发。远程命令使用 SSH 用户的实际权限，不受本地 Bubblewrap 隔离。
+- 用 `/secrets` 管理凭据。命令通过 `secret_refs` 按需引用。查看[执行指南](https://github.com/ADaozz/deep_agent_cli/blob/v0.4.1/docs/execution.md)和[安全凭据管理](https://github.com/ADaozz/deep_agent_cli/blob/v0.4.1/docs/secrets.md)。
+
 ### 安全加固与凭据边界
 
 - **宿主 SSH 认证端点隔离**：将 `AskPass` 与 `ControlMaster` Unix Socket 移入受保护的私有运行时目录（在 `restricted` 与 `full-access` 下均对沙箱与文件工具不可见），并叠加 256-bit 内存令牌、`SO_PEERCRED`、同 PID/mount namespace 与宿主进程血缘校验。

@@ -19,7 +19,7 @@ deep-agent --version
 
 ## 命令
 
-输入 `/` 后紧贴输入框下方显示无边框双列内联补全列表（左列命令名，右列对齐显示描述，选中项以 `>` 与当前主题强调色高亮——默认 `lain-violet` 为粉紫、`classic` 为青色，无整行背景填充；最大可见条数由 `ui.completion_menu_lines` 控制，超出时底部显示 `↓ N more` / `↑ A more`）。候选按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先：
+输入 `/` 后紧贴输入框下方显示无边框双列内联补全列表（左列命令名，右列对齐显示描述，选中项以 `>` 与当前主题强调色高亮——默认 `lain-violet` 为粉紫、`classic` 为青色，无整行背景填充；最大可见条数由 `ui.completion_menu_lines` 控制，超出时底部显示 `↓ N more` / `↑ A more`）。手动输入完整命令名时，补全列表仍保持可见。候选按连续子串匹配（例如 `/elp` 匹配 `/help`），完整匹配和前缀匹配优先：
 
 - 输入 `/` 后可直接按 `↑` / `↓` 选择第一层命令（首尾止步不循环），继续输入或退格实时过滤，`Tab` 或 `Enter` 填入当前命令并收起第一层列表，不自动弹出子命令。
 - 需要在第一层命令上继续补全子命令（如 `/model`、`/theme`、`/permission`、`/sandbox`、`/mcp`、`/secrets`、`/ssh`、`/stdin`、`/status`、`/lain`、`/watch`、`/image`、`/attachments`）时，再按一次 `Tab` 显式展开子命令补全列表（与第一层共用同一无边框双列样式），手动输入空格或自由参数不会自动弹出。
@@ -30,7 +30,7 @@ deep-agent --version
 | `/help` | 命令和快捷键列表 |
 | `/lain [问题\|stats]` | 向右侧 Companion 提问；`/lain stats` 查看上轮工具明细（无需模型），见 [companion.md](companion.md) |
 | `/watch [pid\|进程名\|list\|off]` | 展开指定服务的 4 维资源监控卡片（最多同时展开 2 个）或盯住非 CLI 启动的外部进程（本机与 `/ssh` 均支持），见 [companion.md](companion.md) |
-| `/status` | 查看模型、目录、权限、会话信息和上下文剩余量 |
+| `/status` | 查看模型、目录、权限、`AGENTS.md` 来源、会话和上下文用量 |
 | `/status details` | 运行状态、模型与推理强度、输入能力、工具数及其名称、按模型与强度分组的会话 TPS 统计 |
 | `/new` | 继承当前模型、推理强度、权限和沙箱模式，新建空会话（首次发送消息后才保存） |
 | `/resume` | 列出有内容的会话并选择；`/resume <id前缀>` 直接切换 |
@@ -43,7 +43,7 @@ deep-agent --version
 | `/ssh` | 连接和管理远程 SSH 主机（`connect`/`disconnect`/`reconnect`/`status`/`add`/`remove`/`upload`/`download`/`forward`/`unforward`/`scope`），见 [execution.md](execution.md#远程-ssh-执行模式) |
 | `/stdin [execution_id\|off]` | 进入当前会话运行中交互进程（`pipe` / `pty`）的直输模式，`/stdin off` 或 `Esc` 脱离，见 [execution.md](execution.md) |
 | `/sandbox restricted\|full-access` | 切换文件系统模式。`full-access` 写入当前真实环境，见 [sandbox.md](sandbox.md#文件系统模式) |
-| `/compact` | 手动压缩上下文 |
+| `/compact [摘要重点]` | 手动压缩已完成的对话，可指定要保留的重点 |
 | `/image <路径>` | 为下一条消息附加图片；`/image clipboard` 从剪贴板读取；`/image` 列出；`/image clear` 清空 |
 | `/attachments cleanup` | 删除不再被任何会话引用的图片文件 |
 | `/pause` | 在下一个模型安全点暂停 |
@@ -223,12 +223,16 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 - 权限或模型切换排队、输入清空、复制成功等临时提示在该位置显示 1 秒后恢复原状态；工作中、取消中、交互选择和待审批状态持续显示。临时提示自动消失不会删除聊天记录中的相关消息。
 - 底栏第一行：工作区路径、当前模型、会话中文摘要（无摘要时显示 thread_id）；当右侧 Companion 面板收起（终端低于 120×32）时，右侧自动恢复显示 Git 分支与变更状态（`⎇ branch · state`）。当前用户家目录缩写为 `~/`，例如 `/home/neo/project` 显示为 `~/project`；仅改变显示，不改变实际访问路径。
 - 底栏第二行：运行状态、执行模式、权限模式；右侧为上下文占用。
-- 上下文占用 = 模型最近一次返回的 token usage / `context_window`。端点不返回 usage 时只显示窗口大小；`context_window` 为 0 时不显示。
+- 上下文占用按有效输入 token 数占 `context_window` 的比例计算。空会话显示 `0.0% used`，缺少有效用量时显示 `Unknown`，窗口为 0 时不显示。
 
 
 ### Companion
 
-终端至少 120 列、32 行时，右侧 28% 的区域显示头像与状态 HUD（宽栏 24 列 × 12 行，优先使用 Kitty Graphics 或 Sixel 分段动画，兼容模式使用静态半块像素，窄栏自动折叠为 2 行 Kaomoji；本机固定为 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称）、本机或远端 SSH 主机 CPU / GPU / RAM / DISK、单行 Git、全宽 Services、Tool Health 工具调用热力图和聊天。Services 默认每条进程缩略为 1 行，鼠标单击或使用 `/watch <pid|进程名>` 可展开最多 2 个进程树的 4 维监控卡片（CPU + 火花线、GPU/VRAM + 火花线、RAM、Disk I/O），并支持盯住非 CLI 启动的外部进程。聊天区占据剩余高度，输入框固定在底部。可用鼠标左键拖选侧栏文字，松开时复制到剪贴板。
+终端至少 120 列、32 行时，右侧 28% 的区域显示 Companion。本机显示玲音，连接 `/ssh` 后显示向日葵。宽栏展示头像和状态，窄栏使用两行颜文字。不同终端的动画、静态图及像素回退见[头像与终端兼容性](companion.md#头像与终端兼容性)。
+
+- 资源条下依次显示 Git、Services 和 Tool Health。分支名过长时优先保留变更数。SSH 断线后隐藏旧服务并显示 `SSH disconnected`。
+- 单击服务行或使用 `/watch <PID 或进程名>` 查看 CPU、GPU、内存和磁盘 I/O，最多同时展开两张卡片。端口按 `:远端→本机` 显示。
+- 工具调用失败时，热力图用 `×` 标记，并在图例右侧显示失败总数。聊天输入框固定在底部。拖选侧栏文字后松开鼠标即可复制。
 
 按 `Ctrl+→` 进入侧栏聊天，`Enter` 发送，`Ctrl+←` 或 `Esc` 返回主输入；也可以输入 `/lain <问题>`。`/lain stats` 查看上轮工具明细。完整统计口径、4 维进程监控、Tool Health 规则与只读 RPC 权限边界见 [Companion](companion.md)。
 
@@ -262,5 +266,12 @@ Esc 取消当前 Run 时会传播到全部关联子任务（包括后台任务�
 
 ## 上下文压缩
 
-- 自动：由 Deep Agents 处理，上下文接近窗口上限时摘要旧消息，见 [architecture.md](architecture.md#上下文压缩)。期间状态栏显示 `Compacting context`。
-- 手动：`/compact`。要求最近一次模型 usage 达到自动阈值的一半（配置了 `context_window` 时约为窗口的 42.5%），未达到时显示当前占用。运行中或有待处理的交互时不可用。
+系统先精简重复的历史工具输出，仍达到自动摘要阈值时才调用摘要模型。原始会话记录保留。可在 [`agent.compaction`](configuration.md#agent-说明agent) 中调整阈值、模型和摘要长度。
+
+会话空闲且没有待处理交互或排队输入时，输入 `/compact` 可主动压缩已完成的对话，不受自动阈值限制。也可以指定摘要重点，例如：
+
+```text
+/compact 保留已修改文件、失败测试和下一步验证命令
+```
+
+运行时显示 `Compacting context`。预算计算、历史归档与超限重试见[上下文管理、压缩与溢出恢复](architecture.md#上下文管理压缩与溢出恢复)。

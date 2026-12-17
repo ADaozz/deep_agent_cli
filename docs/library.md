@@ -39,6 +39,19 @@ runner.close()
 - 不传 `session_store` 时，会话只保存在内存中。持久化可参考 `agent/cli/main.py` 中的 `create_runner()`。
 - `AgentRunner` 同一时间只允许一个操作；并发调用会抛出 `RuntimeError`。
 
+## 上下文预算与手动压缩
+
+在上例的 `runner.close()` 之前，`context_budget()` 返回当前请求预算。调用 `compact_context()` 前应等待本轮结束，处理完审批、补充输入和排队消息。
+
+```python
+budget = runner.context_budget()
+print(budget.estimated_input_tokens, budget.available_input_tokens)
+result = runner.compact_context(instructions="保留失败测试与后续修复计划")
+print(result.status, result.summarized_count, result.file_path)
+```
+
+默认 `force=True`，手动压缩无需达到自动阈值。摘要模型与长度由 [`agent.compaction`](configuration.md#agent-说明agent) 控制。原始历史和结构化任务状态的处理见[架构说明](architecture.md#上下文管理压缩与溢出恢复)。
+
 ## SubAgent 委派
 
 与 CLI 使用同一套 `settings.subagents` 配置，在 `auto` 或 `allow` 权限下提供原生同步 `start_task` 和后台委派工具（`subagents.background`）。

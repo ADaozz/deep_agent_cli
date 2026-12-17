@@ -13,6 +13,7 @@
 
 <p>
   <a href="#功能概览">功能概览</a> ·
+  <a href="#companion">Companion</a> ·
   <a href="#快速开始">快速开始</a> ·
   <a href="#模型与扩展">模型与扩展</a> ·
   <a href="#权限沙箱与凭据">权限、沙箱与凭据</a> ·
@@ -28,7 +29,7 @@
 
 所有工具调用与命令输出都会实时显示在终端转录区，默认在文件改动、命令执行、网页工具和外部 MCP 调用前请求确认，命令通过 Bubblewrap 在隔离环境中运行。如需在其他 Python 程序中复用运行核心，可使用 [Python API](docs/library.md)。
 
-> 当前版本为 **v0.4.1**。在稳定版发布前，配置格式、会话存储结构与 Python API 仍可能出现不兼容变更。
+> 当前版本为 **v0.4.1**。升级前请将旧配置 `agent.compaction_threshold` 迁移到 [`agent.compaction.threshold`](docs/configuration.md#agent-说明agent)。在稳定版发布前，配置格式、会话存储结构与 Python API 仍可能出现不兼容变更。
 
 ---
 
@@ -41,6 +42,7 @@
 - **工具卡片与 Diff 审阅**：每次文件修改和命令执行显示状态、耗时与摘要；`Ctrl+R` 在原卡片展开完整 Diff，`Ctrl+O` 折叠或展开工具输出，`Ctrl+T` 折叠或展开思考内容。
 - **运行中介入与排队**：Agent 运行期间，按 `Enter` 发送 steering 指令介入当前轮次，按 `Alt+Enter` 排队后续任务（`Alt+↑` 可撤回输入框），按 `Esc` 取消当前轮次，`/pause` 在下一个模型安全点暂停。
 - **交互面板与会话恢复**：审批、补充提问和敏感信息录入通过独立交互面板完成，按 `F2` 可重新打开挂起的面板；会话保存在 SQLite 中，可通过 `deep-agent resume` 按摘要或 ID 前缀恢复。
+- **长会话**：系统先精简重复的工具输出，仍超出阈值时再生成摘要。可用 `/compact 保留测试失败原因和待办事项` 主动指定摘要重点。详见[上下文压缩](docs/tui.md#上下文压缩)。
 
 ### 交互式命令执行
 
@@ -60,10 +62,19 @@
 
 ### Companion
 
-宽终端（至少 120 列 × 32 行）下右侧显示 Companion 侧栏，支持 `/lain` 提问与 `/watch` 单进程 4 维监控：
+终端达到 **120 列 × 32 行** 时，右侧显示 Companion。本机由玲音（Lain Iwakura）显示项目状态，连接 `/ssh` 后切换为向日葵（Muko Aoi），跟踪远端工作区。
 
-- **本地与远程 4 维监控、像素 HUD 与 Tool Health**：顶部采用原生分段动画头像（Kitty Graphics / Sixel，兼容模式使用 24×24 半块静态头像） + 状态 HUD（本机固定显示 `Lain Iwakura`，连接 `/ssh` 时切换为 `Muko Aoi` 粉色头像与全栏 `Muko Aoi` 名称；侧栏收起时主输入区右下恢复显示 Git；WSL2/现代终端自动开启 24-bit TrueColor，窄栏折叠为 2 行 Kaomoji）；每 2 秒采样主机与进程树 CPU / GPU(+VRAM) / RAM / Disk I/O，支持鼠标单击或 `/watch <pid|进程名>` 展开最多 2 个进程卡片（含外部非 CLI 进程），并以 60 次调用窗口展示 Tool Health 热力图。这部分完全在本地/远端宿主运行，不消耗模型调用。
-- **只读伴随对话**：按 `Ctrl+→` 切换到侧栏或输入 `/lain <问题>`，Companion 使用独立模型与只读宿主 RPC 查询当前会话统计、近期工具明细、失败重试、主机/服务 4 维指标和工作区源码。不参与主 Agent 调度，也不能修改文件或执行命令；`/lain stats` 可在无模型情况下查看上一轮工具统计。
+| 本机 · 前端与 API 服务 | SSH · 推理服务与端口转发 |
+|:---:|:---:|
+| ![玲音侧栏，查看 Vite 和 Uvicorn 的端口与工具成功率](https://raw.githubusercontent.com/ADaozz/deep_agent_cli/v0.4.1/docs/companion-local.png) | ![向日葵侧栏，展开 vLLM 资源卡片并显示一次工具失败](https://raw.githubusercontent.com/ADaozz/deep_agent_cli/v0.4.1/docs/companion-ssh.png) |
+
+截图使用演示数据。右图的 `:8000→18000` 表示远端 8000 端口转发到本机 18000。
+
+- **查状态**。Git 变更、服务端口和最近 60 次已完成工具调用的成功率集中显示。监控与 `/lain stats` 不调用模型。
+- **看进程**。单击服务或输入 `/watch <PID 或进程名>`，展开 CPU、GPU、内存与磁盘 I/O。最多同时展开两个进程树。
+- **问当前会话**。按 `Ctrl+→` 进入侧栏，或输入 `/lain 最近失败的是哪个工具？`。独立模型只读查询会话和源码，不能执行命令或改写文件。
+
+[查看窄栏截图、头像协议与故障排查](docs/companion.md#头像与终端兼容性)
 
 ---
 
@@ -94,7 +105,7 @@ deep-agent --version
 
 ### 2. 初始化与配置
 
-进入目标项目目录首次运行 `deep-agent`，程序会生成 `~/.deep-agent/config.yaml`、Skills 目录以及 Lain 默认资源后退出（不会覆盖已有配置）：
+进入目标项目目录首次运行 `deep-agent`，程序会生成 `~/.deep-agent/config.yaml`、全局 `AGENTS.md`、Skills 目录和 Companion 提示词后退出（不会覆盖已有配置）：
 
 ```bash
 cd ~/projects/my-app
@@ -167,7 +178,7 @@ pipx upgrade deep-agent-cli
 
 - **模型配置与切换**：`config.yaml` 支持按来源（provider）配置多个 OpenAI 兼容端点，支持 `chat_completions` 与 `responses`、自定义 `headers`（含 `{session_id}` 占位）、模型上下文窗口、图片输入能力和 `reasoning_efforts`。空闲时通过 `/model` 选择模型；运行中按 `Ctrl+P` / `Alt+P` 排队切换，在下一次模型调用前生效。
 - **MCP 服务**：通过 `~/.deep-agent/mcp.json` 与 `/mcp` 管理 stdio 和 Streamable HTTP MCP 服务，支持 Bearer Token 与 OAuth 认证。所有 MCP 连接运行在宿主进程中，详见 [MCP 集成](docs/mcp.md)。
-- **Skills 与项目指令**：自动读取项目根目录 `AGENTS.md`；通过 `~/.deep-agent/skills/` 与项目内 Skills 复用操作流程，终端内通过 `/skill` 选择插入。
+- **Skills 与项目指令**：优先加载工作区根目录的 `AGENTS.md`，缺失或为空时使用全局指令，`/status` 可查看文件来源；通过 `~/.deep-agent/skills/` 与项目内 Skills 复用操作流程，终端内通过 `/skill` 选择插入。
 
 ---
 
@@ -216,7 +227,7 @@ flowchart TD
 |---|---|---|
 | **使用与配置** | [配置参考](docs/configuration.md) | 模型来源、接口类型、沙箱挂载、UI、快捷键与环境变量 |
 | | [终端交互指南](docs/tui.md) | 斜杠命令、快捷键、队列介入、交互面板、图片与会话管理 |
-| | [Companion](docs/companion.md) | 像素 HUD、单进程 4 维资源监控（`/watch`）、Tool Health 热力图与只读对话 |
+| | [Companion](docs/companion.md) | 角色头像、终端兼容性、进程树资源监控（`/watch`）、Tool Health 热力图与只读对话 |
 | **机制与安全** | [沙箱与权限](docs/sandbox.md) | Bubblewrap 隔离、网络边界、Ask/Auto/Allow 与 WSL2 排查 |
 | | [交互式命令执行](docs/execution.md) | 持久 Worker、Pipe/PTY、前后台 `write_stdin` / `/stdin` 与代码搜索 |
 | | [安全凭据管理](docs/secrets.md) | 掩码录入、作用域隔离、Fernet 持久化、MCP 消费绑定与流式脱敏 |

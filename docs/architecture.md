@@ -347,7 +347,7 @@ Bubblewrap 在 `restricted` 下内置的系统运行时挂载（`/usr`、`/lib` 
 
 TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展示、审批、提问及选择器。操作与显示见 [tui.md](tui.md)。
 
-宽终端下右侧挂载 Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#lain-侧栏companion)、[companion.md](companion.md)。
+宽终端下右侧挂载 Companion：订阅同一套 RunEvent 做本地统计与热力图，对话走独立 Worker 与 Companion 模型，经宿主 RPC 只读访问工作区与当前 Session（含 `session_evidence`、`inspect_current_session`）。聊天气泡复用主转录区的 Rich Markdown 渲染；不执行写入、Shell 或主 Agent 工具。配置与统计口径见 [configuration.md](configuration.md#companion-侧栏)、[companion.md](companion.md)。
 
 ## 观察与验证
 
@@ -361,7 +361,7 @@ TUI 使用 Runner 的公开操作和结构化事件，负责终端输入、展�
 | 运行中消息与模型流取消 | `test_steering.py`、`test_model_stream_cancel.py`、`test_streaming_cancel.py` |
 | 会话持久化、租约与切换 | `test_session.py`、`test_session_lock.py`、`test_session_switch.py` |
 | 会话标题生成与提问截断回退 | `test_session_summaries.py` |
-| Companion 侧栏、诊断与会话探针 | `test_companion.py`、`test_companion_timeline.py` |
+| Companion 侧栏、诊断与会话探针 | `test_companion.py`、`test_companion_timeline.py`、`test_companion_avatar.py` |
 | 模型协议、usage 与附件 | `test_llm.py`、`test_protocol_api.py`、`test_attachments.py` |
 | 上下文管理、两阶段裁剪、独立压缩与溢出恢复 | `test_context_management.py`、`test_payload_recovery.py` |
 | 宿主 MCP、全局开关、OAuth 与 TUI | `test_mcp_*.py`、`test_tui_pty.py` |

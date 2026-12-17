@@ -14,6 +14,8 @@ SubAgent 生命周期由 `SubAgentManager` 与三个工具协同管理：
 | `read_task` | 查询子任务状态与结果；直接父级可通过 `include_logs=true` 读取受限的摘要日志。 |
 | `cancel_task` | 取消运行中的子任务及其整个取消树（含嵌套子任务与运行中的命令）。 |
 
+子任务不继承父对话。需要传递的背景和验收条件应写进 `description`。创建子 Agent 时，系统会重新读取适用的 [`AGENTS.md`](configuration.md#项目与全局指令)。子任务专用指令与项目约定的先后顺序见[系统提示词组装顺序](architecture.md#系统与委派提示词)。
+
 ### 同步与后台规则
 
 - **同步子任务**：父 Agent 阻塞等待结果返回；若尚未到达嵌套深度上限（`depth < max_subagent_depth`），同步子任务可继续向下派发新的同步子任务。

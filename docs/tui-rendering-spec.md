@@ -193,11 +193,7 @@
   - **工具卡片**：`MCP · {serverInfo.name} · {tool_name}`（缺少服务名时为 `MCP · {tool_name}`，缺少原始工具名时保留完整注册名）；不使用 `Calling MCP` / `Called MCP`。
   - **审批面板**：`MCP tool: {serverInfo.name} · {tool_name}`（缺少服务名时为 `MCP tool: {tool_name}`，缺少原始工具名时保留完整注册名）。
   - **Companion Tool Health**：简化展示 `MCP · {tool_name}`（不含服务名；缺少原始工具名时保留完整注册名）；Tool Health 统计、排序与分组仍按完整注册名隔离，不合并不同服务的同名工具计数。
-- Tool Health 面板结构：
-  - 标题栏右侧合并展示 `{total} {call|calls} · {rate}% success`（窄宽度复用 `_fit_footer_parts()` 裁剪且不溢出）。
-  - 仅在存在未展示调用（`shown < total`）时显示范围提示行 `Last {total} {call|calls} · {shown} shown`；全部调用可完整展示时省略该行。
-  - 删除底部重复的总次数/成功/失败汇总行，底部仅保留热力图图例（`Less ■ ■ ■ ■ More   × Failed`）。
-  - 无工具调用时保持 `Tool Health` 与 `No tool calls yet`，不展示虚构的 `100% success`。
+- Tool Health 的标题、空状态和失败统计遵循 [Companion 侧栏](#companion-侧栏)。仅当 `shown < total` 时显示范围提示行 `Last {total} {call|calls} · {shown} shown`。
 - 折叠显示单行参数摘要与按 `tail_lines` 折叠的末尾输出；`Ctrl+O` 展开显示 `Host (outside sandbox)`、完整结构化参数与完整输出。
 - `mcp_list` / `mcp_add` / `mcp_remove` 使用普通工具卡片。
 

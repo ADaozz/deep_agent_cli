@@ -258,7 +258,7 @@ Auto 减少的是确认次数，不是安全边界：Flash 可能判断错误，
 .playwright-cli/
 ```
 
-`.deepagents/` 用于上下文压缩时保存被摘要掉的历史，见 [architecture.md](architecture.md#上下文压缩)。
+`.deepagents/` 用于上下文压缩时保存被摘要掉的历史，见 [architecture.md](architecture.md#上下文管理压缩与溢出恢复)。
 
 ## Playwright 与有头 X11
 

@@ -81,7 +81,7 @@ MCP 的全局开关位于 `~/.deep-agent/mcp.json` 根级的 `"enabled"` 字段�
 
 为防止不同 MCP 服务间工具名冲突，内部统一以 `mcp__<server>__<remote>`（过长或含特殊字符时附带 SHA-256 短哈希）作为唯一注册名。
 
-在 TUI 工具卡片、审批面板与 Lain Tool Health 中，外部 MCP 工具共用同一套身份解析与回退规则：
+在 TUI 工具卡片、审批面板与 Companion Tool Health 中，外部 MCP 工具共用同一套身份解析与回退规则：
 
 1. 优先使用真实握手获得的 `serverInfo.name` 与原始远程工具名；
 2. 缺少服务名称时，仅显示原始远程工具名（例如 `MCP · search_docs`）；
