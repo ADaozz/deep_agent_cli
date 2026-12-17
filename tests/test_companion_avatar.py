@@ -104,7 +104,7 @@ def test_repaint_move_hide_switch_and_exit(protocol, monkeypatch):
         avatar = Avatar()
         avatar.protocol, avatar.cell = protocol, (8, 16)
         output = []
-        pos = SimpleNamespace(xpos=80, ypos=4)
+        pos = SimpleNamespace(xpos=80, ypos=4, width=46, height=12)
         screen = SimpleNamespace(visible_windows_to_write_positions={avatar.window: pos})
         app = SimpleNamespace(
             is_done=False, loop=asyncio.get_running_loop(), create_background_task=asyncio.create_task,
@@ -155,3 +155,158 @@ def test_repaint_move_hide_switch_and_exit(protocol, monkeypatch):
         assert avatar.timer is None and not avatar.uploaded
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("program, term, mux, expected", [
+    ("iTerm.app", "xterm-256color", "", "iterm2"),
+    ("iTerm.app", "screen-256color", "", None),
+    ("iTerm.app", "xterm-256color", "TMUX", None),
+    ("iTerm.app", "xterm-256color", "STY", None),
+    ("vscode", "xterm-256color", "", "probe"),
+    ("", "dumb", "", None),
+])
+def test_graphics_probe_uses_direct_tty_only(monkeypatch, program, term, mux, expected):
+    from io import StringIO
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    from agent.companion.image_protocol import QUERY
+
+    for name in ("TMUX", "STY", "ZELLIJ"):
+        monkeypatch.delenv(name, raising=False)
+    if mux:
+        monkeypatch.setenv(mux, "on")
+    monkeypatch.setenv("TERM", term)
+    monkeypatch.setenv("TERM_PROGRAM", program)
+    monkeypatch.setattr("os.isatty", lambda fd: True)
+    stream = StringIO()
+    output = Vt100_Output(stream, lambda: Size(48, 180), term=term)
+    monkeypatch.setattr(output, "fileno", lambda: -1)
+    parser = Vt100Parser(lambda key: None)
+    app = SimpleNamespace(output=output, input=SimpleNamespace(fileno=lambda: -1, vt100_parser=parser),
+                          invalidate=lambda: None)
+    avatar = Avatar()
+    avatar._probe(app)
+    assert stream.getvalue() == (QUERY if expected == "probe" else "")
+    if expected == "probe":
+        app.input.vt100_parser.feed(f"{ESC}[?62;4c{ESC}[6;9999;9999t")
+        assert avatar.protocol == "sixel" and avatar.cell is None
+        app.input.vt100_parser.feed(f"{ESC}[6;20;10t{ESC}_Gi={QUERY_ID};OK{ST}{ESC}[?62;4c")
+        assert avatar.protocol == "kitty" and avatar.cell == (10, 20)
+        app.is_done = False
+        app.renderer = SimpleNamespace(last_rendered_screen=None)
+        avatar.after_render(app)
+        assert avatar.cell is None
+        avatar._probe(app)
+        assert stream.getvalue() == QUERY + ESC + "[16t"
+        assert app.input.vt100_parser.parser is parser
+    else:
+        assert avatar.protocol == expected
+    avatar.close(app)
+    assert app.input.vt100_parser is parser
+
+
+def test_iterm_static_portrait_is_bounded_and_not_resent_on_every_redraw():
+    from base64 import b64decode
+
+    avatar = Avatar()
+    avatar.protocol = "iterm2"
+    output = []
+    pos = SimpleNamespace(xpos=70, ypos=5, width=46, height=12)
+    screen = SimpleNamespace(visible_windows_to_write_positions={avatar.window: pos})
+    app = SimpleNamespace(
+        is_done=False, renderer=SimpleNamespace(last_rendered_screen=screen), invalidate=lambda: None,
+        output=SimpleNamespace(write_raw=output.append, flush=lambda: None, get_size=lambda: (180, 48)),
+    )
+    avatar.probed_size = app.output.get_size()
+    avatar.rows("lain", "focused", "")
+    avatar.after_render(app)
+    avatar.after_render(app)
+    assert len(output) == 1 and avatar.timer is None
+    assert output[0].startswith(f"{ESC}7{ESC}[6;71H{ESC}]1337;File=inline=1;width=24;height=12;preserveAspectRatio=1:")
+    assert output[0].endswith(f"\a{ESC}8")
+    assert b64decode(output[0].split(":", 1)[1].split("\a")[0], validate=True) == (FRAMES / "lain-0.png").read_bytes()
+    pos.height = 8
+    avatar.after_render(app)
+    assert avatar.shown is None and app.renderer._last_screen is None
+    assert len(output) == 1
+
+
+@pytest.mark.parametrize("name", ["lain", "aoi"])
+def test_monochrome_fallback_has_solid_detail_without_color(name):
+    from prompt_toolkit.output.color_depth import ColorDepth
+    from prompt_toolkit.utils import get_cwidth
+
+    avatar = Avatar()
+    avatar.before_render(SimpleNamespace(is_done=False, color_depth=ColorDepth.DEPTH_1_BIT))
+    rows = avatar.rows(name, "idle", "")
+    assert len(rows) == 12
+    art = ["".join(t for _, t in line) for line in rows]
+    assert all(get_cwidth(row) == 24 for row in art)
+    assert "█" in "".join(art) and "░" in "".join(art)
+    assert all(not style for row in rows for style, _ in row)
+
+
+def test_sixel_cancel_on_hide_and_encoding_failure(monkeypatch):
+    async def run():
+        avatar = Avatar()
+        avatar.protocol, avatar.cell = "sixel", (8, 16)
+        screen = SimpleNamespace(visible_windows_to_write_positions={avatar.window: SimpleNamespace(xpos=0, ypos=0, width=46, height=12)})
+        app = SimpleNamespace(
+            is_done=False, loop=asyncio.get_running_loop(), create_background_task=asyncio.create_task,
+            renderer=SimpleNamespace(last_rendered_screen=screen), invalidate=lambda: None,
+            output=SimpleNamespace(get_size=lambda: (180, 50)),
+        )
+        avatar.probed_size = app.output.get_size()
+        avatar.rows("lain", "idle", "")
+        avatar.after_render(app)
+        task = avatar.pending
+        avatar.request = None
+        avatar.after_render(app)
+        assert avatar.pending is None
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        def fail(*args):
+            raise OSError("missing frame")
+
+        monkeypatch.setattr("agent.companion.avatar.sixel_frame", fail)
+        avatar.rows("aoi", "idle", "")
+        avatar.after_render(app)
+        await avatar.pending
+        assert avatar.rows("aoi", "idle", "") == render_pixel_icon("aoi")
+        assert avatar.timer is None and avatar.pending is None
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("protocol", ["kitty", "sixel"])
+@pytest.mark.parametrize("cell", [(7, 14), (9, 20), (14, 16), (20, 42)])
+def test_native_placement_stays_within_avatar_cells(protocol, cell):
+    avatar = Avatar()
+    avatar.protocol, avatar.cell = protocol, cell
+    pos = SimpleNamespace(xpos=53, ypos=4)
+    cw, ch = cell
+    for name in CLIPS:
+        key, width, height = avatar._placement(pos, name)
+        if protocol == "sixel":
+            width, height = (width + cw - 1) // cw, (height + ch - 1) // ch
+        left, top = key.x - pos.xpos, key.y - pos.ypos
+        right, bottom = 24 - left - width, 12 - top - height
+        assert min(left, top, right, bottom) >= 0
+        assert abs(left - right) <= 1 and abs(top - bottom) <= 1
+
+
+def test_kitty_upload_roundtrip_and_chunk_boundaries():
+    from base64 import b64decode
+    from agent.companion.image_protocol import kitty_upload
+
+    chunks = kitty_upload("aoi", 0, 17).removesuffix(ST).split(ST)
+    encoded = []
+    for index, chunk in enumerate(chunks):
+        command, payload = chunk.split(";", 1)
+        if not index:
+            assert command.startswith(f"{ESC}_Ga=t,t=d,f=100,i=17,")
+        assert command.endswith(f"m={int(index < len(chunks)-1)},q=2")
+        assert 0 < len(payload) <= 4096
+        encoded.append(payload)
+    assert b64decode("".join(encoded), validate=True) == (FRAMES / "aoi-0.png").read_bytes()

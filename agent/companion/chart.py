@@ -77,23 +77,25 @@ class ActivityHeatmap:
         else:
             accent, muted, text_color, activity_cells, failed_cell = palette
         if not calls:
-            return [
-                [(accent, _truncate_cells("Tool Health", width))],
-                [(muted, _truncate_cells("No tool calls yet", width))],
-            ]
+            title, gap, stats = _fit_footer_parts("Tool Health", "0 calls", width)
+            return [[(accent, title), ("", gap), (muted, stats)]]
 
         total = len(calls)
         failed = sum(obs.outcome == "failed" for obs in calls)
         success = total - failed
         rate = f"{100 * success / total:.1f}".rstrip("0").rstrip(".")
         calls_label = "call" if total == 1 else "calls"
-        title, gap, stats = _fit_footer_parts("Tool Health", f"{total} {calls_label} · {rate}% success", width)
+        summary = f"{total} {calls_label} · {rate}% success"
+        heading = "Tool Health" if get_cwidth(summary) + 12 <= width else "Tools"
+        if get_cwidth(summary) + 6 > width:
+            summary = summary.removesuffix(" success")
+        title, gap, stats = _fit_footer_parts(heading, summary, width)
         max_name_width = max(1, min(24, width // 2))
         columns = max(1, (width - max_name_width - 1) // 2)
         groups = [calls[i:i + CALLS_PER_GROUP] for i in range(0, total, CALLS_PER_GROUP)][-columns:]
         shown = sum(map(len, groups))
         rows = [
-            [(accent, title), ("", gap), (accent, stats)],
+            [(accent, title), ("", gap), (failed_cell[0] if failed else text_color, stats)],
         ]
         if shown < total:
             window_label = f"Last {total} {calls_label} · {shown} shown"
@@ -132,7 +134,7 @@ class ActivityHeatmap:
                 row.append(failed_cell if name in failures else activity_cells[activity[name]])
             rows.append(row)
 
-        rows.append(_legend(width, muted=muted, activity_cells=activity_cells, failed_cell=failed_cell))
+        rows.append(_legend(width, failed, muted=muted, activity_cells=activity_cells, failed_cell=failed_cell))
         return rows
 
 
@@ -163,7 +165,7 @@ def tool_health_labels(
     return {name: _truncate_cells(title, width) for name, title in labels.items()}
 
 
-def _legend(width, *, muted=MUTED, activity_cells=ACTIVITY_CELLS, failed_cell=FAILED_CELL):
+def _legend(width, failed, *, muted=MUTED, activity_cells=ACTIVITY_CELLS, failed_cell=FAILED_CELL):
     colors = [(muted, "Less ")]
     for i, cell in enumerate(activity_cells):
         if i:
@@ -171,5 +173,11 @@ def _legend(width, *, muted=MUTED, activity_cells=ACTIVITY_CELLS, failed_cell=FA
         colors.append(cell)
     colors.append((muted, " More"))
     legend_width = sum(get_cwidth(text) for _, text in colors)
-    gap = max(1, width - legend_width - get_cwidth("× Failed"))
-    return [*colors, ("", " " * gap), failed_cell, (muted, " Failed")]
+    if not failed:
+        return colors
+    label = f" {failed} failed"
+    if legend_width + get_cwidth(label) + 2 > width:
+        colors = colors[1:-1]
+        legend_width = sum(get_cwidth(text) for _, text in colors)
+    gap = " " * max(1, width - legend_width - get_cwidth(label) - 1)
+    return [*colors, ("", gap), failed_cell, (failed_cell[0], label)]

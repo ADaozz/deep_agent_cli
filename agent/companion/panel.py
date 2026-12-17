@@ -5,7 +5,7 @@ from __future__ import annotations
 from bisect import bisect_left
 from datetime import datetime
 
-from prompt_toolkit.layout import HSplit, VSplit, Window
+from prompt_toolkit.layout import Dimension, HSplit, VSplit, Window
 from prompt_toolkit.layout.controls import UIContent, UIControl
 from prompt_toolkit.mouse_events import MouseEventType
 from prompt_toolkit.utils import get_cwidth
@@ -24,6 +24,7 @@ from agent.execution.environment import detect_runtime_environment, host_distrib
 
 NARROW_BANNER_THRESHOLD = 40
 MAX_SERVICE_PANEL_ROWS = 12
+SERVICE_CARD_ROWS = 4
 _DEFAULT_COMPANION_PALETTE = CompanionPalette(
     background=BACKGROUND, border=BORDER, accent=ACCENT, muted=MUTED,
     text=TEXT, lain_bubble=LAIN_BUBBLE, user_bubble=USER_BUBBLE,
@@ -125,11 +126,15 @@ class ServiceRows(UIControl):
     def _expanded_set(self) -> set[str]:
         return set(self.companion.expanded_service_keys()) if hasattr(self.companion, "expanded_service_keys") else set()
 
+    @staticmethod
+    def _body_height(items, expanded):
+        return len(items) + (SERVICE_CARD_ROWS - 1) * len(expanded)
+
     def desired_height(self) -> int:
-        if not (items := getattr(self.companion, "services", ()) or ()):
-            return 2
-        expanded = self._expanded_set()
-        return min(MAX_SERVICE_PANEL_ROWS, 1 + sum(4 if _service_key(r) in expanded else 1 for r in items))
+        if not getattr(self.companion, "telemetry_connected", True):
+            return 1
+        items = getattr(self.companion, "services", ()) or ()
+        return min(MAX_SERVICE_PANEL_ROWS, 1 + self._body_height(items, self._expanded_set()))
 
     def _compact_row(self, row, width: int, p: CompanionPalette) -> list[tuple[str, str]]:
         count, ext = getattr(row, "proc_count", 1) or 1, bool(getattr(row, "external", False))
@@ -213,31 +218,40 @@ class ServiceRows(UIControl):
 
     def draw(self, width: int, height: int) -> list[list[tuple[str, str]]]:
         p = self._palette()
-        items, connected, watches = getattr(self.companion, "services", ()) or (), getattr(self.companion, "telemetry_connected", True), getattr(self.companion, "watches", ()) or ()
-        expanded = self._expanded_set()
-        heading = "SERVICES · OFFLINE" if not connected else "SERVICES"
-        subtitle = "SSH disconnected" if not connected else f"{len(items)} running{f' · {len(expanded)}/2 pin' if items else ''}"
-        header_line = aligned([(p.accent, _truncate_cells(heading, max(8, width - 10)))], [(p.muted, _truncate_cells(subtitle, max(6, width - 10)))], width)
-        body_lines, body_keys = [], []
-        if not items:
-            hint = "Remote monitoring paused" if not connected else (f"Watching: {', '.join(watches)} (waiting…)" if watches else "No active services (/watch <pid|name>)")
-            body_lines.append([(p.muted, _truncate_cells(hint, width))])
-            body_keys.append(None)
+        connected = getattr(self.companion, "telemetry_connected", True)
+        items = (getattr(self.companion, "services", ()) or ()) if connected else ()
+        watches = getattr(self.companion, "watches", ())
+        expanded = self._expanded_set() if items else set()
+        if not connected:
+            status, color = "SSH disconnected", p.failed
+        elif items:
+            status, color = f"{len(items)} running", p.text
+            if expanded:
+                status += f" · {len(expanded)}/2 pin"
+        elif watches:
+            status, color = "Waiting · " + ", ".join(watches), p.accent
         else:
-            for row in items:
-                key = _service_key(row)
-                if key in expanded:
-                    card = self._expanded_card(row, width, p)
-                    body_lines.extend(card)
-                    body_keys.extend([key] * len(card))
-                else:
-                    body_lines.append(self._compact_row(row, width, p))
-                    body_keys.append(key)
+            status, color = "Idle · /watch", p.muted
+        header_line = aligned([(p.accent, "Services")], [(color, _truncate_cells(status, width - 9))], width)
         cap = max(0, height - 1)
-        self._max_scroll = max(0, len(body_lines) - cap)
+        self._max_scroll = max(0, self._body_height(items, expanded) - cap)
         self._scroll = min(self._max_scroll, max(0, self._scroll))
-        self._row_keys = [None, *body_keys[self._scroll : self._scroll + cap]]
-        return [header_line, *body_lines[self._scroll : self._scroll + cap]]
+        lines, self._row_keys = [header_line], [None]
+        skip = self._scroll
+        for row in items:
+            if len(lines) >= height:
+                break
+            key = _service_key(row)
+            size = SERVICE_CARD_ROWS if key in expanded else 1
+            if skip >= size:
+                skip -= size
+                continue
+            card = self._expanded_card(row, width, p) if key in expanded else [self._compact_row(row, width, p)]
+            visible = card[skip:skip + height - len(lines)]
+            lines.extend(visible)
+            self._row_keys.extend([key] * len(visible))
+            skip = 0
+        return lines
 
     def create_content(self, width, height):
         try:
@@ -342,7 +356,7 @@ class ChatRows(Rows):
         self._last_doc = doc
         if not units:
             self.maximum = self.top = 0
-            return [[(palette.muted, _truncate_cells("Watching current session...", width))]] if height else []
+            return []
         if c.anchor is None:
             doc.ensure_viewport(None, height, overscan=10)
             self.maximum = self.top = max(0, doc.line_count - height)
@@ -429,31 +443,31 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
             alias = ""
         mode_text = f"SSH·{alias}{'' if connected else ' [OFF]'}" if is_ssh else "LOCAL"
         hud_prefix = "AOI" if is_ssh else "NAVI"
-        items = getattr(companion, "services", ()) or ()
-        expanded_n = len(companion.expanded_service_keys()) if hasattr(companion, "expanded_service_keys") else 0
         link_state = str(getattr(companion, "connection", "STARTING") or "STARTING")
         if w >= NARROW_BANNER_THRESHOLD and h >= ICON_HEIGHT:
             icon_rows = avatar.rows(icon_name, getattr(companion, "behavior", "idle"), p.background)
             gap = "  " if w >= ICON_WIDTH + 18 else " "
             info_w = max(4, w - ICON_WIDTH - len(gap))
+            heading = f"{hud_prefix} // {hud_label}"
             hud_core = [
-                [(p.accent, _truncate_cells(f"{hud_prefix} // {hud_label}", info_w))],
+                [(p.accent, heading if get_cwidth(heading) <= info_w else hud_label)],
                 [(p.text, _truncate_cells(phrase, info_w))],
                 [(p.border, "╌" * min(info_w, 24))],
                 [(p.muted, "MODE "), (p.accent if is_ssh else p.text, _truncate_cells(mode_text, max(2, info_w - 5)))],
-                [(p.muted, "PROC "), (p.text, _truncate_cells(f"{len(items)} svc · {expanded_n}/2 pin" if items else "0 active", max(2, info_w - 5)))],
                 [(p.muted, "LINK "), (p.accent if link_state == "CONNECTED" else p.muted, _truncate_cells(link_state, max(2, info_w - 5)))],
-                [(p.muted, _truncate_cells("click svc · /watch", info_w))],
             ]
             hud_lines = [[] for _ in range(max(0, (ICON_HEIGHT - len(hud_core)) // 2))] + hud_core
             return [
                 [*(icon_rows[i] if i < len(icon_rows) else [("", " " * ICON_WIDTH)]), ("", gap), *(hud_lines[i] if i < len(hud_lines) else [])]
                 for i in range(ICON_HEIGHT)
             ]
-        svc_badge = f"{len(items)} svc" if items else link_state
+        heading = f"{kaomoji} {hud_prefix} // {hud_label}"
+        if get_cwidth(heading + mode_text) >= w:
+            heading = f"{kaomoji} {hud_label}"
+        mode = _truncate_cells(mode_text, w - get_cwidth(heading) - 1)
         return [
-            aligned([(p.accent, _truncate_cells(f"{kaomoji} {hud_prefix} // {hud_label}", max(8, w - get_cwidth(mode_text) - 1)))], [(p.accent if is_ssh else p.muted, mode_text)], w),
-            aligned([(p.text, _truncate_cells(phrase, max(6, w - get_cwidth(svc_badge) - 1)))], [(p.muted, svc_badge)], w),
+            aligned([(p.accent, heading)], [(p.accent if is_ssh else p.muted, mode)], w),
+            aligned([(p.text, phrase)], [(p.muted, _truncate_cells(link_state, w - get_cwidth(phrase) - 1))], w),
         ]
 
     def _resource(index: int, name: str):
@@ -474,12 +488,25 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
 
     def _git_line(w, h):
         p, g = pal(), git_summary()
-        detail, avail = g.label().removeprefix("⎇ ") or "No repository", max(4, w - 5)
-        if g.available and get_cwidth(detail) > avail:
+        detail = g.label().removeprefix("⎇ ") or "No repository"
+        color = p.failed if g.error else p.accent if g.available and g.changed else p.muted
+        if g.available:
             branch, _, state = detail.rpartition(" · ")
-            room = avail - get_cwidth(state) - 3
-            detail = f"{_truncate_cells(branch, room)} · {state}" if room > 0 else state
-        return [[(p.accent, "GIT  "), (p.muted if g.error else p.text, _truncate_cells(detail, avail))]]
+            room = w - 4 - get_cwidth(state) - 3
+            right = [(p.text, _truncate_cells(branch, room)), (p.border, " · "), (color, state)] if room > 0 else []
+        else:
+            state, right = detail, []
+        return [aligned([(p.accent, "Git")], right or [(color, _truncate_cells(state, w - 4))], w)]
+
+    def _chat_heading(w, h):
+        p = pal()
+        title, name = "✦ Talk To Companion", _persona_titles()[1]
+        line = "─" * max(0, w - get_cwidth(title + name) - 2)
+        return [[(p.accent, title), (p.border, f" {line} "), (p.text, name)]]
+
+    def _service_height():
+        rows = service_rows.desired_height()
+        return Dimension(min=min(2, rows), preferred=rows, max=rows)
 
     def _header_height() -> int:
         rt, dist = _header_env()
@@ -517,10 +544,11 @@ def build_panel(companion, git_summary, chart, editor, *, footer_rows, theme_pro
         rule(lambda: pal().accent), avatar.window, rule(lambda: pal().accent),
         VSplit([_resource(0, "CPU"), sep(), _resource(1, "GPU"), sep(), _resource(2, "RAM"), sep(), _resource(3, "DISK")], height=2, padding=1),
         rule(lambda: pal().accent), Window(Rows(_git_line, muted=muted_color), height=1),
-        rule(lambda: pal().border), Window(service_rows, height=service_rows.desired_height),
-        rule(lambda: pal().accent), Window(Rows(lambda w, h: chart.draw(w, ACTIVITY_HEIGHT), muted=muted_color), height=lambda: len(chart.draw(companion.geometry()[0], ACTIVITY_HEIGHT))),
-        rule(lambda: pal().accent), Window(Rows(lambda w, h: [[(pal().accent, "Talk To Companion")]], muted=muted_color), height=1),
-        Window(chat_rows), editor, Window(height=footer_rows),
+        Window(service_rows, height=_service_height, wrap_lines=False),
+        Window(Rows(lambda w, h: chart.draw(w, ACTIVITY_HEIGHT), muted=muted_color),
+               height=lambda: len(chart.draw(companion.geometry()[0], ACTIVITY_HEIGHT)), wrap_lines=False),
+        Window(Rows(_chat_heading, muted=muted_color), height=1),
+        Window(chat_rows, height=Dimension(min=2)), editor, Window(height=footer_rows),
     ])
     pane = VSplit([Window(width=2), content, Window(width=2)], width=lambda: companion.geometry()[0] + 4, style=lambda: to_ptk_style("", bg=pal().background, fg=pal().text))
     pane.avatar, pane.chat_rows, pane.service_rows = avatar, chat_rows, service_rows  # type: ignore[attr-defined]

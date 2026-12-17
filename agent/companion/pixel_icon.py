@@ -180,3 +180,17 @@ def render_pixel_icon(name: str, *, bg: str = "") -> list[list[tuple[str, str]]]
 
 def behavior_hud(behavior: str) -> tuple[str, str, str]:
     return BEHAVIOR_HUD.get(behavior, BEHAVIOR_HUD["idle"])
+
+
+def render_monochrome_icon(name: str) -> list[list[tuple[str, str]]]:
+    """Retain the sprite's outlines and eyes when the terminal strips all colors."""
+    sprite = PIXEL_ICONS[name]
+    rows = []
+    for top, bottom in zip(sprite.rows[::2], sprite.rows[1::2]):
+        cells = []
+        for upper, lower in zip(top, bottom):
+            ink = (upper in "KE") + 2 * (lower in "KE")
+            shade = "░" if upper in "HPY" or lower in "HPY" else " "
+            cells.append((shade, "▀", "▄", "█")[ink])
+        rows.append([("", "".join(cells))])
+    return rows

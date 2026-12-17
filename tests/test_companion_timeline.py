@@ -73,7 +73,7 @@ def test_heatmap_uses_tool_results_and_preserves_cumulative_statistics(tmp_path)
             c.event(RunEvent(kind, name="read", tool_call_id=call, **kwargs), "fixed model")
 
         empty = chart.draw(30, 8)
-        assert [row[0][1] for row in empty] == ["Tool Health", "No tool calls yet"]
+        assert len(empty) == 1 and empty[0][0][1] == "Tool Health" and empty[0][-1][1] == "0 calls"
         event("tool_started", "a")
         assert chart.draw(30, 8) is empty
         await c.save_statistics()
@@ -90,7 +90,7 @@ def test_heatmap_uses_tool_results_and_preserves_cumulative_statistics(tmp_path)
         assert populated[0][-1][1] == "2 calls · 50% success"
         assert not any("Last " in text for row in populated for _, text in row)
         assert populated[1][-1] == FAILED_CELL
-        assert "× Failed" in "".join(text for _, text in populated[-1])
+        assert "× 1 failed" in "".join(text for _, text in populated[-1])
         assert not any("1 success · 1 failed" in text for row in populated for _, text in row)
         assert len(c.timeline.series["fixed model", "default", "read"].recent) == 2
         await c.save_statistics()
@@ -171,7 +171,7 @@ def test_heatmap_groups_top_tools_and_prioritizes_failures(tmp_path):
     assert [cell for cell in legend if cell[1] == "■"] == [
         ("#FFFFFF", "■"), ("#FFD5EC", "■"), ("#F7BDD7", "■"), ("#F18AB6", "■"),
     ]
-    assert "× Failed" in "".join(text for _, text in legend)
+    assert "× 4 failed" in "".join(text for _, text in legend)
     assert not any("15 success" in text for row in rows for _, text in row)
 
 
@@ -192,7 +192,7 @@ def test_heatmap_keeps_latest_60_across_models_and_restores_completion_order(tmp
     assert wide[1][0][1] == "Last 60 calls · 57 shown"
     assert wide[2][0][1].strip() == "execute"
     assert wide[2][1::2] == [FAILED_CELL] + [ACTIVITY_CELLS[3]] * 18
-    assert "× Failed" in "".join(text for _, text in wide[-1])
+    assert "× 6 failed" in "".join(text for _, text in wide[-1])
     assert not any("54 success" in text for row in wide for _, text in row)
     _observe_tool(c.timeline, -1, "old", failed=True)
     assert chart.draw(64, 9) is wide
@@ -200,7 +200,7 @@ def test_heatmap_keeps_latest_60_across_models_and_restores_completion_order(tmp
     assert narrow[0][-1][1] == "60 calls · 90% success"
     assert narrow[1][0][1] == "Last 60 calls · 21 shown"
     assert narrow[2][1::2] == [ACTIVITY_CELLS[3]] * 7
-    assert "× Failed" in "".join(text for _, text in narrow[-1])
+    assert "× 6 failed" in "".join(text for _, text in narrow[-1])
     transact(c.database, c.timeline.pending)
     c.timeline = restore_session(c.database, "s", c.window)
     assert chart.draw(64, 9) == wide
@@ -290,7 +290,7 @@ def test_heatmap_shows_remote_mcp_names_without_merging_counts(tmp_path):
     labels = [row[0][1].strip() for row in drawn[1:4]]
     # Two different MCP servers sharing the remote tool name "search" remain separate rows & counts.
     assert labels == ["MCP · search", "MCP · search", "read"]
-    assert "× Failed" in "".join(text for _, text in drawn[-1])
+    assert "×" not in "".join(text for _, text in drawn[-1])
     assert c.timeline.series["fixed model", "default", ambiguous].counts["success"] == 3
     assert c.timeline.series["fixed model", "default", beta].counts["success"] == 3
     assert ("fixed model", "default", "search") not in c.timeline.series
@@ -372,7 +372,7 @@ def test_heatmap_layout_right_aligns_labels_tightly_and_centers_whole_block(tmp_
         top_label = matrix[0][0][1].strip()
         assert top_label.startswith("MCP · very_long") if width >= 40 else top_label.startswith("MCP · ")
         assert "Parallel" not in top_label
-        assert rows[0][-1][1] == "6 calls · 100% success"
+        assert rows[0][-1][1] == ("6 calls · 100%" if width == 26 else "6 calls · 100% success")
 
 
 def test_committed_start_survives_crash_and_replay(tmp_path):
@@ -658,12 +658,12 @@ def test_tool_health_header_conditional_range_narrow_width_and_simplified_mcp_la
 
     from agent.companion.chart import ActivityHeatmap
 
-    # 1) Empty state: Tool Health + No tool calls yet, no fabricated 100% success.
+    # 1) Empty state: Tool Health + 0 calls, no fabricated 100% success.
     c_empty = companion(tmp_path / "empty", lambda: "s")
     empty_rows = ActivityHeatmap(c_empty).draw(44, 9)
     empty_text = "\n".join("".join(text for _, text in row) for row in empty_rows)
     assert "Tool Health" in empty_text
-    assert "No tool calls yet" in empty_text
+    assert "0 calls" in empty_text
     assert "success" not in empty_text
 
     # 2) Singular (1 call) & shown == total: omits range hint row and bottom summary row.
@@ -673,7 +673,7 @@ def test_tool_health_header_conditional_range_narrow_width_and_simplified_mcp_la
     assert len(one_rows) == 3  # header + 1 matrix row + legend
     assert one_rows[0][-1][1] == "1 call · 100% success"
     assert not any("Last " in text for row in one_rows for _, text in row)
-    assert "× Failed" in "".join(text for _, text in one_rows[-1])
+    assert "×" not in "".join(text for _, text in one_rows[-1])
 
     # 3) Plural & shown < total on narrow width: keeps "Last N calls · M shown" without overflow.
     c_many = companion(tmp_path / "many", lambda: "s")
@@ -686,7 +686,7 @@ def test_tool_health_header_conditional_range_narrow_width_and_simplified_mcp_la
         assert all(sum(get_cwidth(text) for _, text in row) <= width for row in rows)
     narrow_rows = many_chart.draw(26, 9)
     assert any("Last 45 calls · " in text and "shown" in text for row in narrow_rows for _, text in row)
-    assert not any("failed" in text for row in narrow_rows for _, text in row)  # bottom "N failed" summary gone
+    assert "× 5 failed" in "".join(text for _, text in narrow_rows[-1])
 
     # 4) MCP rows show simplified "MCP · <tool>" (no server name) while isolating cross-server counts.
     c_mcp = companion(tmp_path / "mcp", lambda: "s")

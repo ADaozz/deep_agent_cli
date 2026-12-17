@@ -55,6 +55,8 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
             return cls(2026, 11, 20, 13, 16, seconds, tzinfo=tz)
 
     seconds = 0
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("PROMPT_TOOLKIT_COLOR_DEPTH", raising=False)
     monkeypatch.setattr("agent.companion.panel.datetime", Clock)
     monkeypatch.setattr("agent.companion.panel.detect_runtime_environment", lambda: "WSL2")
     monkeypatch.setattr("agent.companion.panel.host_distribution", lambda: "Ubuntu 24.04")
@@ -112,7 +114,7 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 right = "\n".join("".join(screen.data_buffer[y][x].char for x in range(width+1, columns))
                                   for y in range(rows))
                 for label in (
-                    "CPU", "GPU", "RAM", "DISK", "GIT", "SERVICES",
+                    "CPU", "GPU", "RAM", "DISK", "Git", "Services",
                     "Talk To Companion", "Tool Health",
                 ):
                     assert label in right
@@ -129,21 +131,19 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                     "Companion [ Lain Iwakura ]" if columns >= 240 else
                     "Lain Iwakura" if columns >= 160 else "Lain"
                 )
-                git_idx = next(i for i, row in enumerate(panel) if row.strip().startswith("GIT"))
+                git_idx = next(i for i, row in enumerate(panel) if row.strip().startswith("Git"))
                 assert ("master · clean" if count else "No repository") in panel[git_idx]
-                heading = next(i for i, row in enumerate(panel) if "SERVICES" in row)
-                assert heading == git_idx + 2
-                assert f"{count} running" in panel[heading]
+                heading = next(i for i, row in enumerate(panel) if "Services" in row)
+                assert heading == git_idx + 1
+                assert (f"{count} running" if count else "/watch") in panel[heading]
                 chart_heading = next(i for i, row in enumerate(panel) if "Tool Health" in row)
-                expected_svc_rows = max(2, 1 + count)
-                assert chart_heading == heading + expected_svc_rows + 1
-                assert set(panel[chart_heading - 1].strip()) == {"─"}
-                assert panel[chart_heading + 1].strip() == "No tool calls yet"
-                assert panel[chart_heading + 2].strip() == "─" * (columns - width - 5)
-                assert panel[chart_heading + 3].strip().startswith("Talk To Companion")
-                watching = chart_heading + 4
-                assert panel[watching].strip() == "Watching current session..."
-                assert MUTED in screen.data_buffer[watching + 2][width + 3].style
+                assert chart_heading == heading + 1 + count
+                assert panel[chart_heading].strip().endswith("0 calls")
+                assert panel[chart_heading + 1].strip().startswith("✦ Talk To Companion")
+                assert panel[chart_heading + 1].strip().endswith("Lain")
+                assert not panel[chart_heading + 2].strip()
+                assert "Watching current session" not in right and "0 active" not in right
+                assert MUTED in screen.data_buffer[chart_heading + 2][columns - 3].style
                 editor_positions[columns] = lain_editor.ypos
                 assert all(row.startswith("  ") and row.endswith("  ") for row in panel)
                 assert columns - width - 1 == round(columns * .28)
@@ -156,7 +156,6 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 title_divider = 1 if suffix else 2
                 for divider in (
                     title_divider, resources - 1, resources + 2,
-                    chart_heading - 1, chart_heading + 2,
                 ):
                     assert panel[divider].strip() == "─" * (columns - width - 5)
                     assert ACCENT in screen.data_buffer[divider + 2][width + 3].style
@@ -200,15 +199,14 @@ def test_resizing_preserves_draft_and_clips_both_columns(draft, monkeypatch):
                 side_rows = ["".join(screen.data_buffer[y][x].char for x in range(width + 1, columns))
                              for y in range(rows)]
                 chat_y = next(y for y, row in enumerate(side_rows) if "Talk To Companion" in row)
-                assert set(side_rows[chat_y - 1].strip()) == {"─"}
-                assert side_rows[chat_y - 2].strip().endswith("× Failed")
-                assert side_rows[chat_y + 1].strip() == "Watching current session..."
+                assert side_rows[chat_y - 1].strip().endswith("× 2 failed")
+                assert not side_rows[chat_y + 1].strip()
                 editor = next(pos for window, pos in screen.visible_windows_to_write_positions.items()
                               if window.content is app.lain_editor)
                 assert editor.ypos == editor_positions[columns]
                 side_cells = [screen.data_buffer[y][x] for y in range(2, chat_y) for x in range(width, columns)]
                 assert any(cell.char == "×" and "#FF5585" in cell.style for cell in side_cells)
-                assert "× Failed" in "".join(cell.char for cell in side_cells)
+                assert "× 2 failed" in "".join(cell.char for cell in side_cells)
         runner.close()
     asyncio.run(run())
 
@@ -361,8 +359,9 @@ def test_local_shows_lain_and_ssh_switches_panel_to_muko_aoi(tmp_path):
     assert "AOI // STANDBY" in banner_text
     assert "Lain" not in banner_text and "NAVI" not in banner_text
 
-    chat_hdr_ui = content.children[12].content.create_content(46, 1)
-    assert "".join(t for _, t in chat_hdr_ui.get_line(0)) == "Talk To Companion"
+    chat_hdr_ui = content.children[9].content.create_content(46, 1)
+    heading = "".join(t for _, t in chat_hdr_ui.get_line(0))
+    assert heading.startswith("✦ Talk To Companion") and heading.endswith("Aoi")
 
     chat_lines = panel.chat_rows.visible_lines(46, 6)
     chat_text = "\n".join("".join(t for _, t in line) for line in chat_lines)
@@ -1260,3 +1259,87 @@ def test_worker_environment_uses_only_injected_key(tmp_path, monkeypatch):
     assert captured[0]["DEEPSEEK_API_KEY"] == "from-config"
     assert "DEEPSEEK_API_KEY" not in captured[1]
     assert all(set(env) <= {"HOME", "PATH", "LANG", "DEEPSEEK_API_KEY"} for env in captured)
+
+
+def test_service_status_preserves_ports_and_hides_stale_ssh_data(tmp_path):
+    from prompt_toolkit.utils import get_cwidth
+    from agent.companion.panel import ServiceRows
+
+    c = companion(tmp_path, lambda: "test")
+    rows = ServiceRows(c)
+    c.telemetry_connected = True
+    c.watches = ("后端服务" * 10,)
+    assert rows.desired_height() == 1
+    waiting = "".join(text for _, text in rows.draw(30, 1)[0])
+    assert "Waiting" in waiting and get_cwidth(waiting) <= 30
+    c.services = (Service(101, "1", 101, "开发服务" * 10, False, (8000,), target="ssh:dev",
+                          forwarded_ports=((18000, 8000),)),)
+    assert rows.desired_height() == 2
+    service = "".join(text for _, text in rows.draw(30, 2)[1])
+    assert ":8000→18000" in service and get_cwidth(service) <= 30
+    c.telemetry_connected = False
+    assert rows.desired_height() == 1
+    offline = rows.draw(30, 2)
+    assert len(offline) == 1 and offline[0][-1][1] == "SSH disconnected"
+    assert rows._row_keys == [None]
+
+
+@pytest.mark.parametrize("columns,rows", [(120, 32), (160, 40), (180, 48)])
+def test_busy_companion_keeps_git_state_and_input_visible(columns, rows):
+    from agent.cli.gitinfo import GitSummary
+
+    async def run():
+        runner = AgentRunner(model=scripted_model([]), backend=StateBackend())
+        output = DummyOutput()
+        output.get_size = lambda: Size(rows=rows, columns=columns)
+        with create_pipe_input() as pipe:
+            app = CliApplication(runner, input=pipe, output=output)
+            app._git_summary = GitSummary(branch="feature/窗口调整" * 12, changed=27, available=True)
+            app.companion.services = tuple(Service(i, "1", i, "服务", False, (8000+i,)) for i in range(16))
+            for item in app.companion.services[:2]:
+                app.companion.toggle_expand(item.key)
+            for i in range(45):
+                name = ("read", "write", "edit", "execute")[i % 4]
+                app.companion.event(RunEvent("tool_started", tool_call_id=str(i), name=name), "model")
+                app.companion.event(RunEvent("tool_completed", tool_call_id=str(i), is_error=i == 0), "model")
+            paint(app)
+            screen = app.application.renderer._last_screen
+            side = ["".join(screen.data_buffer[y][x].char for x in range(app._width()+1, columns))
+                    for y in range(rows)]
+            assert any(row.strip().endswith("27 changed") for row in side)
+            assert any("× 1 failed" in row for row in side)
+            assert any("16 running" in row for row in side)
+            assert any("Talk To Companion" in row for row in side)
+            assert all(row.startswith("  ") and row.endswith("  ") for row in side[2:])
+            positions = screen.visible_windows_to_write_positions
+            assert any(window.content is app.lain_editor for window in positions)
+            assert app._companion_panel.service_rows._max_scroll > 0
+        runner.close()
+
+    asyncio.run(run())
+
+
+def test_service_scroll_only_formats_visible_rows(tmp_path, monkeypatch):
+    from agent.companion.panel import ServiceRows
+
+    c = companion(tmp_path, lambda: "test")
+    c.services = tuple(Service(i, "1", i, f"job{i}", False, ()) for i in range(100))
+    c.toggle_expand(c.services[0].key)
+    control = ServiceRows(c)
+    formatted = []
+    original = control._compact_row
+
+    def measure(item, width, palette):
+        formatted.append(item.name)
+        return original(item, width, palette)
+
+    monkeypatch.setattr(control, "_compact_row", measure)
+    control._scroll = 3
+    visible = control.draw(44, 4)
+    assert len(visible) == 4 and control._max_scroll == 100
+    assert formatted == ["job1", "job2"]
+    assert control._row_keys == [None, *(row.key for row in c.services[:3])]
+    control._scroll = 999
+    control.draw(44, 4)
+    assert formatted[-3:] == ["job97", "job98", "job99"]
+    assert control._row_keys == [None, *(row.key for row in c.services[-3:])]

@@ -77,14 +77,19 @@ class GraphicsReplies:
 
 
 @lru_cache(maxsize=64)
-def _kitty_base64_chunks(name: str, index: int) -> tuple[str, ...]:
+def _png_base64_chunks(name: str, index: int) -> tuple[str, ...]:
     png = (FRAMES / f"{name}-{index}.png").read_bytes()
     payload = base64.b64encode(png).decode("ascii")
     return tuple(payload[pos:pos + 4096] for pos in range(0, len(payload), 4096))
 
 
+def iterm_portrait(name: str, columns: int, rows: int) -> str:
+    data = "".join(_png_base64_chunks(name, 0))
+    return f"{ESC}]1337;File=inline=1;width={columns};height={rows};preserveAspectRatio=1:{data}\a"
+
+
 def kitty_upload(name, index, image_id):
-    raw_chunks = _kitty_base64_chunks(name, index)
+    raw_chunks = _png_base64_chunks(name, index)
     last = len(raw_chunks) - 1
     return "".join(
         f"{ESC}_G{f'a=t,t=d,f=100,i={image_id},' if pos == 0 else ''}m={int(pos < last)},q=2;{chunk}{ST}"

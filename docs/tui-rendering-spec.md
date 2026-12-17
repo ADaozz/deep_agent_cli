@@ -391,9 +391,31 @@ Execution scope: Sandbox (restricted)
 - 自定义模板支持 `~/.deep-agent/themes/*.yaml|yml|json` 与 `extends` 继承链（带环检测与色值校验）；损坏或非法模板文件安全跳过并输出告警，未知主题名安全回退至 `lain-violet`（`default` 别名自动解析至 `lain-violet`）。
 - Companion 默认随主题联动；配置 `companion.follow_theme: false` 时锁定经典 Lain 紫粉配色。
 
-Companion 侧栏宽版标题使用 `Companion [ 角色全名 ]`。本机与 SSH 的对话区标题均为 `Talk To Companion`。
+### Companion 侧栏
 
-宽版头像容器占 24 列 × 12 行。终端报告 Kitty Graphics 或 Sixel 能力及单元格像素尺寸时，头像在容器内等比居中。两种协议均由应用播放内置帧，Kitty Graphics 优先。输出过慢时显示原生静态首帧，缺少图像能力或像素尺寸时使用 24×24 Unicode 半块头像。窄版继续使用两行 Kaomoji。
+宽版标题使用 `Companion [ 角色全名 ]`。头像旁保留角色状态、短句、运行模式和连接状态。横向空间不足时先省略 NAVI 或 AOI 前缀，保留行为状态。服务数和操作提示只在服务区出现。
+
+资源条下的摘要按以下顺序排布，标签左对齐，状态右对齐。空闲时共四行，不在相邻状态之间画独立分隔线。
+
+```text
+Git                              No repository
+Services                         Idle · /watch
+Tool Health                            0 calls
+✦ Talk To Companion ───────────────────── Lain
+```
+
+- Git 有仓库时显示分支和状态。长分支按终端列宽缩略，保留变更数量。无仓库和 clean 用弱色，变更用强调色，错误用失败色。
+- Services 有服务时显示运行数，固定服务时追加固定数。行内保留端口映射、点击展开和滚轮滚动。等待监测时显示目标，SSH 断连时仅显示断连状态。高度受限时收缩服务列表，为聊天记录保留至少两行，输入框位置保持不变。
+- Tool Health 无调用时不绘制图表或成功率。有调用时展示调用数、成功率和原有热力图。空间不足时标题缩短为 Tools，再省略 success。仅有失败时在图例右侧显示 `× N failed`，统计覆盖当前工具窗口，包括超出图表可见范围的调用。
+- 聊天标题用单行星标、细线和角色短名（本机 Lain，SSH Aoi），空记录不显示旁白。沿用侧栏主题色，不依赖图标字体。
+
+#### 头像与协议回退
+
+宽版头像容器占 24 列 × 12 行，窄版使用两行 Kaomoji。仅在直连交互终端且容器完整可见时启用原生图片。
+
+- Kitty Graphics 与 Sixel 根据终端回复和单元格像素尺寸等比居中，Kitty 优先。输出过慢时回退到原生静态首帧。窗口缩放或隐藏后恢复时重新读取像素尺寸。
+- 直连 iTerm2（`TERM_PROGRAM=iTerm.app`）用 OSC 1337 按容器列数和行数等比显示静态首帧，无需像素尺寸。静止时不重复发送。
+- tmux、GNU Screen、Zellij、缺少图像能力或缺少必要尺寸时使用 24×24 Unicode 半块头像。单色终端用块字符和阴影保留轮廓。隐藏时停止刷新、取消待处理编码并清理图像，退出时恢复输入解析器。
 
 | 角色 | 每帧 | 进入 | 工作循环 | 退出 |
 |---|---|---|---|---|
