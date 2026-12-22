@@ -294,22 +294,34 @@ class TranscriptUnitMemo:
         return limit
 
 
+def _subtask_has_running(sub: SubtaskView) -> bool:
+    return sub.status == "running" or any(_subtask_has_running(c) for c in sub.children)
+
+
+def block_has_running(block: ToolBlock) -> bool:
+    return block.status == "running" or any(_subtask_has_running(s) for s in block.subtasks)
+
+
 def _unit_has_running(unit: RenderUnit[Any]) -> bool:
     owner = unit.owner
     if isinstance(owner, ToolBlock):
-        return owner.status == "running"
-    return isinstance(owner, tuple) and any(isinstance(i, ToolBlock) and i.status == "running" for i in owner)
+        return block_has_running(owner)
+    return isinstance(owner, tuple) and any(isinstance(i, ToolBlock) and block_has_running(i) for i in owner)
 
 
 def _refresh_unit_indices(
     memo: TranscriptUnitMemo, blocks: list[Any], indices: Sequence[int], state: CliState,
     timezone: ZoneInfo, limits: UiDisplayLimits, *, theme: TuiTheme, patched_out: list[int] | None = None,
+    spinner_tick: int | None = None,
 ) -> int | None:
     for unit_idx in indices:
         start_idx = memo.ends[unit_idx - 1] if unit_idx else 0
         prev = blocks[start_idx - 1] if start_idx else None
         after_user = isinstance(prev, MessageBlock) and prev.kind == "user"
-        new_unit, next_idx = _next_unit(blocks, start_idx, blocks[start_idx], after_user, state, timezone, limits, theme=theme)
+        new_unit, next_idx = _next_unit(
+            blocks, start_idx, blocks[start_idx], after_user, state, timezone, limits,
+            theme=theme, spinner_tick=spinner_tick,
+        )
         if next_idx != memo.ends[unit_idx]:
             return unit_idx
         memo.units[unit_idx] = new_unit
@@ -329,15 +341,17 @@ def transcript_units(
     state: CliState, timezone: ZoneInfo | None = None, width: int = 80,
     *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     memo: TranscriptUnitMemo | None = None, theme: TuiTheme = DEFAULT_THEME,
+    spinner_tick: int | None = None,
 ) -> list[TranscriptUnit[Any]]:
     del width
     timezone = timezone or ZoneInfo(DEFAULT_UI_TIMEZONE)
+    resolved_tick = _spinner_tick() if spinner_tick is None else spinner_tick
     blocks = [
         b for b in state.blocks
         if not (isinstance(b, MessageBlock) and b.kind == "assistant" and not b.content.strip() and not b.thinking.strip())
     ]
     if memo is None:
-        return [_header_unit(theme), *_units_from(blocks, 0, state, timezone, limits, theme=theme)[0]]
+        return [_header_unit(theme), *_units_from(blocks, 0, state, timezone, limits, theme=theme, spinner_tick=resolved_tick)[0]]
     settings = (
         timezone.key, limits, state.thinking_collapsed, state.messages_expanded,
         state.tools_expanded, state.tasks_expanded, state.diffs_expanded, theme.key,
@@ -353,11 +367,17 @@ def transcript_units(
             fallback: int | None = None
             if toggled:
                 idxs = sorted(i for cid in toggled for i in memo.card_unit_indices.get(cid, ()) if i < len(memo.units))
-                fallback = _refresh_unit_indices(memo, blocks, idxs, state, timezone, limits, theme=theme, patched_out=patched)
-            if fallback is None and memo.running_unit_indices and (tick := _spinner_tick()) != memo.last_spinner_tick:
-                fallback = _refresh_unit_indices(memo, blocks, memo.running_unit_indices, state, timezone, limits, theme=theme, patched_out=patched)
+                fallback = _refresh_unit_indices(
+                    memo, blocks, idxs, state, timezone, limits, theme=theme,
+                    patched_out=patched, spinner_tick=resolved_tick,
+                )
+            if fallback is None and memo.running_unit_indices and resolved_tick != memo.last_spinner_tick:
+                fallback = _refresh_unit_indices(
+                    memo, blocks, memo.running_unit_indices, state, timezone, limits, theme=theme,
+                    patched_out=patched, spinner_tick=resolved_tick,
+                )
                 if fallback is None:
-                    memo.last_spinner_tick = tick
+                    memo.last_spinner_tick = resolved_tick
             if fallback is None:
                 if cards_changed:
                     memo.collapsed_cards, memo.view_revision = set(state.collapsed_cards), state.view_revision
@@ -368,17 +388,17 @@ def transcript_units(
             kept = bisect_left(memo.ends, changed) if changed < len(blocks) else bisect_right(memo.ends, changed)
             if toggled and kept > 0:
                 idxs = sorted(i for cid in toggled for i in memo.card_unit_indices.get(cid, ()) if i < kept)
-                if (fb := _refresh_unit_indices(memo, blocks, idxs, state, timezone, limits, theme=theme)) is not None:
+                if (fb := _refresh_unit_indices(memo, blocks, idxs, state, timezone, limits, theme=theme, spinner_tick=resolved_tick)) is not None:
                     kept = min(kept, fb)
-            if memo.running_unit_indices and kept > 0 and _spinner_tick() != memo.last_spinner_tick:
+            if memo.running_unit_indices and kept > 0 and resolved_tick != memo.last_spinner_tick:
                 idxs = [i for i in memo.running_unit_indices if i < kept]
-                if (fb := _refresh_unit_indices(memo, blocks, idxs, state, timezone, limits, theme=theme)) is not None:
+                if (fb := _refresh_unit_indices(memo, blocks, idxs, state, timezone, limits, theme=theme, spinner_tick=resolved_tick)) is not None:
                     kept = min(kept, fb)
     else:
         memo.settings, memo.header = settings, None
     if memo.header is None:
         memo.header = _header_unit(theme)
-    units, ends = _units_from(blocks, memo.ends[kept - 1] if kept else 0, state, timezone, limits, theme=theme)
+    units, ends = _units_from(blocks, memo.ends[kept - 1] if kept else 0, state, timezone, limits, theme=theme, spinner_tick=resolved_tick)
     if kept == 0:
         memo.card_unit_indices.clear()
         memo.running_unit_indices.clear()
@@ -403,20 +423,23 @@ def transcript_units(
     memo.revisions = [getattr(b, "revision", 0) for b in blocks]
     memo.collapsed_cards = set(state.collapsed_cards)
     memo.view_revision = state.view_revision
-    memo.last_spinner_tick = _spinner_tick() if memo.running_unit_indices else None
+    memo.last_spinner_tick = resolved_tick if memo.running_unit_indices else None
     return [memo.header, *memo.units]
 
 
 def _units_from(
     blocks: list[Any], index: int, state: CliState, timezone: ZoneInfo, limits: UiDisplayLimits,
-    *, theme: TuiTheme = DEFAULT_THEME,
+    *, theme: TuiTheme = DEFAULT_THEME, spinner_tick: int | None = None,
 ) -> tuple[list[TranscriptUnit[Any]], list[int]]:
     units: list[TranscriptUnit[Any]] = []
     ends: list[int] = []
     while index < len(blocks):
         prev = blocks[index - 1] if index else None
         after_user = isinstance(prev, MessageBlock) and prev.kind == "user"
-        unit, index = _next_unit(blocks, index, blocks[index], after_user, state, timezone, limits, theme=theme)
+        unit, index = _next_unit(
+            blocks, index, blocks[index], after_user, state, timezone, limits,
+            theme=theme, spinner_tick=spinner_tick,
+        )
         units.append(unit)
         ends.append(index)
     return units, ends
@@ -461,6 +484,7 @@ def _is_mergeable_mutation(block: Any, op: str) -> bool:
 def _next_unit(
     blocks: list[Any], index: int, block: Any, after_user: bool, state: CliState,
     timezone: ZoneInfo, limits: UiDisplayLimits, *, theme: TuiTheme = DEFAULT_THEME,
+    spinner_tick: int | None = None,
 ) -> tuple[TranscriptUnit[Any], int]:
     if isinstance(block, MessageBlock):
         return _message_unit(block, state.thinking_collapsed, limits, state.messages_expanded, after_user=after_user, theme=theme), index + 1
@@ -474,7 +498,10 @@ def _next_unit(
     if not state.tools_expanded and _is_explore(block):
         group = _collect_group(blocks, index, _is_explore)
         disc, collapsed, target = _card_disclosure(state, group[0])
-        return _explore_unit(group, limits=limits, after_user=after_user, theme=theme, disclosure=disc, body_hidden=collapsed, click_target=target), index + len(group)
+        return _explore_unit(
+            group, limits=limits, after_user=after_user, theme=theme, disclosure=disc,
+            body_hidden=collapsed, click_target=target, spinner_tick=spinner_tick,
+        ), index + len(group)
     for op in ("create", "modify", "overwrite"):
         if _is_mergeable_mutation(block, op):
             group = _collect_group(blocks, index, lambda b, o=op: _is_mergeable_mutation(b, o))
@@ -489,6 +516,7 @@ def _next_unit(
     return _tool_unit(
         block, state.tools_expanded, limits=limits, after_user=after_user, tasks_expanded=state.tasks_expanded,
         files_full=files_full, theme=theme, disclosure=disc, body_hidden=collapsed, click_target=target,
+        spinner_tick=spinner_tick,
     ), index + 1
 
 
@@ -506,9 +534,11 @@ def _message_unit(
     *, after_user: bool = False, theme: TuiTheme = DEFAULT_THEME,
 ) -> TranscriptUnit[Any]:
     meta = (block.id, _user_preview_text(block), after_user) if block.kind == "user" and not block.pending else None
+    msg_expanded = messages_expanded if block.kind == "user" else False
     return RenderUnit(
         key=("message", id(block)),
-        fingerprint=(block.revision, thinking_collapsed, limits, messages_expanded if block.kind == "user" else False, after_user, theme.key),
+        fingerprint=(block.revision, thinking_collapsed, limits, msg_expanded, after_user, theme.key),
+        height_fingerprint=(thinking_collapsed, limits, msg_expanded, after_user),
         prepare=lambda: Group(*_message(block, thinking_collapsed, limits=limits, messages_expanded=messages_expanded, after_user=after_user, theme=theme)),
         layout=lambda model, _w: model, owner=block,
         estimated_lines=_estimate_message_lines(block, thinking_collapsed=thinking_collapsed, messages_expanded=messages_expanded),
@@ -529,21 +559,33 @@ def _prepare_tool_model(
 def _tool_unit(
     block: ToolBlock, expanded: bool, width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, tasks_expanded: bool = False, files_full: bool = False,
-    theme: TuiTheme = DEFAULT_THEME, disclosure: str = "", body_hidden: bool = False, click_target: tuple[str, str] | None = None,
+    theme: TuiTheme = DEFAULT_THEME, disclosure: str = "", body_hidden: bool = False,
+    click_target: tuple[str, str] | None = None, spinner_tick: int | None = None,
 ) -> TranscriptUnit[Any]:
     del width
     full = expanded or files_full
+    tick = _live_tick(block, spinner_tick)
+    if body_hidden:
+        estimated = 1 if after_user else 2
+    elif expanded:
+        estimated = max(4, min(40, block.output.count("\n") + 3))
+    elif not block.output and not block.subtasks and block.name not in {"write", "edit"}:
+        estimated = 1 if after_user else 2
+    else:
+        estimated = 4
     return RenderUnit(
         key=("tool", id(block), expanded, tasks_expanded, files_full),
-        fingerprint=(block.revision, expanded, tasks_expanded, files_full, _live_tick(block), limits, after_user, theme.key, disclosure, body_hidden),
+        fingerprint=(block.revision, expanded, tasks_expanded, files_full, tick, limits, after_user, theme.key, disclosure, body_hidden),
         prepare_fingerprint=(block.revision, expanded, tasks_expanded, files_full, limits, theme.key),
+        height_fingerprint=(expanded, tasks_expanded, files_full, limits, after_user, body_hidden),
         prepare=lambda: _prepare_tool_model(block, limits=limits, full=full, theme=theme),
         layout=lambda p, w: render_tool_preview(
             block, p[0], expanded=expanded, width=w, limits=limits, after_user=after_user, tasks_expanded=tasks_expanded,
-            mutation_highlighter=p[1], section_highlighters=p[2], theme=theme, disclosure=disclosure, body_hidden=body_hidden,
+            mutation_highlighter=p[1], section_highlighters=p[2], theme=theme, disclosure=disclosure,
+            body_hidden=body_hidden, spinner_tick=tick,
         ),
         owner=block,
-        estimated_lines=(1 if after_user else 2) if body_hidden else (4 if not expanded else max(4, min(40, block.output.count("\n") + 3))),
+        estimated_lines=estimated,
         click_target=click_target, click_first_row_only=click_target is not None and not body_hidden,
     )
 
@@ -552,22 +594,31 @@ def _explore_unit(
     blocks: list[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, theme: TuiTheme = DEFAULT_THEME, disclosure: str = "",
     body_hidden: bool = False, click_target: tuple[str, str] | None = None,
+    spinner_tick: int | None = None,
 ) -> TranscriptUnit[Any]:
     del width
     members = tuple(blocks)
-    tick = next((t for b in members if (t := _live_tick(b)) is not None), None)
+    tick = next((t for b in members if (t := _live_tick(b, spinner_tick)) is not None), None)
     revs = tuple(b.revision for b in members)
+    pad = 0 if after_user else 1
+    if body_hidden:
+        estimated = 1 + pad
+    else:
+        shown = min(len(members), limits.explore_preview_items)
+        more = 1 if len(members) > limits.explore_preview_items else 0
+        estimated = pad + 2 + more + shown
     return RenderUnit(
         key=("explore", id(members[0])),
         fingerprint=(revs, tick, limits, after_user, theme.key, disclosure, body_hidden),
         prepare_fingerprint=(revs, limits, theme.key),
+        height_fingerprint=(limits, after_user, body_hidden),
         prepare=lambda: [build_tool_preview(b, limits=limits) for b in members],
         layout=lambda previews, w: _explore_group(
             members, w, limits=limits, after_user=after_user, previews=previews, theme=theme,
-            disclosure=disclosure, body_hidden=body_hidden,
+            disclosure=disclosure, body_hidden=body_hidden, spinner_tick=tick,
         ),
         owner=members,
-        estimated_lines=(1 if after_user else 2) if body_hidden else min(len(members), limits.explore_preview_items) + 4,
+        estimated_lines=estimated,
         click_target=click_target, click_first_row_only=click_target is not None and not body_hidden,
     )
 
@@ -596,6 +647,7 @@ def _file_mutation_group_unit(
         key=("file_mutation_group", id(members[0]), expanded, files_full),
         fingerprint=(revs, ids, expanded, files_full, limits, after_user, theme.key, disclosure, body_hidden),
         prepare_fingerprint=(revs, ids, expanded, files_full, limits, theme.key),
+        height_fingerprint=(expanded, files_full, limits, after_user, body_hidden),
         prepare=lambda: _prepare_file_mutation_group(members, expanded, limits=limits, files_full=files_full, theme=theme),
         layout=lambda p, w: render_tool_preview(
             members[-1], p[0], expanded=False, width=w, limits=limits, after_user=after_user,
@@ -607,8 +659,10 @@ def _file_mutation_group_unit(
     )
 
 
-def _live_tick(block: ToolBlock) -> int | None:
-    return _spinner_tick() if block.status == "running" else None
+def _live_tick(block: ToolBlock, tick: int | None = None) -> int | None:
+    if not block_has_running(block):
+        return None
+    return _spinner_tick() if tick is None else tick
 
 
 class TranscriptRenderer:
@@ -642,14 +696,23 @@ class TranscriptRenderer:
         if unit.meta is not None:
             rendered.user_preview = unit.meta[1]
 
-    def render_document(self, state: CliState, width: int, *, lazy: bool = False) -> TranscriptDocument:
+    @staticmethod
+    def current_spinner_tick() -> int:
+        return _spinner_tick()
+
+    def render_document(
+        self, state: CliState, width: int, *, lazy: bool = False, spinner_tick: int | None = None,
+    ) -> TranscriptDocument:
         if width != self._width:
             self._virtual.set_width(width)
             self._documents.clear()
             self._width = width
         mode = (state.tools_expanded, state.tasks_expanded, state.diffs_expanded)
         memo = self._units.setdefault(mode, TranscriptUnitMemo())
-        units = transcript_units(state, self._timezone, width, limits=self._limits, memo=memo, theme=self._theme)
+        units = transcript_units(
+            state, self._timezone, width, limits=self._limits, memo=memo, theme=self._theme,
+            spinner_tick=spinner_tick,
+        )
         if not self._show_header:
             units = units[1:]
         doc_entry = self._documents.get(mode)
@@ -1087,12 +1150,16 @@ def _explore_group(
     blocks: Sequence[ToolBlock], width: int = 80, *, limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS,
     after_user: bool = False, previews: Sequence[ToolPreview] | None = None,
     theme: TuiTheme = DEFAULT_THEME, disclosure: str = "", body_hidden: bool = False,
+    spinner_tick: int | None = None,
 ) -> Any:
     previews = list(previews) if previews is not None else [build_tool_preview(b, limits=limits) for b in blocks]
     running, waiting = any(b.status == "running" for b in blocks), any(b.status == "waiting" for b in blocks)
     interrupted = sum(b.status == "interrupted" for b in blocks)
     failed = [(b, p) for b, p in zip(blocks, previews) if b.is_error]
-    symbol, color = _tool_status_marker("error" if failed or interrupted else "running" if running else "waiting" if waiting else "completed", theme=theme)
+    symbol, color = _tool_status_marker(
+        "error" if failed or interrupted else "running" if running else "waiting" if waiting else "completed",
+        theme=theme, spinner_tick=spinner_tick,
+    )
     muted, branch_style = to_rich_style(theme.tokens.muted_text), to_rich_style(theme.tokens.tree_branch)
     count, max_w = len(blocks), max(1, width - 1)
     verb = "Exploring" if running else "Explore" if waiting or interrupted or failed else "Explored"
@@ -1154,13 +1221,13 @@ def render_tool_preview(
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
     tasks_expanded: bool = False, mutation_highlighter: Any = None,
     section_highlighters: dict[str, Any] | None = None, theme: TuiTheme = DEFAULT_THEME,
-    disclosure: str = "", body_hidden: bool = False,
+    disclosure: str = "", body_hidden: bool = False, spinner_tick: int | None = None,
 ) -> Any:
     if preview.command_execution is not None:
         return _command_card(
             block.output, preview.command_execution, expanded, width, limits=limits, after_user=after_user,
             heading=preview.title, action_label=preview.action_label, action_category=preview.action_category,
-            theme=theme, disclosure=disclosure, body_hidden=body_hidden,
+            theme=theme, disclosure=disclosure, body_hidden=body_hidden, spinner_tick=spinner_tick,
         )
     if preview.kind == "failure":
         return _failure_card(block, preview, expanded, width, after_user=after_user, theme=theme, disclosure=disclosure, body_hidden=body_hidden)
@@ -1170,10 +1237,10 @@ def render_tool_preview(
         title = _subagent_title(
             block.status, preview.target, is_error=block.is_error,
             background=is_background_launch(block.name, block.arguments),
-            max_width=max(1, width - 2), disclosure=disclosure, theme=theme,
+            max_width=max(1, width - 2), disclosure=disclosure, theme=theme, spinner_tick=spinner_tick,
         )
     else:
-        symbol, color = _tool_status_marker(block.status, block.is_error, theme=theme)
+        symbol, color = _tool_status_marker(block.status, block.is_error, theme=theme, spinner_tick=spinner_tick)
         summary = preview.title or f"{preview.verb} {preview.target}".strip()
         title = Text.assemble(
             (f"{symbol} ", color), *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
@@ -1192,7 +1259,7 @@ def render_tool_preview(
     if preview.kind == "task":
         if output := block.output.strip():
             body.extend(_subagent_result(output, console, width, expanded=tasks_expanded, limit=limits.tail_lines, error=block.is_error, text_at=2, spine="", theme=theme))
-        body.extend(_subagent_tree(block.subtasks, console=console, width=width, expanded=tasks_expanded, limit=limits.tail_lines, theme=theme))
+        body.extend(_subagent_tree(block.subtasks, console=console, width=width, expanded=tasks_expanded, limit=limits.tail_lines, theme=theme, spinner_tick=spinner_tick))
     elif preview.group == "mutation":
         body.extend(_mutation_body(preview, width, mutation_highlighter=mutation_highlighter, section_highlighters=section_highlighters, theme=theme))
     elif preview.lines:
@@ -1218,10 +1285,11 @@ def render_tool_preview(
 def _subagent_title(
     status: str, description: str, *, is_error: bool = False, background: bool = False,
     max_width: int | None = None, disclosure: str = "", theme: TuiTheme = DEFAULT_THEME,
+    spinner_tick: int | None = None,
 ) -> Text:
     desc = " ".join(str(description or "").split()) or "Delegated task"
     failed = status not in {"cancelled", "interrupted", "waiting", "unconfirmed"} and (is_error or status in {"failed", "error"})
-    symbol, color = _tool_status_marker("error" if failed else status, failed, theme=theme)
+    symbol, color = _tool_status_marker("error" if failed else status, failed, theme=theme, spinner_tick=spinner_tick)
     marker, label = f"{symbol} ", ("Running SubAgent" if status == "running" else "SubAgent")
     prefix, bg_suffix, status_suffix = f"{label} · ", (" · background" if background else ""), _tool_status_suffix(status, failed=failed)
     if max_width is not None:
@@ -1255,7 +1323,7 @@ def _subagent_result(
 
 def _subagent_tree(
     nodes: Sequence[SubtaskView], *, console: Console, width: int, expanded: bool, limit: int,
-    pad: str = "", theme: TuiTheme = DEFAULT_THEME,
+    pad: str = "", theme: TuiTheme = DEFAULT_THEME, spinner_tick: int | None = None,
 ) -> list[Text]:
     lines: list[Text] = []
     last, branch_style = len(nodes) - 1, to_rich_style(theme.tokens.tree_branch)
@@ -1265,13 +1333,16 @@ def _subagent_tree(
         failed = node.status in {"failed", "error"}
         title = Text.assemble(
             (branch, branch_style),
-            _subagent_title(node.status, node.description, is_error=failed, max_width=max(1, width - 2 - get_cwidth(branch)), theme=theme),
+            _subagent_title(
+                node.status, node.description, is_error=failed,
+                max_width=max(1, width - 2 - get_cwidth(branch)), theme=theme, spinner_tick=spinner_tick,
+            ),
         )
         lines.extend(_wrap_card_line(title, console, width, indent=text_at, spine=spine, theme=theme))
         if body := (node.result or node.reason).strip():
             lines.extend(_subagent_result(body, console, width, expanded=expanded, limit=limit, error=failed, text_at=text_at, spine=spine, theme=theme))
         if node.children:
-            lines.extend(_subagent_tree(node.children, console=console, width=width, expanded=expanded, limit=limit, pad=pad + ("  " if is_last else "│ "), theme=theme))
+            lines.extend(_subagent_tree(node.children, console=console, width=width, expanded=expanded, limit=limit, pad=pad + ("  " if is_last else "│ "), theme=theme, spinner_tick=spinner_tick))
     return lines
 
 
@@ -1280,10 +1351,14 @@ def _command_card(
     limits: UiDisplayLimits = DEFAULT_UI_DISPLAY_LIMITS, after_user: bool = False,
     heading: str = "", action_label: str = "", action_category: ActionCategory = "command",
     theme: TuiTheme = DEFAULT_THEME, disclosure: str = "", body_hidden: bool = False,
+    spinner_tick: int | None = None,
 ) -> Any:
     status, muted = preview.status, to_rich_style(theme.tokens.muted_text)
     suffix = _tool_status_suffix(status, cancelled=False)
-    symbol, color = _tool_status_marker({"running": "running", "waiting": "waiting", "succeeded": "completed"}.get(status, "error"), theme=theme)
+    symbol, color = _tool_status_marker(
+        {"running": "running", "waiting": "waiting", "succeeded": "completed"}.get(status, "error"),
+        theme=theme, spinner_tick=spinner_tick,
+    )
     title = Text.assemble(
         (f"{symbol} ", color), *([_disclosure_span(disclosure, theme=theme)] if disclosure else []),
         _styled_action_heading(heading or preview.command, action_label=action_label, category=action_category, theme=theme),
@@ -1459,6 +1534,16 @@ def _wrap_card_line(
     line: Text, console: Console, width: int, *, indent: int = 2, spine: str = "", theme: TuiTheme = DEFAULT_THEME,
 ) -> list[Text]:
     available = max(1, width - 2)
+    plain = line.plain
+    if (
+        "\n" not in plain and "\r" not in plain and "\t" not in plain
+        and not plain.endswith(" ")
+        and (
+            (len(plain) <= available and plain.isascii())
+            or len(plain) * 2 <= available
+        )
+    ):
+        return [line]
     indent = min(max(0, indent), available - 1)
     prefix, content = line[:indent], line[indent:]
     wrapped = list(content.wrap(console, max(1, available - indent), overflow="fold")) or [Text("")]
@@ -1482,10 +1567,12 @@ def _tool_status_suffix(status: str, *, failed: bool = False, cancelled: bool = 
     return " — failed" if failed else ""
 
 
-def _tool_status_marker(status: str, is_error: bool = False, *, theme: TuiTheme = DEFAULT_THEME) -> tuple[str, str]:
+def _tool_status_marker(
+    status: str, is_error: bool = False, *, theme: TuiTheme = DEFAULT_THEME, spinner_tick: int | None = None,
+) -> tuple[str, str]:
     t = theme.tokens
     if status == "running":
-        return spinner_frame(), to_rich_style(t.status_running)
+        return spinner_frame(tick=spinner_tick), to_rich_style(t.status_running)
     if status == "waiting":
         return "•", to_rich_style(t.status_waiting)
     if status in {"error", "interrupted", "cancelled", "unconfirmed"} or is_error:
@@ -1497,7 +1584,9 @@ def _spinner_tick() -> int:
     return int(time.monotonic() * 10) % len(_SPINNER_FRAMES)
 
 
-def spinner_frame(now: float | None = None) -> str:
+def spinner_frame(now: float | None = None, *, tick: int | None = None) -> str:
+    if tick is not None:
+        return _SPINNER_FRAMES[tick % len(_SPINNER_FRAMES)]
     return _SPINNER_FRAMES[_spinner_tick() if now is None else int(now * 10) % len(_SPINNER_FRAMES)]
 
 

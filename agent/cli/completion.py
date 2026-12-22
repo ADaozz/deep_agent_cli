@@ -86,6 +86,7 @@ class SlashCompleter(Completer):
             return
         if " " in before:
             name, arg = before[1:].split(" ", 1)
+            name = name.lower()
             if " " in arg:
                 self.subcommand_command = None
                 return
@@ -93,7 +94,7 @@ class SlashCompleter(Completer):
                 complete_event is not None
                 and complete_event.text_inserted
                 and not complete_event.completion_requested
-                and self.subcommand_command != name
+                and (self.subcommand_command or "").lower() != name
             ):
                 return
             items = list(self._argument_completions(name, arg))
@@ -121,6 +122,7 @@ class SlashCompleter(Completer):
         yield from items
 
     def _argument_completions(self, name: str, arg: str) -> Iterator[Completion]:
+        name = name.lower()
         candidates: list[tuple[str, str]] = []
         if name == "model":
             profiles = self.model_profiles()

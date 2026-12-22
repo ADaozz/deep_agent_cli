@@ -210,11 +210,12 @@ def _is_wsl() -> bool:
 
 def _run(command: list[str], payload: bytes) -> None:
     try:
+        is_gui_helper = Path(command[0]).name in {"wl-copy", "xclip", "xsel"}
         subprocess.run(
             command,
             input=payload,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL if is_gui_helper else subprocess.PIPE,
             check=True,
             timeout=2,
         )

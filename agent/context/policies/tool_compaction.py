@@ -31,13 +31,18 @@ def find_safe_cutoff_point(messages: Sequence[AnyMessage], cutoff_index: int) ->
             tool_call_ids.add(str(tcid))
         idx += 1
 
+    remaining = set(tool_call_ids)
+    earliest_match: int | None = None
     for i in range(cutoff_index - 1, -1, -1):
         msg = messages[i]
         if isinstance(msg, AIMessage) and msg.tool_calls:
             ai_ids = {str(tc.get("id") or "") for tc in msg.tool_calls if tc.get("id")}
-            if tool_call_ids & ai_ids:
-                return i
-    return idx
+            if remaining & ai_ids:
+                earliest_match = i
+                remaining -= ai_ids
+                if not remaining:
+                    return earliest_match
+    return earliest_match if earliest_match is not None else idx
 
 
 def determine_keep_cutoff(

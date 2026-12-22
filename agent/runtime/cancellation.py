@@ -99,6 +99,10 @@ def set_output_emitter(emitter: ToolOutputEmitter | None) -> Token:
     return _OUTPUT_EMITTER.set(emitter)
 
 
+def reset_output_emitter(token: Token) -> None:
+    _OUTPUT_EMITTER.reset(token)
+
+
 def get_output_emitter() -> ToolOutputEmitter | None:
     return _OUTPUT_EMITTER.get()
 

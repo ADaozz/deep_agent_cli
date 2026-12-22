@@ -165,6 +165,8 @@ class CliApplication:
         self._queue_scroll = 0
         self._queue_preview_cache: tuple[Any, FormattedText, int] | None = None
         self._interaction_height_cache: tuple[tuple[Any, ...], int] | None = None
+        self._render_spinner_tick: tuple[int, int] | None = None
+        self._last_spinner_tick: int | None = None
 
         timezone_name = runner.settings.ui_timezone if runner.settings is not None else DEFAULT_UI_TIMEZONE
         display_limits = runner.settings.ui_display_limits if runner.settings is not None else DEFAULT_UI_DISPLAY_LIMITS
@@ -200,7 +202,8 @@ class CliApplication:
         self.companion = Companion(
             workspace=self._workspace(), config_dir=effective_config_dir or default_config_dir(),
             api_key=runner.prepared.spec.deepseek_api_key,
-            protected=protected, secrets=runner.summary_secrets(), profile=self._companion_profile,
+            protected=protected, secrets=runner.summary_secrets, profile=self._companion_profile,
+            trust_env=bool(runner._spec.trust_env),
             config=runner.settings.companion if runner.settings is not None else None,
             session=lambda: self.runner.thread_id, geometry=self._companion_viewport,
             invalidate=inv, timezone=ZoneInfo(timezone_name),
@@ -473,6 +476,9 @@ class CliApplication:
         avatar = self._companion_panel.avatar
 
         def restore_focus(app):
+            tick = self._renderer.current_spinner_tick()
+            self._render_spinner_tick = (app.render_counter, tick)
+            self._last_spinner_tick = tick
             avatar.before_render(app)
             if not visible():
                 sidebar.selection.clear_selection()
@@ -490,6 +496,10 @@ class CliApplication:
             ):
                 app.layout.focus(self.editor_control)
 
+        def finish_render(app):
+            self._render_spinner_tick = None
+            avatar.after_render(app)
+
         title = FormattedText([("class:title-brand", "DeepAgentCLI"), ("class:title-version", f" v{package_version()}  terminal coding agent")])
         title_bar = HSplit([Window(FormattedTextControl(title), height=1), Window(height=1, char="─", style="class:title-divider")])
         show_title = Condition(lambda: self.dialogs.current is None or self._terminal_size()[1] >= 20)
@@ -504,7 +514,7 @@ class CliApplication:
         self.application: Application[None] = CoalescedApplication(
             layout=Layout(root, focused_element=self.editor_control),
             key_bindings=merge_key_bindings([self.bindings, companion_keys]),
-            before_render=restore_focus, after_render=avatar.after_render,
+            before_render=restore_focus, after_render=finish_render,
             full_screen=True, mouse_support=Condition(lambda: not self._exiting),
             style=DynamicStyle(self._effective_ptk_style),
             color_depth=self._detect_color_depth(output),
@@ -567,6 +577,7 @@ class CliApplication:
         finally:
             for sig in installed:
                 self.run_view.loop.remove_signal_handler(sig)
+            self.run_view.loop = None
 
     def _install_signal_handlers(self, loop: asyncio.AbstractEventLoop) -> list[signal.Signals]:
         installed: list[signal.Signals] = []
@@ -611,10 +622,14 @@ class CliApplication:
             return
 
         def _post(msg: str) -> None:
-            if self.run_view.loop is not None and self.run_view.loop.is_running():
-                self.run_view.loop.call_soon_threadsafe(self._show_runtime_log, msg)
-            else:
-                self._show_runtime_log(msg)
+            loop = self.run_view.loop
+            if loop is not None and not loop.is_closed() and loop.is_running():
+                try:
+                    loop.call_soon_threadsafe(self._show_runtime_log, msg)
+                    return
+                except RuntimeError:
+                    pass
+            self._show_runtime_log(msg)
 
         class TranscriptHandler(logging.Handler):
             def emit(self_h, record: logging.LogRecord) -> None:
@@ -988,14 +1003,23 @@ class CliApplication:
         self.set_status("Selection copied to clipboard")
 
     def _auto_refresh_interval(self) -> float | None:
+        from agent.cli.rendering import block_has_running
         from agent.cli.state import ToolBlock
 
-        if self.state.running or any(isinstance(b, ToolBlock) and b.status == "running" for b in self.state.blocks):
+        if self.state.running or any(isinstance(b, ToolBlock) and block_has_running(b) for b in self.state.blocks):
             return 0.1
         return 1.0 if self._companion_geometry()[0] else None
 
+    def _pinned_spinner_tick(self) -> int | None:
+        pinned = self._render_spinner_tick
+        if pinned is not None and pinned[0] == self.application.render_counter:
+            return pinned[1]
+        return self._last_spinner_tick
+
     def _transcript_document(self) -> TranscriptDocument:
-        document = self._renderer.render_document(self.state, self._width(), lazy=True)
+        document = self._renderer.render_document(
+            self.state, self._width(), lazy=True, spinner_tick=self._pinned_spinner_tick(),
+        )
         self.transcript.transcript_line_count = document.line_count
         return document
 
@@ -1091,7 +1115,7 @@ class CliApplication:
         active = self.state.running and self.dialogs.current is None and not self.state.status.startswith("Cancelling")
         now = monotonic()
         message = self._working_messages.current(active, now)
-        spinner = f"{spinner_frame(now)} " if self.state.running else ""
+        spinner = f"{spinner_frame(now, tick=self._pinned_spinner_tick())} " if self.state.running else ""
         width = self._width()
         counter = _truncate_cells(f"{self.state.subagent_count} subagent{'s' if self.state.subagent_count != 1 else ''}", width) if self.state.subagent_count else ""
         left_width = max(0, width - get_cwidth(counter) - 1) if counter else width
@@ -1185,7 +1209,7 @@ class CliApplication:
     def _companion_session_blocks(self, thread_id: str, budget: Any) -> Any:
         store = self.runner.session_store
         if not thread_id or store is None:
-            return []
+            return [], False
         return read_readonly_transcript(
             store.path, store.checkpointer.serde, self.runner.prepared.graph,
             thread_id, budget=budget, max_messages=400, include_thinking=False,
@@ -1241,10 +1265,14 @@ class CliApplication:
             if scope and not event.run_id:
                 event = replace(event, run_id=scope[1], turn_id=scope[2])
             context = (thread_id, *self._companion_profile(), time.time(), time.monotonic())
-        if self.run_view.loop is not None:
-            self.run_view.loop.call_soon_threadsafe(self._apply_run_event, event, epoch, context)
-        else:
-            self._apply_run_event(event, epoch, context)
+        loop = self.run_view.loop
+        if loop is not None and not loop.is_closed() and loop.is_running():
+            try:
+                loop.call_soon_threadsafe(self._apply_run_event, event, epoch, context)
+                return
+            except RuntimeError:
+                pass
+        self._apply_run_event(event, epoch, context)
 
     def _apply_run_event(self, event: RunEvent, epoch: int | None, context: Any = None) -> None:
         if event.type == "companion_tool":

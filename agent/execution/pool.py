@@ -570,8 +570,15 @@ class PersistentSandbox:
     def _read_control(self) -> None:
         assert self.process is not None and self.process.stdout is not None
         reason = "sandbox worker exited unexpectedly"
+        max_line = 32 * 1024 * 1024
         try:
-            for line in self.process.stdout:
+            while True:
+                line = self.process.stdout.readline(max_line + 1)
+                if not line:
+                    break
+                if len(line) > max_line or (len(line) == max_line + 1 and not line.endswith(b"\n")):
+                    reason = "sandbox worker control message exceeded size limit"
+                    break
                 try:
                     msg = json.loads(line)
                     op = msg["op"]

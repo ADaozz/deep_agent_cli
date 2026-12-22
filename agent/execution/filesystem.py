@@ -91,12 +91,17 @@ def filesystem_edit_batch(
             if not rel_parts:
                 return BatchEditResult(error=f"Error: File '{file_path}' not found")
             try:
-                fd = open_file_beneath(root, rel_parts, flags=os.O_RDONLY)
+                fd = open_file_beneath(root, rel_parts, flags=os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             except FileNotFoundError:
                 return BatchEditResult(error=f"Error: File '{file_path}' not found")
-            with os.fdopen(fd, "r", encoding="utf-8") as handle:
-                if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
                     return BatchEditResult(error=f"Error: File '{file_path}' not found")
+            except BaseException:
+                os.close(fd)
+                raise
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
                 content = handle.read()
             merged = apply_edit_batch(content, ops)
             if isinstance(merged[0], int):
@@ -445,7 +450,7 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
     def _file_info(self, point: _MountPoint) -> FileInfo:
         info: FileInfo = {"path": point.virtual, "is_dir": False}
         try:
-            st = point.source.stat()
+            st = point.source.lstat()
             info["size"], info["modified_at"] = int(st.st_size), datetime.fromtimestamp(st.st_mtime).isoformat()
         except OSError:
             pass
@@ -726,7 +731,13 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
             if getattr(backend, "denies_mutation", False):
                 return DeleteResult(error=getattr(backend, "mutation_error", "Permission denied: mount is read-only"))
             try:
-                host_path.unlink()
+                parent_fd = os.open(host_path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    if not stat.S_ISLNK(os.lstat(host_path.name, dir_fd=parent_fd).st_mode):
+                        return DeleteResult(error=f"Error deleting '{file_path}'")
+                    os.unlink(host_path.name, dir_fd=parent_fd)
+                finally:
+                    os.close(parent_fd)
             except OSError:
                 return DeleteResult(error=f"Error deleting '{file_path}'")
             return DeleteResult(path=file_path)
@@ -792,6 +803,20 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
     def supports_interactive_execution(self) -> bool:
         return self._interactive_executor() is not None
 
+    def _execute_kwargs(
+        self, *, timeout: int | None, yield_time: float | None, stdin_mode: str, secret_refs: Sequence[str] | None,
+    ) -> tuple[InteractiveExecutionBackend | None, dict[str, Any]]:
+        if (ex := self._interactive_executor()) is not None:
+            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
+            if secret_refs is not None:
+                kwargs["secret_refs"] = secret_refs
+            return ex, kwargs
+        if yield_time is not None or stdin_mode != "none":
+            raise NotImplementedError("Executor does not support interactive execution")
+        if secret_refs:
+            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
+        return None, {"timeout": timeout}
+
     def execute(
         self,
         command: str,
@@ -801,16 +826,8 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         stdin_mode: str = "none",
         secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
-        if (ex := self._interactive_executor()) is not None:
-            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
-            if secret_refs is not None:
-                kwargs["secret_refs"] = secret_refs
-            return ex.execute(command, **kwargs)
-        if yield_time is not None or stdin_mode != "none":
-            raise NotImplementedError("Executor does not support interactive execution")
-        if secret_refs:
-            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
-        return self.executor.execute(command, timeout=timeout)
+        ex, kwargs = self._execute_kwargs(timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs)
+        return ex.execute(command, **kwargs) if ex is not None else self.executor.execute(command, **kwargs)
 
     async def aexecute(
         self,
@@ -821,16 +838,8 @@ class WorkspaceCompositeBackend(CompositeBackend, SandboxBackendProtocol):
         stdin_mode: str = "none",
         secret_refs: Sequence[str] | None = None,
     ) -> ExecuteResponse:
-        if (ex := self._interactive_executor()) is not None:
-            kwargs: dict[str, Any] = {"timeout": timeout, "yield_time": yield_time, "stdin_mode": stdin_mode}
-            if secret_refs is not None:
-                kwargs["secret_refs"] = secret_refs
-            return await ex.aexecute(command, **kwargs)
-        if yield_time is not None or stdin_mode != "none":
-            raise NotImplementedError("Executor does not support interactive execution")
-        if secret_refs:
-            raise NotImplementedError("Executor does not support sandbox secret_refs injection")
-        return await self.executor.aexecute(command, timeout=timeout)
+        ex, kwargs = self._execute_kwargs(timeout=timeout, yield_time=yield_time, stdin_mode=stdin_mode, secret_refs=secret_refs)
+        return await ex.aexecute(command, **kwargs) if ex is not None else await self.executor.aexecute(command, **kwargs)
 
     def write_stdin(self, execution_id: str, *, chars: str = "", yield_time: float = 1.0, action: str = "write", write_timeout: float = 15.0, thread_id: str | None = None) -> ExecuteResponse:
         if (ex := self._interactive_executor()) is None:

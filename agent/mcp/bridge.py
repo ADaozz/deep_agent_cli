@@ -26,6 +26,7 @@ class SyncAsyncBridge:
     def __init__(self) -> None:
         self._loop = asyncio.new_event_loop()
         self._ready = threading.Event()
+        self._lock = threading.Lock()
         self._closed = False
         self._thread = threading.Thread(
             target=self._run,
@@ -53,13 +54,14 @@ class SyncAsyncBridge:
             coro.close()
             raise RuntimeError("SyncAsyncBridge.call() cannot be invoked from the MCP event loop thread")
         future = self._submit(coro)
-        return self._wait(future, timeout=timeout, cancel_event=cancel_event)
+        return self._wait(future, timeout=timeout, cancel_event=cancel_event, coro=coro)
 
     def _submit(self, coro: Any) -> Any:
         try:
-            if self._closed:
-                raise RuntimeError("MCP bridge is closed")
-            return asyncio.run_coroutine_threadsafe(coro, self._loop)
+            with self._lock:
+                if self._closed:
+                    raise RuntimeError("MCP bridge is closed")
+                return asyncio.run_coroutine_threadsafe(coro, self._loop)
         except RuntimeError:
             coro.close()
             raise
@@ -97,6 +99,8 @@ class SyncAsyncBridge:
                 try:
                     return await asyncio.wait_for(asyncio.shield(wrapped), timeout=step)
                 except TimeoutError:
+                    if wrapped.done():
+                        raise
                     continue
                 except (asyncio.CancelledError, FutureCancelled):
                     if asyncio.current_task() is not None and asyncio.current_task().cancelling():
@@ -128,15 +132,16 @@ class SyncAsyncBridge:
         *,
         timeout: float | None,
         cancel_event: threading.Event | None,
+        coro: Any = None,
     ) -> Any:
         deadline = None if timeout is None else time.monotonic() + timeout
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                self._cancel_future(future)
+                self._cancel_future(future, coro)
                 raise MCPCallCancelled("Cancelled by user.")
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
-                self._cancel_future(future)
+                self._cancel_future(future, coro)
                 raise MCPCallTimeout(
                     "MCP call timed out" if timeout is None else f"MCP call timed out after {timeout:.0f}s"
                 )
@@ -150,13 +155,25 @@ class SyncAsyncBridge:
             except (asyncio.CancelledError, FutureCancelled) as exc:
                 raise MCPCallCancelled("Cancelled by user.") from exc
 
-    @staticmethod
-    def _cancel_future(future: Any) -> None:
+    def _cancel_future(self, future: Any, coro: Any = None) -> None:
         future.cancel()
         try:
             future.result(timeout=2)
         except Exception:  # noqa: BLE001 — cancellation, timeout, or the tool's own error
             pass
+        if coro is not None and not self._closed and threading.current_thread() is not self._thread:
+            async def join_request() -> None:
+                tasks = [
+                    task for task in asyncio.all_tasks()
+                    if task.get_coro() is coro and not task.done()
+                ]
+                if tasks:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            try:
+                self._submit(join_request()).result(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
 
     def pending_task_count(self) -> int:
         async def _count() -> int:
@@ -166,9 +183,10 @@ class SyncAsyncBridge:
         return int(self.call(_count(), timeout=5))
 
     def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
 
         async def _drain() -> None:
             current = asyncio.current_task()

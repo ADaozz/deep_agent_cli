@@ -13,14 +13,13 @@ import tempfile as _tempfile
 _REMOTE_SCOPE = "restricted"
 _REMOTE_OWNER_PREFIX = b""
 _REMOTE_MAX_FILE_BYTES = 10 * 1024 * 1024
+_STATE_LOCK = threading.RLock()
 _TELEMETRY_LOCK = threading.Lock()
 _PROC_SAMPLER = None
 _RESOURCE_SAMPLER = None
 _REPO_INSPECTOR = None
 _MEDIA_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".pdf", ".mp3", ".wav", ".mp4"})
 _SKIP_DIRS = frozenset({".git", "node_modules", "__pycache__"})
-_INITIAL_UMASK = os.umask(0o022)
-os.umask(_INITIAL_UMASK)
 
 
 def _current_umask():
@@ -31,7 +30,83 @@ def _current_umask():
                     return int(line.split(":", 1)[1].strip(), 8)
     except (OSError, ValueError):
         pass
-    return _INITIAL_UMASK
+    return 0o022
+
+
+def _atomic_write_text_remote(resolved, content, *, raw_label="", mode=None):
+    parent = os.path.dirname(resolved) or "/"
+    name = os.path.basename(resolved)
+    if not name or name in (".", ".."):
+        raise ValueError(f"Invalid target file path: {raw_label or resolved}")
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    dir_fd = os.open(parent, dir_flags)
+    tmp_name = None
+    try:
+        try:
+            existing = os.lstat(name, dir_fd=dir_fd)
+            if _stat.S_ISLNK(existing.st_mode):
+                raise PermissionError(f"Refusing to write through symlink: {raw_label or resolved}")
+            if _stat.S_ISDIR(existing.st_mode):
+                raise IsADirectoryError(f"Target is a directory: {raw_label or resolved}")
+            if not _stat.S_ISREG(existing.st_mode):
+                raise PermissionError(f"Refusing to overwrite non-regular file: {raw_label or resolved}")
+            target_mode = (_stat.S_IMODE(existing.st_mode) & 0o777) if mode is None else mode
+        except FileNotFoundError:
+            target_mode = (0o644 & ~_current_umask()) if mode is None else mode
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for _ in range(16):
+            cand = f".{name}.{os.urandom(6).hex()}.tmp"
+            try:
+                fd = os.open(cand, flags, target_mode, dir_fd=dir_fd)
+                tmp_name = cand
+                break
+            except FileExistsError:
+                continue
+        if tmp_name is None:
+            raise OSError(f"Could not create temp file in {parent}")
+        try:
+            os.fchmod(fd, target_mode)
+            data = content.encode("utf-8")
+            view = memoryview(data)
+            written = 0
+            while written < len(view):
+                n = os.write(fd, view[written:])
+                if n <= 0:
+                    raise OSError("Short write")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            pass
+    finally:
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        os.close(dir_fd)
+
+
+def _match_glob_rel(rel, name, pat):
+    if "/" not in pat:
+        return _fnmatch.fnmatch(rel, pat) or _fnmatch.fnmatch(name, pat)
+    regex_parts = []
+    segs = pat.split("/")
+    for i, seg in enumerate(segs):
+        if seg == "**":
+            if i == len(segs) - 1:
+                regex_parts.append(".*")
+            else:
+                regex_parts.append("(?:[^/]+/)*")
+        else:
+            part = re.escape(seg).replace(r"\*", "[^/]*").replace(r"\?", "[^/]")
+            regex_parts.append(part + ("/" if i < len(segs) - 1 else ""))
+    return re.fullmatch("".join(regex_parts), rel) is not None
 
 
 def _rpc_reply(request_id, *, ok=True, result=None, error=""):
@@ -45,24 +120,28 @@ def _is_within_dir(target, root):
 
 
 def _within_remote_scope(path):
-    if _REMOTE_SCOPE != "restricted":
+    with _STATE_LOCK:
+        scope, workdir = _REMOTE_SCOPE, WORKDIR
+    if scope != "restricted":
         return True
     try:
-        return _is_within_dir(os.path.realpath(path), WORKDIR)
+        return _is_within_dir(os.path.realpath(path), workdir)
     except OSError:
         return False
 
 
 def _resolve_remote_path(raw_path, *, follow_final=True, allow_missing=False):
+    with _STATE_LOCK:
+        scope, workdir = _REMOTE_SCOPE, WORKDIR
     text = str(raw_path or "").strip()
     if "\x00" in text:
         raise ValueError("Permission denied: invalid path")
     if not text:
-        text = WORKDIR
+        text = workdir
     elif text == "~" or text.startswith("~/"):
         text = os.path.expanduser(text)
     elif not text.startswith("/"):
-        text = os.path.join(WORKDIR, text)
+        text = os.path.join(workdir, text)
     if follow_final:
         resolved = os.path.realpath(text)
     elif not (stripped := text.rstrip("/")):
@@ -70,8 +149,8 @@ def _resolve_remote_path(raw_path, *, follow_final=True, allow_missing=False):
     else:
         parent, name = os.path.split(stripped)
         resolved = os.path.realpath(stripped) if name in ("", ".", "..") else os.path.join(os.path.realpath(parent or "/"), name)
-    if _REMOTE_SCOPE == "restricted" and not _is_within_dir(resolved, WORKDIR):
-        raise PermissionError(f"Permission denied: paths must be under {WORKDIR} (switch scope to full-access to access paths outside remote_dir)")
+    if scope == "restricted" and not _is_within_dir(resolved, workdir):
+        raise PermissionError(f"Permission denied: paths must be under {workdir} (switch scope to full-access to access paths outside remote_dir)")
     if not allow_missing and not os.path.lexists(resolved):
         raise FileNotFoundError(text)
     return resolved
@@ -106,14 +185,16 @@ def _op_init_remote(request_id, message):
         if not os.path.isdir(resolved):
             _rpc_reply(request_id, ok=False, error=f"Remote directory does not exist: {raw_dir}")
             return
-        os.chdir(resolved)
-        WORKDIR = resolved
-        _REMOTE_SCOPE = "full-access" if str(message.get("scope") or "restricted").strip().lower() == "full-access" else "restricted"
-        owner_prefix = str(message.get("owner_prefix") or "")
-        _REMOTE_OWNER_PREFIX = owner_prefix.encode("utf-8") if owner_prefix else b""
-        _PROC_SAMPLER = _core_proc_sampler.ProcServiceSampler(owner_prefix=_REMOTE_OWNER_PREFIX, active_provider=_active_owner_set, target="ssh")
-        _RESOURCE_SAMPLER = _core_proc_sampler.HostResourceSampler(WORKDIR)
-        _REPO_INSPECTOR = _core_repo_search.SourceRepository(WORKDIR, max_read_lines=200)
+        with _STATE_LOCK:
+            os.chdir(resolved)
+            WORKDIR = resolved
+            _REMOTE_SCOPE = "full-access" if str(message.get("scope") or "restricted").strip().lower() == "full-access" else "restricted"
+            owner_prefix = str(message.get("owner_prefix") or "")
+            _REMOTE_OWNER_PREFIX = owner_prefix.encode("utf-8") if owner_prefix else b""
+            _PROC_SAMPLER = _core_proc_sampler.ProcServiceSampler(owner_prefix=_REMOTE_OWNER_PREFIX, active_provider=_active_owner_set, target="ssh")
+            _RESOURCE_SAMPLER = _core_proc_sampler.HostResourceSampler(WORKDIR)
+            _REPO_INSPECTOR = _core_repo_search.SourceRepository(WORKDIR, max_read_lines=200)
+            workdir, scope = WORKDIR, _REMOTE_SCOPE
         os_name, distro = _read_os_release()
         try:
             user = _getpass.getuser()
@@ -121,12 +202,12 @@ def _op_init_remote(request_id, message):
             user = os.environ.get("USER") or str(os.getuid())
         uid, gid = os.getuid(), os.getgid()
         _rpc_reply(request_id, ok=True, result={
-            "workspace": WORKDIR, "scope": _REMOTE_SCOPE, "os_name": os_name, "distribution": distro,
+            "workspace": workdir, "scope": scope, "os_name": os_name, "distribution": distro,
             "kernel": _platform.release() or "unknown", "arch": _platform.machine() or "unknown",
             "platform": sys.platform, "user": user, "uid": str(uid), "gid": str(gid),
             "root": "true" if uid == 0 else "false", "home": os.path.expanduser("~"),
             "tmp": os.environ.get("TMPDIR") or "/tmp", "shell": "/bin/sh" if os.access("/bin/sh", os.X_OK) else "unknown",
-            "git_repository": "true" if os.path.exists(os.path.join(WORKDIR, ".git")) else "false",
+            "git_repository": "true" if os.path.exists(os.path.join(workdir, ".git")) else "false",
             "has_rg": _shutil.which("rg") is not None,
         })
     except Exception as exc:  # noqa: BLE001
@@ -139,8 +220,9 @@ def _op_set_scope(request_id, message):
     if scope not in ("restricted", "full-access"):
         _rpc_reply(request_id, ok=False, error="scope must be restricted or full-access")
         return
-    _REMOTE_SCOPE = scope
-    _rpc_reply(request_id, ok=True, result={"scope": _REMOTE_SCOPE})
+    with _STATE_LOCK:
+        _REMOTE_SCOPE = scope
+    _rpc_reply(request_id, ok=True, result={"scope": scope})
 
 
 def _entry_info(full_path):
@@ -238,17 +320,15 @@ def _fs_write(message):
     raw, content = str(message.get("path") or ""), str(message.get("content") if message.get("content") is not None else "")
     resolved = _resolve_remote_path(raw, follow_final=False, allow_missing=True)
     parent = os.path.dirname(resolved) or "/"
-    if _REMOTE_SCOPE == "restricted" and not _is_within_dir(os.path.realpath(parent), WORKDIR):
-        raise PermissionError(f"Permission denied: paths must be under {WORKDIR}")
+    with _STATE_LOCK:
+        scope, workdir = _REMOTE_SCOPE, WORKDIR
+    if scope == "restricted" and not _is_within_dir(os.path.realpath(parent), workdir):
+        raise PermissionError(f"Permission denied: paths must be under {workdir}")
     with _core_edit_ops.path_mutation_lock(resolved):
         os.makedirs(parent, exist_ok=True)
-        if _REMOTE_SCOPE == "restricted" and not _is_within_dir(os.path.realpath(parent), WORKDIR):
-            raise PermissionError(f"Permission denied: paths must be under {WORKDIR}")
-        if os.path.islink(resolved):
-            raise PermissionError(f"Refusing to write through symlink: {raw}")
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-        with os.fdopen(os.open(resolved, flags, 0o644), "w", encoding="utf-8", newline="") as h:
-            h.write(content)
+        if scope == "restricted" and not _is_within_dir(os.path.realpath(parent), workdir):
+            raise PermissionError(f"Permission denied: paths must be under {workdir}")
+        _atomic_write_text_remote(resolved, content, raw_label=raw)
     return {"path": resolved}
 
 
@@ -258,18 +338,16 @@ def _apply_remote_edits(raw, ops):
         _core_edit_ops.EditOp(str(o.get("old_string") or ""), str(o.get("new_string") if o.get("new_string") is not None else ""), bool(o.get("replace_all")))
         for o in ops
     ]
-    nofollow = getattr(os, "O_NOFOLLOW", 0)
     with _core_edit_ops.path_mutation_lock(resolved):
-        if not os.path.isfile(resolved):
-            return None, {"error": f"Error: File '{raw}' not found"}
-        with os.fdopen(os.open(resolved, os.O_RDONLY | nofollow), "r", encoding="utf-8") as h:
-            content = h.read()
+        raw_bytes, st, err = _read_regular_file_bytes(resolved, raw)
+        if err is not None:
+            return None, {"error": err}
+        content = raw_bytes.decode("utf-8")
         result = _core_edit_ops.apply_edit_batch(content, edit_ops)
         if isinstance(result[0], int):
             return None, {"error": result[1], "failed_index": result[0]}
         updated, outcomes = result
-        with os.fdopen(os.open(resolved, os.O_WRONLY | os.O_TRUNC | nofollow), "w", encoding="utf-8", newline="") as h:
-            h.write(updated)
+        _atomic_write_text_remote(resolved, updated, raw_label=raw, mode=_stat.S_IMODE(st.st_mode) & 0o777)
     return resolved, outcomes
 
 
@@ -290,20 +368,26 @@ def _fs_edit_batch(message):
 def _fs_delete(message):
     raw = str(message.get("path") or "")
     resolved = _resolve_remote_path(raw, follow_final=False)
-    if resolved.rstrip("/") in ("", "/", WORKDIR.rstrip("/")):
-        return {"error": "Permission denied: cannot delete root or remote workspace directory"}
+    with _STATE_LOCK:
+        workdir = WORKDIR
+    if resolved.rstrip("/") in ("", "/") or _is_within_dir(workdir, resolved):
+        return {"error": "Permission denied: cannot delete root, remote workspace directory, or its ancestors"}
     with _core_edit_ops.path_mutation_lock(resolved):
-        if os.path.islink(resolved) or os.path.isfile(resolved):
-            os.unlink(resolved)
-        elif os.path.isdir(resolved):
-            _shutil.rmtree(resolved)
-        else:
+        try:
+            st = os.lstat(resolved)
+        except FileNotFoundError:
             return {"error": f"Error: Path '{raw}' not found"}
+        if _stat.S_ISLNK(st.st_mode) or not _stat.S_ISDIR(st.st_mode):
+            os.unlink(resolved)
+        else:
+            _shutil.rmtree(resolved)
     return {"path": resolved}
 
 
 def _resolve_search_base(raw_base):
-    return WORKDIR if (raw_base in (None, "", "/") and _REMOTE_SCOPE == "restricted") else _resolve_remote_path(raw_base or WORKDIR)
+    with _STATE_LOCK:
+        scope, workdir = _REMOTE_SCOPE, WORKDIR
+    return workdir if (raw_base in (None, "", "/") and scope == "restricted") else _resolve_remote_path(raw_base or workdir)
 
 
 def _fs_glob(message):
@@ -321,7 +405,7 @@ def _fs_glob(message):
             if not _within_remote_scope(full):
                 continue
             rel = os.path.relpath(full, base).replace(os.sep, "/")
-            if _fnmatch.fnmatch(rel, pat) or _fnmatch.fnmatch(name, pat):
+            if _match_glob_rel(rel, name, pat):
                 matches.append(_entry_info(full))
                 if len(matches) >= 500:
                     truncated = True
@@ -337,7 +421,14 @@ def _fs_grep(message):
     if not needle:
         return {"error": "pattern must not be empty"}
     include_glob, max_count = message.get("glob"), message.get("max_count")
-    cap, base = (min(int(max_count), 1000) if max_count is not None else 500), _resolve_search_base(message.get("path"))
+    if max_count is not None:
+        raw_cap = int(max_count)
+        if raw_cap <= 0:
+            return {"matches": [], "truncated": False}
+        cap = min(raw_cap, 1000)
+    else:
+        cap = 500
+    base = _resolve_search_base(message.get("path"))
     if (rg := _shutil.which("rg")):
         argv = [rg, "--json", "--fixed-strings", "--no-heading", "--color", "never"]
         if include_glob:
@@ -375,17 +466,30 @@ def _fs_grep(message):
                 if _within_remote_scope(full := os.path.join(root, name)):
                     targets.append(full)
     nofollow = getattr(os, "O_NOFOLLOW", 0)
+    nonblock = getattr(os, "O_NONBLOCK", 0)
+    with _STATE_LOCK:
+        scope, workdir = _REMOTE_SCOPE, WORKDIR
     for fpath in targets:
         if time.monotonic() >= deadline:
             truncated = True
             break
         try:
             real_p = os.path.realpath(fpath)
-            if (_REMOTE_SCOPE == "restricted" and not _is_within_dir(real_p, WORKDIR)) or os.path.getsize(real_p) > 2 * 1024 * 1024:
+            if scope == "restricted" and not _is_within_dir(real_p, workdir):
                 continue
-            with os.fdopen(os.open(real_p, os.O_RDONLY | nofollow), "rb") as h:
-                raw_bytes = h.read()
-            if b"\x00" in raw_bytes[:4096]:
+            fd = os.open(real_p, os.O_RDONLY | nofollow | nonblock)
+            try:
+                st = os.fstat(fd)
+                if not _stat.S_ISREG(st.st_mode) or st.st_size > 2 * 1024 * 1024:
+                    os.close(fd)
+                    continue
+                handle = os.fdopen(fd, "rb")
+            except BaseException:
+                os.close(fd)
+                raise
+            with handle:
+                raw_bytes = handle.read(2 * 1024 * 1024 + 1)
+            if len(raw_bytes) > 2 * 1024 * 1024 or b"\x00" in raw_bytes[:4096]:
                 continue
             for lineno, line in enumerate(raw_bytes.decode("utf-8", errors="replace").splitlines(), 1):
                 if needle in line:
@@ -494,7 +598,8 @@ def _op_fs(request_id, message):
 
 def _op_repo_query(request_id, message):
     try:
-        repo = _REPO_INSPECTOR or _core_repo_search.SourceRepository(WORKDIR, max_read_lines=200)
+        with _STATE_LOCK:
+            repo = _REPO_INSPECTOR or _core_repo_search.SourceRepository(WORKDIR, max_read_lines=200)
         if str(message.get("kind") or "") == "read":
             text = repo.read(str(message.get("path") or "").strip().lstrip("/"), int(message.get("start") or 1), int(message.get("limit") or 50))
         else:
@@ -505,7 +610,9 @@ def _op_repo_query(request_id, message):
 
 
 def _scan_remote_services(watches=()):
-    if not os.path.isdir("/proc") or not _REMOTE_OWNER_PREFIX or _PROC_SAMPLER is None:
+    with _STATE_LOCK:
+        owner_prefix, sampler = _REMOTE_OWNER_PREFIX, _PROC_SAMPLER
+    if not os.path.isdir("/proc") or not owner_prefix or sampler is None:
         rows = []
         with _running_lock:
             for req_id, proc in _running.items():
@@ -526,7 +633,7 @@ def _scan_remote_services(watches=()):
         "io_read_bps": s.io_read_bps, "io_write_bps": s.io_write_bps, "io_read_total": s.io_read_total,
         "io_write_total": s.io_write_total, "external": s.external,
         "root_pid": s.root_pid or s.host_pid, "root_started": s.root_started or s.started,
-    } for s in _PROC_SAMPLER.sample(watches=watches)]
+    } for s in sampler.sample(watches=watches)]
 
 
 def _op_telemetry(request_id, message):
@@ -535,7 +642,8 @@ def _op_telemetry(request_id, message):
         return
     try:
         watches = list(message.get("watches") or ()) if isinstance(message, dict) else []
-        res = _RESOURCE_SAMPLER or _core_proc_sampler.HostResourceSampler(WORKDIR)
+        with _STATE_LOCK:
+            res = _RESOURCE_SAMPLER or _core_proc_sampler.HostResourceSampler(WORKDIR)
         _rpc_reply(request_id, ok=True, result={
             "busy": False, "metrics": list(res.sample()), "disk_bytes": res.disk_bytes,
             "services": _scan_remote_services(watches=watches), "platform": sys.platform,

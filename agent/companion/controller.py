@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter, OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import asdict
 from datetime import datetime
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -15,6 +17,8 @@ import sqlite3
 import sys
 from time import monotonic, perf_counter, time
 from uuid import uuid4
+
+from agent.redaction import SecretRef, secret_values
 
 from agent.companion import STATES  # noqa: F401
 from agent.companion.config import (
@@ -91,12 +95,23 @@ class Companion:
         self.workspace = workspace.resolve()
         self.protected = (config_dir, *protected)
         self.api_key, self._trust_env = api_key, bool(trust_env)
-        refs = [item if isinstance(item, SecretRef) else SecretRef(name="secret", value=str(item)) for item in secrets if (item.value if isinstance(item, SecretRef) else item)]
-        if api_key:
-            refs.append(SecretRef(name="llm.models.deepseek.api_key", value=str(api_key)))
-        self.secrets = tuple(refs)
-        self._secret_values = secret_values(self.secrets)
-        self.repository = Repository(self.workspace, self.protected, self.secrets)
+        self._api_key_ref = SecretRef(name="llm.models.deepseek.api_key", value=str(api_key)) if api_key else None
+        if callable(secrets):
+            self._secrets_provider: Callable[[], Any] | None = secrets
+            self._static_secrets: tuple[SecretRef, ...] = ()
+            self._cached_provider_raw: Any = None
+            self._cached_secrets: tuple[SecretRef, ...] = ()
+            self._cached_secret_values: tuple[str, ...] = ()
+        else:
+            self._secrets_provider = None
+            refs = [item if isinstance(item, SecretRef) else SecretRef(name="secret", value=str(item)) for item in secrets if (item.value if isinstance(item, SecretRef) else item)]
+            if self._api_key_ref is not None:
+                refs.append(self._api_key_ref)
+            self._static_secrets = tuple(refs)
+            self._cached_provider_raw = self._static_secrets
+            self._cached_secrets = self._static_secrets
+            self._cached_secret_values = secret_values(self._static_secrets)
+        self.repository = Repository(self.workspace, self.protected, lambda: self.secrets)
         self.inspect_session = inspect_session
         self.worker_ready, self.question, self.question_deadline = False, None, 0.0
         self.active_request: asyncio.Task | None = None
@@ -135,6 +150,34 @@ class Companion:
         if "COMPANION_DEEPSEEK_API_KEY" in os.environ or (config_dir / "companion.key").exists():
             import warnings
             warnings.warn("旧 Companion 凭据已停用，请配置 llm.models.deepseek.api_key", UserWarning, stacklevel=2)
+
+    def _active_secrets(self) -> tuple[tuple[SecretRef, ...], tuple[str, ...]]:
+        if self._secrets_provider is None:
+            return self._static_secrets, self._cached_secret_values
+        raw = self._secrets_provider()
+        if isinstance(raw, tuple) and raw is self._cached_provider_raw:
+            return self._cached_secrets, self._cached_secret_values
+        refs = [
+            item if isinstance(item, SecretRef) else SecretRef(name="secret", value=str(item))
+            for item in (raw or ())
+            if (item.value if isinstance(item, SecretRef) else item)
+        ]
+        if self._api_key_ref is not None:
+            refs.append(self._api_key_ref)
+        tup = tuple(refs)
+        if tup != self._cached_secrets:
+            self._cached_secrets = tup
+            self._cached_secret_values = secret_values(tup)
+        self._cached_provider_raw = raw if isinstance(raw, tuple) else None
+        return self._cached_secrets, self._cached_secret_values
+
+    @property
+    def secrets(self) -> tuple[SecretRef, ...]:
+        return self._active_secrets()[0]
+
+    @property
+    def _secret_values(self) -> tuple[str, ...]:
+        return self._active_secrets()[1]
 
     def is_remote_ssh(self) -> bool:
         if self.telemetry_target.startswith("ssh:"):
@@ -622,6 +665,7 @@ class Companion:
                 self.timeline.sample("profile", profile, self.turn if self.turn_start is not None else "")
                 self.last_profile = profile
             prev_target, prev_connected, watches = self.telemetry_target, self.telemetry_connected, tuple(self.watches)
+            gen = self.session_generation
             remote_result = None
             if self._telemetry_provider is not None:
                 try:
@@ -633,6 +677,9 @@ class Companion:
                         remote_result = None
                 except Exception:  # noqa: BLE001
                     remote_result = None
+            self.sync_session()
+            if self.session_generation != gen:
+                continue
             if remote_result is not None:
                 target_key, snap = remote_result
                 alias = target_key.removeprefix("ssh:")
@@ -661,8 +708,12 @@ class Companion:
                 self.invalidate()
                 await self._wait_monitor(2)
                 continue
+            metrics = await asyncio.to_thread(sampler.sample)
+            self.sync_session()
+            if self.session_generation != gen:
+                continue
             self.telemetry_target, self.telemetry_connected = "local", True
-            self.metrics = await asyncio.to_thread(sampler.sample)
+            self.metrics = metrics
             self.timeline.sample("resources", dict(percent=self.metrics, disk_bytes=sampler.disk_bytes), self.turn if self.turn_start is not None else "")
             if self.turn_start is not None:
                 self.turn_metrics[:] = self.turn_metrics[:1] + [self.metrics]
@@ -670,6 +721,9 @@ class Companion:
                 current = await asyncio.to_thread(self._service_monitor.sample, watches)
             except OSError:
                 current = self.services
+            self.sync_session()
+            if self.session_generation != gen:
+                continue
             self._apply_services_update(current, target_key="local", prev_target=prev_target, prev_connected=prev_connected)
             self.invalidate()
             await self._wait_monitor(2)
@@ -763,12 +817,43 @@ class Companion:
             )
             return await asyncio.to_thread(inspect, budget)
         if kind in ("timeline", "git"):
-            end = min(float(args.get("end") or time()), time())
-            start = max(float(args.get("start") or end - 14 * 86400), end - 14 * 86400)
+            now = time()
+            raw_end = args.get("end")
+            raw_start = args.get("start")
+            if raw_end is None:
+                end = now
+            else:
+                if isinstance(raw_end, bool):
+                    return diagnostic_error("invalid_query", "Query timestamp must be numeric.")
+                end_val = float(raw_end)
+                if not math.isfinite(end_val):
+                    return diagnostic_error("invalid_query", "Query timestamp must be finite.")
+                end = min(end_val, now)
+            if raw_start is None:
+                start = end - 14 * 86400
+            else:
+                if isinstance(raw_start, bool):
+                    return diagnostic_error("invalid_query", "Query timestamp must be numeric.")
+                start_val = float(raw_start)
+                if not math.isfinite(start_val):
+                    return diagnostic_error("invalid_query", "Query timestamp must be finite.")
+                start = max(start_val, end - 14 * 86400)
+            if start > end:
+                return diagnostic_error("invalid_query", "Query start must not exceed end.")
+            raw_limit = args.get("limit")
+            if raw_limit is None:
+                limit = 16
+            else:
+                if isinstance(raw_limit, bool):
+                    return diagnostic_error("invalid_query", "Query limit must be an integer.")
+                limit_val = int(raw_limit)
+                if limit_val <= 0:
+                    return diagnostic_error("invalid_query", "Query limit must be positive.")
+                limit = min(20, limit_val)
             return await asyncio.to_thread(
                 timeline_window, self.database, thread, kind, start, end, budget,
                 tool_name=args.get("tool_name"), turn_id=args.get("turn_id"),
-                event_type=args.get("event_type"), limit=max(1, min(20, int(args.get("limit") or 16))),
+                event_type=args.get("event_type"), limit=limit,
             )
         if kind in ("search", "files"):
             remote_repo = self._remote_repository_provider() if self._remote_repository_provider else None
@@ -778,13 +863,30 @@ class Companion:
             return await asyncio.to_thread(self.repository.search, term, directory=directory, paths_only=kind == "files", budget=budget)
         if kind == "read":
             remote_repo = self._remote_repository_provider() if self._remote_repository_provider else None
-            path, start, limit = str(args.get("path", ""))[:512], int(args.get("start", 1)), min(self.config.source_read_lines, int(args.get("limit") or self.config.source_read_lines))
+            raw_start = args.get("start", 1)
+            raw_limit = args.get("limit")
+            if isinstance(raw_start, bool) or (raw_limit is not None and isinstance(raw_limit, bool)):
+                return diagnostic_error("invalid_query", "Query line range must be integer.")
+            start_line = max(1, int(raw_start))
+            limit_lines = self.config.source_read_lines if raw_limit is None else min(self.config.source_read_lines, int(raw_limit))
+            if limit_lines <= 0:
+                return diagnostic_error("invalid_query", "Query limit must be positive.")
+            path = str(args.get("path", ""))[:512]
             if remote_repo is not None:
-                return await asyncio.to_thread(remote_repo.remote_repository_read, path, start, limit, secrets=self.secrets)
-            return await asyncio.to_thread(self.repository.read, path, start, limit, budget=budget)
+                return await asyncio.to_thread(remote_repo.remote_repository_read, path, start_line, limit_lines, secrets=self.secrets)
+            return await asyncio.to_thread(self.repository.read, path, start_line, limit_lines, budget=budget)
         if kind not in {"statistics", "failures", "retries", "sequence", "turns"}:
             return diagnostic_error("unknown_tool", "Unknown host query.")
-        limit = max(1, min(20, int(args.get("limit") or 10)))
+        raw_limit = args.get("limit")
+        if raw_limit is None:
+            limit = 10
+        else:
+            if isinstance(raw_limit, bool):
+                return diagnostic_error("invalid_query", "Query limit must be an integer.")
+            limit_val = int(raw_limit)
+            if limit_val <= 0:
+                return diagnostic_error("invalid_query", "Query limit must be positive.")
+            limit = min(20, limit_val)
         ev = self.session_evidence(kind, tool_name=args.get("tool_name"), turn_id=args.get("turn_id"))
         if isinstance(ev, list):
             resp = {"records": ev[-limit:], "order": "asc", "truncated": len(ev) > limit}
@@ -800,7 +902,7 @@ class Companion:
                 await asyncio.sleep(2 ** (failures - 1))
             try:
                 status = await self.worker_session()
-            except (OSError, ValueError, TimeoutError, sqlite3.Error):
+            except (OSError, ValueError, TimeoutError, sqlite3.Error, asyncio.LimitOverrunError):
                 self.log(f"{self.persona_name()}的连接中断了。", "Status")
                 status = None
             if status in ("no key", "prompt error"):

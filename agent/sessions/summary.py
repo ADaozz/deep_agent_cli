@@ -43,6 +43,13 @@ def redact_summary_input(text: str, secrets: Secrets = ()) -> str:
     return replace_known_secrets(text, secrets)
 
 
+_BIDI_AND_INVISIBLE = frozenset("\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069")
+
+
+def _has_unsafe_control(text: str) -> bool:
+    return any(ord(c) < 32 or 0x7F <= ord(c) <= 0x9F or c in _BIDI_AND_INVISIBLE for c in text)
+
+
 def validate_summary(text: str, secrets: Secrets = ()) -> str | None:
     title = text.strip().strip("\"'“”‘’")
     if (not title or any(char in title for char in "\n\r\x1b`")
@@ -51,7 +58,7 @@ def validate_summary(text: str, secrets: Secrets = ()) -> str | None:
             or _TITLE_REDACTION_PARAPHRASE.search(title)
             or len(title) > 80):
         return None
-    if any(ord(char) < 32 or ord(char) == 127 for char in title):
+    if _has_unsafe_control(title):
         return None
     if re.match(r"^(?:[-*#>]\s*|\d+[.)、]\s*)", title):
         return None
@@ -64,7 +71,10 @@ def fallback_query_summary(user_request: str, secrets: Secrets = ()) -> str | No
     """Truncate the first line of the redacted query when the model title fails."""
     line = strip_redaction_markers(redact_summary_input(user_request, secrets)).strip()
     line = line.splitlines()[0].strip() if line else ""
-    line = "".join(char for char in line if char.isprintable() and ord(char) >= 32)
+    line = "".join(
+        char for char in line
+        if char.isprintable() and ord(char) >= 32 and not (0x7F <= ord(char) <= 0x9F) and char not in _BIDI_AND_INVISIBLE
+    )
     if not line:
         return None
     return line[:FALLBACK_SUMMARY_CHARS]

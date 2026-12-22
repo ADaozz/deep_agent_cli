@@ -34,7 +34,9 @@ _KBDINT_TOKENS_RE = re.compile(
     r"authenticator|security\s+key|enter\s+pin|\b2fa\b|\bmfa\b|\bduo\b|"
     r"challenge|keyboard[- ]interactive)"
 )
-_PASSWORD_USER_HOST_RE = re.compile(r"(?i)^[^\s:()]+@[^\s:()]+'s password:\s*$")
+_PASSWORD_USER_HOST_RE = re.compile(
+    r"(?i)^[^\s:()]+@(?:[^\s:()]+|\[[0-9a-f:.%]+\]|[0-9a-f:.]+)'s password:\s*$"
+)
 _PASSWORD_PLAIN_RE = re.compile(r"(?i)^password(?:\s+for\s+[^\n:]+)?:\s*$")
 
 _ASKPASS_HELPER_TEMPLATE = """#!/bin/sh
@@ -146,7 +148,7 @@ def _verify_peer_uid(conn: socket.socket) -> bool:
     if (so_peercred := getattr(socket, "SO_PEERCRED", None)) is None:
         return not sys.platform.startswith("linux")
     try:
-        peer_pid, uid, _ = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("3i")))
+        peer_pid, uid, _ = struct.unpack("iII", conn.getsockopt(socket.SOL_SOCKET, so_peercred, struct.calcsize("iII")))
     except OSError:
         return False
     if uid != os.getuid() or peer_pid <= 0:
@@ -192,8 +194,13 @@ class AskPassSession:
         self._server: socket.socket | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
+        self._lock = threading.Lock()
         self.prompt_count = 0
         self.prompts_seen: list[str] = []
+
+    def revoke(self) -> None:
+        with self._lock:
+            self._token = ""
 
     def __enter__(self) -> AskPassSession:
         rt_dir = self._runtime_dir if self._runtime_dir is not None else ensure_private_runtime_dir(self._config_dir)
@@ -249,17 +256,19 @@ class AskPassSession:
             shutil.rmtree(self._dir, ignore_errors=True)
             self._dir = None
         self._sock_path = self._helper_path = None
-        self._token = ""
+        self.revoke()
 
     def env_overlay(self) -> dict[str, str]:
-        if self._helper_path is None or self._sock_path is None or not self._token:
+        with self._lock:
+            token = self._token
+        if self._helper_path is None or self._sock_path is None or not token:
             raise RuntimeError("AskPassSession must be entered before requesting env_overlay")
         return {
             "SSH_ASKPASS": str(self._helper_path),
             "SSH_ASKPASS_REQUIRE": "force",
             "DISPLAY": "deep-agent:0",
             "DEEP_AGENT_ASKPASS_SOCK": str(self._sock_path),
-            "DEEP_AGENT_ASKPASS_TOKEN": self._token,
+            "DEEP_AGENT_ASKPASS_TOKEN": token,
         }
 
     def _serve(self) -> None:
@@ -293,18 +302,22 @@ class AskPassSession:
                         continue
                     peer_token = msg.get("token")
                     raw_prompt = msg.get("prompt")
+                    with self._lock:
+                        active_token = self._token
                     if (
                         not isinstance(peer_token, str)
                         or not isinstance(raw_prompt, str)
-                        or not self._token
-                        or not hmac.compare_digest(peer_token, self._token)
+                        or not active_token
+                        or not hmac.compare_digest(peer_token, active_token)
                     ):
                         conn.sendall(b"0")
                         continue
                     prompt = raw_prompt.strip()
-                    self.prompts_seen.append(prompt)
-                    self.prompt_count += 1
-                    secret = None if self.prompt_count > self._max_prompts else self._handler(prompt)
+                    with self._lock:
+                        self.prompts_seen.append(prompt)
+                        self.prompt_count += 1
+                        count = self.prompt_count
+                    secret = None if count > self._max_prompts else self._handler(prompt)
                     conn.sendall(b"0" if secret is None else (b"1" + secret.encode("utf-8")))
                 except Exception:  # noqa: BLE001
                     try:

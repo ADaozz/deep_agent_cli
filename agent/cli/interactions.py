@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+import itertools
 import json
 import re
 import shlex
@@ -28,6 +29,7 @@ SystemStepKind = Literal["secret_storage", "confirm_overwrite"]
 
 _STORAGE_STEP_PREFIX = "__secret_storage__:"
 _OVERWRITE_STEP_ID = "__confirm_overwrite__"
+_INTERACTION_RENDER_IDS = itertools.count(1)
 _SYSTEM_STEP_TOKEN = object()
 _SYSTEM_STEP_TOKEN_KEY = "_system_token"
 _SYSTEM_STEP_KIND_KEY = "_system_kind"
@@ -309,6 +311,7 @@ class InteractionController:
     _body_page_size: int = 5
     auth_callback: Any = field(default=None, repr=False)
     on_option_change: Callable[[dict[str, Any]], None] | None = field(default=None, repr=False)
+    _render_id: int = field(default_factory=lambda: next(_INTERACTION_RENDER_IDS), repr=False, compare=False)
 
     @classmethod
     def human(
@@ -643,13 +646,20 @@ class InteractionController:
         if opt.get("allowsCustomText"):
             if fid in self.custom_values:
                 custom = self.custom_values.pop(fid)
-                selected.pop(len(selected) - 1 - selected[::-1].index(custom))
+                for rev_idx in range(len(selected) - 1, -1, -1):
+                    if str(selected[rev_idx]) == str(custom):
+                        selected.pop(rev_idx)
+                        break
                 self.values[fid] = selected
             else:
                 self.custom_entry = True
             return
         val = str(opt.get("value"))
-        selected.remove(val) if val in selected else selected.append(val)
+        match_idx = next((idx for idx, item in enumerate(selected) if str(item) == val), None)
+        if match_idx is not None:
+            selected.pop(match_idx)
+        else:
+            selected.append(val)
         self.values[fid] = selected
 
     def accept(self, text: str = "") -> bool:

@@ -8,6 +8,7 @@ middleware envelopes (`ExtendedModelResponse` / `Command`) or vendor SDK classes
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+import asyncio
 from dataclasses import dataclass
 import logging
 import time
@@ -65,6 +66,7 @@ LiveOverlayProvider = Callable[[], str]
 @dataclass(frozen=True)
 class _CompactionPlan:
     to_summarize: list[AnyMessage]
+    archive_messages: list[AnyMessage]
     preserved: list[AnyMessage]
     session_id: str
     task_state: StructuredTaskState | None
@@ -214,6 +216,8 @@ class ContextManager:
         )
         if cutoff == 0 and reason == "overflow" and len(effective_messages) > 1:
             candidate = find_safe_cutoff_point(effective_messages, max(1, len(effective_messages) - 1))
+            if candidate == 1 and is_summary_message(effective_messages[0]):
+                return 0
             return candidate if 0 < candidate <= len(effective_messages) else 0
         return cutoff
 
@@ -285,8 +289,11 @@ class ContextManager:
                 before_tokens=before_tokens,
                 window_tokens=self.context_window,
             )
+        unpruned_effective = apply_event_to_messages(raw_messages, previous_event)
+        archive_slice = list(unpruned_effective[:cutoff]) if len(unpruned_effective) >= cutoff else list(effective[:cutoff])
         return _CompactionPlan(
             to_summarize=list(effective[:cutoff]),
+            archive_messages=archive_slice,
             preserved=list(effective[cutoff:]),
             session_id=self.archive.resolve_session_id(session_id),
             task_state=self._resolve_task_state(raw_messages, task_state),
@@ -365,6 +372,57 @@ class ContextManager:
             metrics=rec,
         )
 
+    def _compact_args(
+        self,
+        *,
+        raw_messages: Sequence[AnyMessage],
+        previous_event: SummarizationEvent | None,
+        session_id: str | None,
+        reason: CompactionReason,
+        instructions: str | None,
+        force: bool,
+        task_state: StructuredTaskState | None,
+        system_message: SystemMessage | str | None,
+        tools: Sequence[Any] | None,
+        effective_override: Sequence[AnyMessage] | None,
+    ) -> dict[str, Any]:
+        return {
+            "raw_messages": raw_messages,
+            "previous_event": previous_event,
+            "session_id": session_id,
+            "reason": reason,
+            "force": force,
+            "task_state": task_state,
+            "system_message": system_message,
+            "tools": tools,
+            "effective_override": effective_override,
+        }
+
+    def _finalize_prepared(
+        self,
+        prepared: _CompactionPlan,
+        file_path: str,
+        files_update: Mapping[str, Any] | None,
+        draft: Any,
+        *,
+        raw_messages: Sequence[AnyMessage],
+        previous_event: SummarizationEvent | None,
+        reason: CompactionReason,
+        system_message: SystemMessage | str | None,
+        tools: Sequence[Any] | None,
+    ) -> CompactionOutcome:
+        return self._finalize_compaction(
+            prepared,
+            draft,
+            file_path=file_path,
+            files_update=files_update,
+            raw_messages=raw_messages,
+            previous_event=previous_event,
+            reason=reason,
+            system_message=system_message,
+            tools=tools,
+        )
+
     def compact(
         self,
         *,
@@ -381,40 +439,25 @@ class ContextManager:
         effective_override: Sequence[AnyMessage] | None = None,
     ) -> CompactionOutcome:
         """Synchronously execute compaction and return a typed `CompactionOutcome`."""
-        prepared = self._prepare_compaction(
-            raw_messages=raw_messages,
-            previous_event=previous_event,
-            session_id=session_id,
-            reason=reason,
-            force=force,
-            task_state=task_state,
-            system_message=system_message,
-            tools=tools,
-            effective_override=effective_override,
+        prep_kw = self._compact_args(
+            raw_messages=raw_messages, previous_event=previous_event, session_id=session_id,
+            reason=reason, instructions=instructions, force=force, task_state=task_state,
+            system_message=system_message, tools=tools, effective_override=effective_override,
         )
+        prepared = self._prepare_compaction(**prep_kw)
         if isinstance(prepared, CompactionOutcome):
             return prepared
-        offloaded_msgs, file_path, files_update = self.archive.offload_history(
-            prepared.to_summarize,
-            session_id=prepared.session_id,
-            state_files=state_files,
+        _, file_path, files_update = self.archive.offload_history(
+            prepared.archive_messages, session_id=prepared.session_id, state_files=state_files,
         )
         draft = self.compactor.summarize(
-            offloaded_msgs,
-            file_path=file_path,
-            instructions=instructions,
+            prepared.to_summarize, file_path=file_path, instructions=instructions,
             has_task_state=bool(prepared.task_state and prepared.task_state.has_content()),
         )
-        return self._finalize_compaction(
-            prepared,
-            draft,
-            file_path=file_path,
-            files_update=files_update,
-            raw_messages=raw_messages,
-            previous_event=previous_event,
-            reason=reason,
-            system_message=system_message,
-            tools=tools,
+        return self._finalize_prepared(
+            prepared, file_path, files_update, draft,
+            raw_messages=raw_messages, previous_event=previous_event, reason=reason,
+            system_message=system_message, tools=tools,
         )
 
     async def acompact(
@@ -433,40 +476,25 @@ class ContextManager:
         effective_override: Sequence[AnyMessage] | None = None,
     ) -> CompactionOutcome:
         """Asynchronously execute compaction and return a typed `CompactionOutcome`."""
-        prepared = self._prepare_compaction(
-            raw_messages=raw_messages,
-            previous_event=previous_event,
-            session_id=session_id,
-            reason=reason,
-            force=force,
-            task_state=task_state,
-            system_message=system_message,
-            tools=tools,
-            effective_override=effective_override,
+        prep_kw = self._compact_args(
+            raw_messages=raw_messages, previous_event=previous_event, session_id=session_id,
+            reason=reason, instructions=instructions, force=force, task_state=task_state,
+            system_message=system_message, tools=tools, effective_override=effective_override,
         )
+        prepared = await asyncio.to_thread(self._prepare_compaction, **prep_kw)
         if isinstance(prepared, CompactionOutcome):
             return prepared
-        offloaded_msgs, file_path, files_update = await self.archive.aoffload_history(
-            prepared.to_summarize,
-            session_id=prepared.session_id,
-            state_files=state_files,
+        _, file_path, files_update = await self.archive.aoffload_history(
+            prepared.archive_messages, session_id=prepared.session_id, state_files=state_files,
         )
         draft = await self.compactor.asummarize(
-            offloaded_msgs,
-            file_path=file_path,
-            instructions=instructions,
+            prepared.to_summarize, file_path=file_path, instructions=instructions,
             has_task_state=bool(prepared.task_state and prepared.task_state.has_content()),
         )
-        return self._finalize_compaction(
-            prepared,
-            draft,
-            file_path=file_path,
-            files_update=files_update,
-            raw_messages=raw_messages,
-            previous_event=previous_event,
-            reason=reason,
-            system_message=system_message,
-            tools=tools,
+        return self._finalize_prepared(
+            prepared, file_path, files_update, draft,
+            raw_messages=raw_messages, previous_event=previous_event, reason=reason,
+            system_message=system_message, tools=tools,
         )
 
     # ------------------------------------------------------------------
@@ -539,6 +567,28 @@ class ContextManager:
             return compacted, outcome.event, outcome.session_id
         return fallback_messages, None, None
 
+    @staticmethod
+    def _wrap_fit_error(fit_err: ContextOverflowError, overflow_error: Exception | None) -> ContextOverflowError:
+        if overflow_error is not None:
+            return ContextOverflowError(OVERFLOW_TERMINAL_MSG)
+        return fit_err
+
+    def _prepare_post_overflow_retry(
+        self,
+        exc: Exception,
+        overflow_error: Exception | None,
+        final_msgs: Sequence[AnyMessage],
+        *,
+        system_message: SystemMessage | str | None,
+        tools: Sequence[Any] | None,
+    ) -> int:
+        if not is_context_overflow_error(exc):
+            raise exc
+        if overflow_error is not None:
+            raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from exc
+        self.metrics.record_overflow_recovery()
+        return estimate_messages_tokens(final_msgs, system_message=system_message, tools=tools)
+
     def run_model_call(
         self,
         *,
@@ -553,15 +603,10 @@ class ContextManager:
     ) -> ModelCallExecution:
         """Execute Stage 0 -> Stage 1 -> Stage 2 + ContextOverflowRecovery synchronously."""
         pre = self._preflight_model_call(
-            raw_messages=raw_messages,
-            event=event,
-            system_message=system_message,
-            tools=tools,
-            model_settings=model_settings,
-            thread_key=thread_key,
+            raw_messages=raw_messages, event=event, system_message=system_message,
+            tools=tools, model_settings=model_settings, thread_key=thread_key,
         )
-        working, sent_tokens = pre.working, pre.sent_tokens
-        overflow_error: Exception | None = None
+        working, sent_tokens, overflow_error = pre.working, pre.sent_tokens, None
 
         if not pre.needs_auto_compact:
             try:
@@ -570,69 +615,38 @@ class ContextManager:
                 if not is_context_overflow_error(exc):
                     raise
                 overflow_error = exc
-                esc1 = self._try_escalation1(
-                    working,
-                    sent_tokens=sent_tokens,
-                    budget=pre.budget,
-                    system_message=system_message,
-                    tools=tools,
-                )
-                if esc1 is not None:
+                if (esc1 := self._try_escalation1(working, sent_tokens=sent_tokens, budget=pre.budget, system_message=system_message, tools=tools)) is not None:
                     esc1_msgs, esc1_tokens = esc1
                     try:
                         return ModelCallExecution(response=invoke(esc1_msgs))
                     except Exception as exc2:  # noqa: BLE001
                         if not is_context_overflow_error(exc2):
                             raise
-                        overflow_error = exc2
-                        working, sent_tokens = esc1_msgs, esc1_tokens
+                        overflow_error, working, sent_tokens = exc2, esc1_msgs, esc1_tokens
 
-        reason: CompactionReason = "overflow" if overflow_error is not None else "auto"
         outcome = self.compact(
-            raw_messages=raw_messages,
-            previous_event=event,
-            session_id=session_id,
-            reason=reason,
-            force=False,
-            system_message=system_message,
-            tools=tools,
-            effective_override=working,
+            raw_messages=raw_messages, previous_event=event, session_id=session_id,
+            reason="overflow" if overflow_error is not None else "auto",
+            force=False, system_message=system_message, tools=tools, effective_override=working,
         )
         compacted_msgs, new_event, new_sid = self._select_compacted_view(outcome, working)
-
         try:
             final_msgs, new_event, replacements = self.recovery.fit_post_compaction(
-                compacted_msgs,
-                new_event,
-                raw_messages,
-                system_message=system_message,
-                tools=tools,
-                rejected_tokens=sent_tokens if overflow_error is not None else None,
+                compacted_msgs, new_event, raw_messages, system_message=system_message,
+                tools=tools, rejected_tokens=sent_tokens if overflow_error is not None else None,
                 input_budget=pre.budget.input_budget,
             )
         except ContextOverflowError as fit_err:
-            if overflow_error is not None:
-                raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from overflow_error
-            raise fit_err
+            raise self._wrap_fit_error(fit_err, overflow_error) from (overflow_error or fit_err)
 
         try:
             response = invoke(final_msgs)
         except Exception as exc:  # noqa: BLE001
-            if not is_context_overflow_error(exc):
-                raise
-            if overflow_error is not None:
-                raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from exc
-            self.metrics.record_overflow_recovery()
-            rejected = estimate_messages_tokens(final_msgs, system_message=system_message, tools=tools)
+            rejected = self._prepare_post_overflow_retry(exc, overflow_error, final_msgs, system_message=system_message, tools=tools)
             try:
                 retry_msgs, new_event, extra_repl = self.recovery.fit_post_compaction(
-                    final_msgs,
-                    new_event,
-                    raw_messages,
-                    system_message=system_message,
-                    tools=tools,
-                    rejected_tokens=rejected,
-                    input_budget=pre.budget.input_budget,
+                    final_msgs, new_event, raw_messages, system_message=system_message,
+                    tools=tools, rejected_tokens=rejected, input_budget=pre.budget.input_budget,
                 )
             except ContextOverflowError:
                 raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from exc
@@ -643,13 +657,7 @@ class ContextManager:
                 if is_context_overflow_error(final_exc):
                     raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from final_exc
                 raise
-
-        return ModelCallExecution(
-            response=response,
-            event=new_event,
-            session_id=new_sid,
-            replacements=tuple(replacements),
-        )
+        return ModelCallExecution(response=response, event=new_event, session_id=new_sid, replacements=tuple(replacements))
 
     async def arun_model_call(
         self,
@@ -665,15 +673,10 @@ class ContextManager:
     ) -> ModelCallExecution:
         """Async twin of `run_model_call` sharing the identical preflight and recovery contract."""
         pre = self._preflight_model_call(
-            raw_messages=raw_messages,
-            event=event,
-            system_message=system_message,
-            tools=tools,
-            model_settings=model_settings,
-            thread_key=thread_key,
+            raw_messages=raw_messages, event=event, system_message=system_message,
+            tools=tools, model_settings=model_settings, thread_key=thread_key,
         )
-        working, sent_tokens = pre.working, pre.sent_tokens
-        overflow_error: Exception | None = None
+        working, sent_tokens, overflow_error = pre.working, pre.sent_tokens, None
 
         if not pre.needs_auto_compact:
             try:
@@ -682,69 +685,38 @@ class ContextManager:
                 if not is_context_overflow_error(exc):
                     raise
                 overflow_error = exc
-                esc1 = self._try_escalation1(
-                    working,
-                    sent_tokens=sent_tokens,
-                    budget=pre.budget,
-                    system_message=system_message,
-                    tools=tools,
-                )
-                if esc1 is not None:
+                if (esc1 := self._try_escalation1(working, sent_tokens=sent_tokens, budget=pre.budget, system_message=system_message, tools=tools)) is not None:
                     esc1_msgs, esc1_tokens = esc1
                     try:
                         return ModelCallExecution(response=await ainvoke(esc1_msgs))
                     except Exception as exc2:  # noqa: BLE001
                         if not is_context_overflow_error(exc2):
                             raise
-                        overflow_error = exc2
-                        working, sent_tokens = esc1_msgs, esc1_tokens
+                        overflow_error, working, sent_tokens = exc2, esc1_msgs, esc1_tokens
 
-        reason: CompactionReason = "overflow" if overflow_error is not None else "auto"
         outcome = await self.acompact(
-            raw_messages=raw_messages,
-            previous_event=event,
-            session_id=session_id,
-            reason=reason,
-            force=False,
-            system_message=system_message,
-            tools=tools,
-            effective_override=working,
+            raw_messages=raw_messages, previous_event=event, session_id=session_id,
+            reason="overflow" if overflow_error is not None else "auto",
+            force=False, system_message=system_message, tools=tools, effective_override=working,
         )
         compacted_msgs, new_event, new_sid = self._select_compacted_view(outcome, working)
-
         try:
             final_msgs, new_event, replacements = await self.recovery.afit_post_compaction(
-                compacted_msgs,
-                new_event,
-                raw_messages,
-                system_message=system_message,
-                tools=tools,
-                rejected_tokens=sent_tokens if overflow_error is not None else None,
+                compacted_msgs, new_event, raw_messages, system_message=system_message,
+                tools=tools, rejected_tokens=sent_tokens if overflow_error is not None else None,
                 input_budget=pre.budget.input_budget,
             )
         except ContextOverflowError as fit_err:
-            if overflow_error is not None:
-                raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from overflow_error
-            raise fit_err
+            raise self._wrap_fit_error(fit_err, overflow_error) from (overflow_error or fit_err)
 
         try:
             response = await ainvoke(final_msgs)
         except Exception as exc:  # noqa: BLE001
-            if not is_context_overflow_error(exc):
-                raise
-            if overflow_error is not None:
-                raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from exc
-            self.metrics.record_overflow_recovery()
-            rejected = estimate_messages_tokens(final_msgs, system_message=system_message, tools=tools)
+            rejected = self._prepare_post_overflow_retry(exc, overflow_error, final_msgs, system_message=system_message, tools=tools)
             try:
                 retry_msgs, new_event, extra_repl = await self.recovery.afit_post_compaction(
-                    final_msgs,
-                    new_event,
-                    raw_messages,
-                    system_message=system_message,
-                    tools=tools,
-                    rejected_tokens=rejected,
-                    input_budget=pre.budget.input_budget,
+                    final_msgs, new_event, raw_messages, system_message=system_message,
+                    tools=tools, rejected_tokens=rejected, input_budget=pre.budget.input_budget,
                 )
             except ContextOverflowError:
                 raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from exc
@@ -755,13 +727,7 @@ class ContextManager:
                 if is_context_overflow_error(final_exc):
                     raise ContextOverflowError(OVERFLOW_TERMINAL_MSG) from final_exc
                 raise
-
-        return ModelCallExecution(
-            response=response,
-            event=new_event,
-            session_id=new_sid,
-            replacements=tuple(replacements),
-        )
+        return ModelCallExecution(response=response, event=new_event, session_id=new_sid, replacements=tuple(replacements))
 
 
 __all__ = [

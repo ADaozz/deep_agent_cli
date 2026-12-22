@@ -36,7 +36,7 @@ from agent.ssh.known_hosts import (
     resolve_ssh_effective_config,
     trust_known_host,
 )
-from agent.ssh.transport import SSHAuthRequiredError, SSHConnection, SSHDisconnectedError, SSHError
+from agent.ssh.transport import SSHAuthRequiredError, SSHConnection, SSHDisconnectedError, SSHError, _quote_ssh_opt
 
 
 @dataclass(frozen=True)
@@ -98,14 +98,30 @@ class SSHManager:
         return result, errors
 
     def resolve_spec(self, raw: str) -> SSHHostProfile:
-        saved, _ = self.store.load()
+        saved, errors = self.store.load()
+        if "_file" in errors:
+            raise SSHError(errors["_file"])
         return parse_ssh_spec(raw, saved=saved, ssh_config_aliases=discover_ssh_config_aliases(self.ssh_config_path))
 
     def add_profile(self, profile: SSHHostProfile) -> SSHHostProfile:
         return self.store.upsert(profile)
 
     def remove_profile(self, alias: str) -> bool:
-        return self.store.remove(alias)
+        saved, _ = self.store.load()
+        target = saved.get(alias)
+        removed = self.store.remove(alias)
+        if removed and target is not None:
+            ref = target.credential_ref or target.default_credential_ref()
+            shared = any(
+                other.alias != alias and (other.credential_ref or other.default_credential_ref()) == ref
+                for other in saved.values()
+            )
+            if not shared:
+                try:
+                    self.secret_store.delete_secret(ref, scope="host")
+                except Exception:  # noqa: BLE001
+                    pass
+        return removed
 
     def resolve_effective_config(self, profile: SSHHostProfile) -> SSHResolvedConfig:
         return resolve_ssh_effective_config(profile, ssh_config_path=self.ssh_config_path)
@@ -386,7 +402,7 @@ class SSHManager:
                     "-o", "KbdInteractiveAuthentication=no",
                 ]
                 if secret_key_path:
-                    opts += ["-o", "IdentitiesOnly=yes", "-o", f"IdentityFile={normalize_identity_path(secret_key_path)}"]
+                    opts += ["-o", "IdentitiesOnly=yes", "-o", f"IdentityFile={_quote_ssh_opt(normalize_identity_path(secret_key_path))}"]
                 return tuple(opts)
             if secret_kind == "keyboard_interactive":
                 if resolved is not None and not resolved.allows_auth_method("keyboard_interactive"):
@@ -410,7 +426,7 @@ class SSHManager:
                     "-o", "PreferredAuthentications=publickey",
                     "-o", "PubkeyAuthentication=yes",
                     "-o", "IdentitiesOnly=yes",
-                    "-o", f"IdentityFile={plan_key}",
+                    "-o", f"IdentityFile={_quote_ssh_opt(plan_key)}",
                     "-o", "PasswordAuthentication=no",
                     "-o", "KbdInteractiveAuthentication=no",
                 )
@@ -618,21 +634,15 @@ class SSHManager:
         try:
             if secret and save_storage in {"session", "persistent"}:
                 prompt_info = getattr(conn, "auth_prompt_info", None)
-                if isinstance(prompt_info, AskPassPromptInfo):
-                    save_kind: str = prompt_info.kind
-                    save_key_path = prompt_info.key_path
-                else:
-                    save_kind = secret_kind or "password"
-                    save_key_path = ""
-                if save_kind in {"password", "passphrase"}:
+                if isinstance(prompt_info, AskPassPromptInfo) and prompt_info.kind in {"password", "passphrase"}:
                     effective = self.store_bound_credential(
                         effective,
                         secret,
                         storage=save_storage,
                         session_id=session_id,
                         resolved=binding.resolved,
-                        auth_kind=save_kind,
-                        key_path=save_key_path,
+                        auth_kind=prompt_info.kind,
+                        key_path=prompt_info.key_path,
                     )
 
             def _silent_reconnect() -> SSHConnection | None:
@@ -714,27 +724,38 @@ class SSHManager:
         return {"disconnected": True, "alias": profile.alias if profile is not None else "", **backend.close(stop_services=stop_services)}
 
     def list_active_remote_services(self) -> tuple[Service, ...]:
-        return () if (b := self._active_backend) is None or b.disconnected else b.list_remote_services()
+        with self._lock:
+            b = self._active_backend
+        return () if b is None or b.disconnected else b.list_remote_services()
 
     def set_scope(self, scope: SSHScope) -> SSHScope:
-        if (b := self._active_backend) is None:
+        with self._lock:
+            b = self._active_backend
+        if b is None:
             raise SSHError("Not connected to any SSH host")
         updated = b.set_scope(scope)
-        b.profile = replace(b.profile, scope=updated)
-        if self._active_profile is not None:
-            self._active_profile = replace(self._active_profile, scope=updated)
+        with self._lock:
+            b.profile = replace(b.profile, scope=updated)
+            if self._active_backend is b and self._active_profile is not None:
+                self._active_profile = replace(self._active_profile, scope=updated)
         return updated
 
     def forward_port(self, local_port: int, remote_port: int) -> None:
-        if (b := self._active_backend) is None or b.disconnected:
+        with self._lock:
+            b = self._active_backend
+        if b is None or b.disconnected:
             raise SSHDisconnectedError("Not connected to an active SSH host")
         b.connection.forward_port(local_port, remote_port)
 
     def unforward_port(self, local_port: int) -> bool:
-        return False if (b := self._active_backend) is None else b.connection.unforward_port(local_port)
+        with self._lock:
+            b = self._active_backend
+        return False if b is None else b.connection.unforward_port(local_port)
 
     def status_summary(self) -> dict[str, Any]:
-        if (b := self._active_backend) is None or (p := self._active_profile) is None:
+        with self._lock:
+            b, p = self._active_backend, self._active_profile
+        if b is None or p is None:
             return {"active": False, "connected": False}
         return {
             "active": True, "connected": not b.disconnected, "alias": p.alias, "target": p.display_target(),

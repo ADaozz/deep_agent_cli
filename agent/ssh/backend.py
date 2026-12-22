@@ -95,6 +95,7 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         self._bootstrap = bootstrap_bytes if bootstrap_bytes is not None else build_remote_worker_bootstrap()
         self._reconnect_callback = reconnect_callback
         self._reconnect_lock = threading.Lock()
+        self._closed = False
         self._reconnect_attempted = False
         self._restore_forwards_on_activate = False
         self._saved_forwards_for_restore: dict[int, int] = {}
@@ -177,6 +178,8 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         if self._custom_pool or self._reconnect_callback is None:
             return False
         with self._reconnect_lock:
+            if self._closed:
+                return False
             if not self.disconnected and self.connection.is_alive():
                 return True
             if self._reconnect_attempted:
@@ -216,6 +219,8 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             return True
 
     def _ensure_connected(self, *, allow_reconnect: bool = True) -> None:
+        if self._closed:
+            raise SSHDisconnectedError(self._disconnected_error_text())
         if self._custom_pool:
             if self.disconnected:
                 raise SSHDisconnectedError(self._disconnected_error_text())
@@ -349,10 +354,14 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         )
 
     def write(self, file_path: str, content: str) -> WriteResult:
+        if self._local_skill_subpath(file_path) is not None and self._skills_backend is not None:
+            return WriteResult(error="Error: skills directory is read-only")
         res = self._fs_call("write", {"path": file_path, "content": content})
         return WriteResult(error=str(res["error"])) if res.get("error") else WriteResult(path=str(res.get("path") or file_path))
 
     def edit(self, file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> EditResult:
+        if self._local_skill_subpath(file_path) is not None and self._skills_backend is not None:
+            return EditResult(error="Error: skills directory is read-only")
         res = self._fs_call("edit", {"path": file_path, "old_string": old_string, "new_string": new_string, "replace_all": replace_all})
         if res.get("error"):
             return EditResult(error=str(res["error"]))
@@ -362,6 +371,8 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         return EditResult(path=str(res.get("path") or file_path), occurrences=occurrences)
 
     def edit_batch(self, file_path: str, ops: Sequence[EditOp]) -> BatchEditResult:
+        if self._local_skill_subpath(file_path) is not None and self._skills_backend is not None:
+            return BatchEditResult(error="Error: skills directory is read-only")
         res = self._fs_call("edit_batch", {
             "path": file_path,
             "ops": [{"old_string": o.old_string, "new_string": o.new_string, "replace_all": bool(o.replace_all)} for o in ops],
@@ -378,16 +389,41 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
         return await asyncio.to_thread(self.edit_batch, file_path, ops)
 
     def delete(self, file_path: str) -> DeleteResult:
+        if self._local_skill_subpath(file_path) is not None and self._skills_backend is not None:
+            return DeleteResult(error="Error: skills directory is read-only")
         res = self._fs_call("delete", {"path": file_path})
         return DeleteResult(error=str(res["error"])) if res.get("error") else DeleteResult(path=str(res.get("path") or file_path))
 
     def glob(self, pattern: str, path: str | None = None) -> GlobResult:
+        if path is not None and (skill_sub := self._local_skill_subpath(path)) is not None and self._skills_backend is not None:
+            result = self._skills_backend.glob(pattern, path=skill_sub)
+            if result.matches is None:
+                return result
+            return GlobResult(
+                matches=[
+                    cast(FileInfo, {**entry, "path": f"{SKILLS_ROOT}/{raw_p.lstrip('/')}" if (raw_p := str(entry.get("path") or "")) else SKILLS_ROOT})
+                    for entry in result.matches
+                ],
+                truncated=result.truncated,
+                truncation_reason=result.truncation_reason,
+            )
         res = self._fs_call("glob", {"pattern": pattern, "path": path}, timeout=20.0)
         if res.get("error"):
             return GlobResult(error=str(res["error"]), matches=None)
         return GlobResult(matches=cast(list[FileInfo], list(res.get("matches") or [])), truncated=bool(res.get("truncated")), truncation_reason=res.get("truncation_reason"))
 
     def grep(self, pattern: str, path: str | None = None, glob: str | None = None, *, max_count: int | None = None) -> GrepResult:
+        if path is not None and (skill_sub := self._local_skill_subpath(path)) is not None and self._skills_backend is not None:
+            result = self._skills_backend.grep(pattern, path=skill_sub, glob=glob)
+            if result.matches is None:
+                return result
+            remapped = [
+                cast(GrepMatch, {**m, "path": f"{SKILLS_ROOT}/{raw_p.lstrip('/')}" if (raw_p := str(m.get("path") or "")) else SKILLS_ROOT})
+                for m in result.matches
+            ]
+            if max_count is not None and max_count >= 0 and len(remapped) > max_count:
+                return GrepResult(matches=remapped[:max_count], truncated=True)
+            return GrepResult(matches=remapped, truncated=result.truncated)
         res = self._fs_call("grep", {"pattern": pattern, "path": path, "glob": glob, "max_count": max_count}, timeout=20.0)
         if res.get("error"):
             return GrepResult(error=str(res["error"]), matches=None)
@@ -472,8 +508,8 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
             if commit.get("error"):
                 self._raise_remote_fs_error(str(commit["error"]))
             return {"local_path": str(resolved_local), "remote_path": str(commit.get("path") or target_remote), "bytes": size}
-        except BaseException:
-            if not self.disconnected:
+        except BaseException as exc:
+            if not self.disconnected and not isinstance(exc, SSHDisconnectedError):
                 self._quiet(lambda: self._fs_call("abort_upload", {"temp_path": temp_remote}, timeout=5.0))
             raise
 
@@ -617,7 +653,10 @@ class SSHExecutionBackend(PooledExecutionMixin, SandboxBackendProtocol):
 
     def close(self, *, stop_services: bool = False) -> dict[str, Any]:
         result: dict[str, Any] = {"stopped_services": [], "remaining_services": []}
-        if stop_services and not self.disconnected:
+        with self._reconnect_lock:
+            self._closed = True
+            should_stop = stop_services and not self.disconnected
+        if should_stop:
             stopped = self.stop_remote_services()
             result["stopped_services"] = list(stopped.get("stopped") or [])
             result["remaining_services"] = list(stopped.get("remaining") or [])

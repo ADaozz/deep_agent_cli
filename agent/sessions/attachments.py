@@ -10,12 +10,13 @@ import fcntl
 import hashlib
 import os
 from pathlib import Path
+import stat
 import tempfile
 import threading
 from typing import Any, Iterable, Iterator
 from uuid import uuid4
 
-from agent.core.io_atomic import atomic_write_bytes
+from agent.core.io_atomic import atomic_write_bytes, open_private_dir, read_private_bytes
 
 from agent.sessions.images import (
     MAX_IMAGE_BYTES,
@@ -30,12 +31,13 @@ from agent.sessions.images import (
 
 
 def image_attachment_from_path(path: Path) -> ImageAttachment:
-    if not path.is_file():
-        raise ValueError(f"Image path does not exist: {path}")
-    size = path.stat().st_size
-    if size > MAX_IMAGE_BYTES:
-        raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit: {path.name}")
-    return image_attachment_from_bytes(path.read_bytes(), filename=path.name)
+    try:
+        data = read_private_bytes(path, max_bytes=MAX_IMAGE_BYTES)
+    except FileNotFoundError as exc:
+        raise ValueError(f"Image path does not exist: {path}") from exc
+    except OSError as exc:
+        raise ValueError(f"Image path is not a readable regular file: {path}") from exc
+    return image_attachment_from_bytes(data, filename=path.name)
 
 
 class AttachmentStore:
@@ -43,11 +45,8 @@ class AttachmentStore:
 
     def __init__(self, root: Path) -> None:
         self.root = root
-        self.root.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self.root, 0o700)
-        except OSError:
-            pass
+        dir_fd = open_private_dir(self.root, mode=0o700, create=True)
+        os.close(dir_fd)
         self._lock_path = self.root / ".workspace.lock"
         self._runtime_lock: Any | None = None
         self._mutex = threading.RLock()
@@ -58,17 +57,37 @@ class AttachmentStore:
         return cls(database.with_suffix(".attachments"))
 
     def acquire_runtime_lease(self) -> None:
-        if self._runtime_lock is not None:
-            return
-        handle = self._lock_path.open("a+b")
-        fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
-        self._runtime_lock = handle
+        with self._mutex:
+            if self._runtime_lock is not None:
+                return
+            lock_path = self._lock_path
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            handle = os.fdopen(fd, "a+b")
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_SH)
+        except BaseException:
+            handle.close()
+            raise
+        with self._mutex:
+            if self._runtime_lock is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                handle.close()
+                return
+            self._runtime_lock = handle
 
     def close(self) -> None:
-        if self._runtime_lock is not None:
-            fcntl.flock(self._runtime_lock.fileno(), fcntl.LOCK_UN)
-            self._runtime_lock.close()
+        with self._mutex:
+            handle = self._runtime_lock
             self._runtime_lock = None
+        if handle is not None:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            finally:
+                handle.close()
 
     def put(self, attachment: ImageAttachment) -> ImageAttachmentRef:
         if attachment.size != len(attachment.data):
@@ -92,12 +111,7 @@ class AttachmentStore:
             storage_key=storage_key,
         )
 
-    def read(self, ref: ImageAttachmentRef) -> ImageAttachment:
-        path = self._path_for_key(ref.storage_key)
-        try:
-            data = path.read_bytes()
-        except FileNotFoundError as exc:
-            raise FileNotFoundError(f"Attachment is missing: {ref.filename} ({ref.storage_key})") from exc
+    def _verify_attachment(self, data: bytes, ref: ImageAttachmentRef) -> ImageAttachment:
         attachment = image_attachment_from_bytes(data, filename=ref.filename)
         if attachment.mime_type != ref.mime_type or attachment.size != ref.size:
             raise ValueError(f"Attachment is corrupt or changed: {ref.filename}")
@@ -105,20 +119,45 @@ class AttachmentStore:
             raise ValueError(f"Attachment checksum mismatch: {ref.filename}")
         return attachment
 
-    def read_base64(self, ref: ImageAttachmentRef) -> tuple[str, str]:
-        """Read and base64-encode an attachment with stat-validated LRU caching."""
+    def read(self, ref: ImageAttachmentRef) -> ImageAttachment:
         path = self._path_for_key(ref.storage_key)
         try:
-            st = path.stat()
-            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            data = read_private_bytes(path, max_bytes=MAX_IMAGE_BYTES)
         except FileNotFoundError as exc:
             raise FileNotFoundError(f"Attachment is missing: {ref.filename} ({ref.storage_key})") from exc
-        with self._mutex:
-            cached = self._b64_cache.get(ref.storage_key)
-            if cached is not None and cached[0] == sig and cached[2] == ref.mime_type and st.st_size == ref.size:
-                self._b64_cache.move_to_end(ref.storage_key)
-                return cached[1], cached[2]
-        attachment = self.read(ref)
+        return self._verify_attachment(data, ref)
+
+    def read_base64(self, ref: ImageAttachmentRef) -> tuple[str, str]:
+        """Read and base64-encode an attachment with fd-consistent stat-validated LRU caching."""
+        path = self._path_for_key(ref.storage_key)
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+        try:
+            fd = os.open(path, flags)
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Attachment is missing: {ref.filename} ({ref.storage_key})") from exc
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Attachment is not a regular file: {ref.filename}")
+            if st.st_size > MAX_IMAGE_BYTES:
+                raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+            sig = (st.st_ino, st.st_mtime_ns, st.st_size)
+            with self._mutex:
+                cached = self._b64_cache.get(ref.storage_key)
+                if cached is not None and cached[0] == sig and cached[2] == ref.mime_type and st.st_size == ref.size:
+                    self._b64_cache.move_to_end(ref.storage_key)
+                    return cached[1], cached[2]
+            chunks: list[bytes] = []
+            total = 0
+            while chunk := os.read(fd, 65536):
+                total += len(chunk)
+                if total > MAX_IMAGE_BYTES:
+                    raise ValueError(f"Image exceeds the {MAX_IMAGE_BYTES // (1024 * 1024)} MiB limit")
+                chunks.append(chunk)
+            data = b"".join(chunks)
+        finally:
+            os.close(fd)
+        attachment = self._verify_attachment(data, ref)
         encoded = base64.b64encode(attachment.data).decode("ascii")
         with self._mutex:
             self._b64_cache[ref.storage_key] = (sig, encoded, attachment.mime_type)
@@ -145,7 +184,7 @@ class AttachmentStore:
             # Fast-path O(1) short-circuit when no attachment files exist on disk.
             try:
                 has_any = any(
-                    entry.is_file() and _STORAGE_KEY.fullmatch(entry.name)
+                    entry.is_file(follow_symlinks=False) and _STORAGE_KEY.fullmatch(entry.name)
                     for entry in os.scandir(self.root)
                 )
             except FileNotFoundError:
@@ -159,7 +198,10 @@ class AttachmentStore:
                 with self._maintenance_lock() as locked:
                     if not locked:
                         return AttachmentCleanupResult(0, 0, 0, 0, skipped_busy=True)
-                    files = [path for path in self.root.iterdir() if path.is_file() and _STORAGE_KEY.fullmatch(path.name)]
+                    files = [
+                        path for path in self.root.iterdir()
+                        if not path.is_symlink() and path.is_file() and _STORAGE_KEY.fullmatch(path.name)
+                    ]
                     if not files:
                         return AttachmentCleanupResult(0, 0, 0, 0)
                     resolved_live = live_storage_keys() if callable(live_storage_keys) else live_storage_keys
@@ -172,10 +214,12 @@ class AttachmentStore:
                             kept += 1
                             continue
                         try:
-                            size = path.stat().st_size
+                            st = os.lstat(path)
+                            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                                continue
                             path.unlink()
                             deleted += 1
-                            freed += size
+                            freed += st.st_size
                         except FileNotFoundError:
                             continue
                     return AttachmentCleanupResult(len(files), kept, deleted, freed)
@@ -185,7 +229,12 @@ class AttachmentStore:
 
     @contextmanager
     def _maintenance_lock(self) -> Iterator[bool]:
-        handle = self._lock_path.open("a+b")
+        fd = os.open(self._lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            handle = os.fdopen(fd, "a+b")
+        except BaseException:
+            os.close(fd)
+            raise
         locked = False
         try:
             try:

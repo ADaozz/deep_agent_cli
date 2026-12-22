@@ -156,8 +156,12 @@ class AppLifecycle:
         self.stop_selection()
         # Stop mouse reports before prompt_toolkit leaves the alternate screen.
         # Otherwise motion generated during shutdown can reach the shell.
-        self.output().disable_mouse_support()
-        self.output().flush()
+        try:
+            out = self.output()
+            out.disable_mouse_support()
+            out.flush()
+        except OSError:
+            pass
         self._signal_owners()
         self.exit_ui()
 

@@ -191,17 +191,19 @@ def create_bindings(
 
     @kb.add("pageup")
     def page_up(event) -> None:  # type: ignore[no-untyped-def]
-        if self.dialogs.current is not None and self.dialogs.current.has_body_overflow:
-            self.dialogs.current.page_body(-1)
-            self.application.invalidate()
+        if self.dialogs.current is not None:
+            if self.dialogs.current.has_body_overflow:
+                self.dialogs.current.page_body(-1)
+                self.application.invalidate()
             return
         self._scroll_queue(-10) if self._queue_expanded() else self.transcript.scroll_transcript(-10)
 
     @kb.add("pagedown")
     def page_down(event) -> None:  # type: ignore[no-untyped-def]
-        if self.dialogs.current is not None and self.dialogs.current.has_body_overflow:
-            self.dialogs.current.page_body(1)
-            self.application.invalidate()
+        if self.dialogs.current is not None:
+            if self.dialogs.current.has_body_overflow:
+                self.dialogs.current.page_body(1)
+                self.application.invalidate()
             return
         self._scroll_queue(10) if self._queue_expanded() else self.transcript.scroll_transcript(10)
 
@@ -223,6 +225,9 @@ def create_bindings(
 
     @kb.add("tab", filter=interaction_active)
     def interaction_next(event) -> None:  # type: ignore[no-untyped-def]
+        cur = self.dialogs.current
+        if cur is None or cur.index + 1 >= len(cur.fields):
+            return
         self.run_dispatch._submit_buffer("steer")
 
     @kb.add("s-tab", filter=interaction_active)

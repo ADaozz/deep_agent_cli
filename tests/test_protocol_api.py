@@ -473,3 +473,193 @@ def test_responses_reasoning_summary_is_not_full_reasoning_generation(asynchrono
     assert report["tps"] is report["reasoning_tps"] is None
     assert report["answer_tps"] == 10 / report["answer_duration"]
     assert "Hidden/summarized" in report["timing_note"]
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_interleaved_responses_gemini_argon_multi_turn_preserves_id_and_thought(asynchronous):
+    import hashlib
+    from langchain_core.messages import AIMessage, message_chunk_to_message
+
+    text_body = "Hello from gemini-4-argon! Here is the complete first answer."
+    digest = hashlib.sha256(text_body.encode("utf-8")).hexdigest()
+    enc = json.dumps({
+        "version": 1,
+        "protocol": "google-interactions",
+        "reasoningID": "rs_5b82",
+        "messageID": "msg_7fee",
+        "messageDigest": digest,
+        "steps": [{"type": "thought", "summary": [], "signature": "sig_1"}, {"type": "model_output", "sizes": [len(text_body)]}],
+    })
+    requests = []
+
+    def serve(request):
+        requests.append(json.loads(request.content))
+        events = [
+            {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0,
+             "item": {"id": "msg_7fee", "type": "message", "role": "assistant", "status": "in_progress", "content": []}},
+            {"type": "response.output_text.delta", "sequence_number": 1, "output_index": 0, "content_index": 0,
+             "item_id": "msg_7fee", "delta": text_body[:20]},
+            {"type": "response.output_text.delta", "sequence_number": 2, "output_index": 0, "content_index": 0,
+             "item_id": "msg_7fee", "delta": text_body[20:]},
+            {"type": "response.output_item.added", "sequence_number": 3, "output_index": 1,
+             "item": {"id": "rs_5b82", "type": "reasoning", "summary": []}},
+            {"type": "response.output_text.done", "sequence_number": 4, "output_index": 0, "content_index": 0,
+             "item_id": "msg_7fee", "text": text_body},
+            {"type": "response.output_item.done", "sequence_number": 5, "output_index": 1,
+             "item": {"id": "rs_5b82", "type": "reasoning", "summary": [], "encrypted_content": f"oc-google-thought-v1.{enc}"}},
+            {"type": "response.completed", "sequence_number": 6,
+             "response": response_body({"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})},
+        ]
+        return sse(events)
+
+    profile = ModelProfile("opencode-go/gemini-4-argon", "gemini-4-argon", api="responses", base_url="https://standard.example/v1")
+    model = make_model("responses", serve, profile=profile)
+    if asynchronous:
+        async def run():
+            chunks = [c async for c in model.astream([HumanMessage(content="q1")])]
+            return message_chunk_to_message(sum(chunks[1:], chunks[0]))
+        first = asyncio.run(run())
+    else:
+        chunks = list(model.stream([HumanMessage(content="q1")]))
+        first = message_chunk_to_message(sum(chunks[1:], chunks[0]))
+    assert isinstance(first, AIMessage)
+    assert isinstance(first.content, list) and len(first.content) == 2
+    assert first.content[0]["type"] == "text" and first.content[0]["id"] == "msg_7fee"
+    assert first.content[0]["text"] == text_body
+    assert first.content[1]["type"] == "reasoning" and first.content[1]["id"] == "rs_5b82"
+    assert first.content[1]["encrypted_content"] == f"oc-google-thought-v1.{enc}"
+
+    first.response_metadata["deep_agent_model_id"] = "opencode-go/gemini-4-argon"
+    restored = AIMessage.model_validate(first.model_dump())
+    payload = model._get_request_payload([HumanMessage(content="q1"), restored, HumanMessage(content="q2")])
+    items = payload["input"]
+    msg_items = [i for i in items if i.get("type") == "message" and i.get("role") == "assistant"]
+    rs_items = [i for i in items if i.get("type") == "reasoning"]
+    assert len(msg_items) == 1
+    assert msg_items[0]["id"] == "msg_7fee"
+    assert msg_items[0]["content"][0]["text"] == text_body
+    assert hashlib.sha256(msg_items[0]["content"][0]["text"].encode("utf-8")).hexdigest() == digest
+    assert len(rs_items) == 1
+    assert rs_items[0]["id"] == "rs_5b82"
+    assert rs_items[0]["encrypted_content"] == f"oc-google-thought-v1.{enc}"
+
+
+def test_interleaved_responses_claude_text_and_function_call_has_no_orphan_empty_msg():
+    from langchain_core.messages import message_chunk_to_message
+
+    def serve(request):
+        return sse([
+            {"type": "response.output_item.added", "sequence_number": 0, "output_index": 0,
+             "item": {"id": "msg_66dd", "type": "message", "role": "assistant", "status": "in_progress", "content": []}},
+            {"type": "response.output_text.delta", "sequence_number": 1, "output_index": 0, "content_index": 0,
+             "item_id": "msg_66dd", "delta": "Checking."},
+            {"type": "response.output_item.added", "sequence_number": 2, "output_index": 1,
+             "item": {"id": "fc_9eb6", "type": "function_call", "call_id": "call_1", "name": "read", "arguments": "", "status": "in_progress"}},
+            {"type": "response.function_call_arguments.delta", "sequence_number": 3, "output_index": 1,
+             "item_id": "fc_9eb6", "delta": '{"path":"a.py"}'},
+            {"type": "response.output_text.done", "sequence_number": 4, "output_index": 0, "content_index": 0,
+             "item_id": "msg_66dd", "text": "Checking."},
+            {"type": "response.completed", "sequence_number": 5,
+             "response": response_body({"input_tokens": 10, "output_tokens": 5, "total_tokens": 15})},
+        ])
+
+    profile = ModelProfile("opencode-go/claude-haiku-5-5", "claude-haiku-5-5", api="responses", base_url="https://standard.example/v1")
+    model = make_model("responses", serve, profile=profile)
+    chunks = list(model.stream([HumanMessage(content="read a.py")]))
+    combined = message_chunk_to_message(sum(chunks[1:], chunks[0]))
+    text_blocks = [b for b in combined.content if isinstance(b, dict) and b.get("type") == "text"]
+    assert len(text_blocks) == 1
+    assert text_blocks[0]["id"] == "msg_66dd"
+    assert text_blocks[0]["text"] == "Checking."
+    assert combined.tool_calls[0]["id"] == "call_1"
+    assert combined.tool_calls[0]["args"] == {"path": "a.py"}
+
+
+def test_responses_repairs_pre_corrupted_checkpoint_and_drops_empty_reasoning():
+    from langchain_core.messages import AIMessage
+
+    corrupted = AIMessage(
+        content=[
+            {"type": "text", "text": "Full answer", "index": 0},
+            {"type": "reasoning", "id": "rs_5b82", "summary": [], "index": 1},
+            {"type": "text", "text": "", "id": "msg_7fee", "index": 2},
+            {"type": "reasoning", "id": "rs_5b82", "summary": [], "encrypted_content": "oc-google-thought-v1.ok", "index": 3},
+            {"type": "reasoning", "id": "msg_empty_qwen", "summary": [], "index": 4},
+        ],
+        response_metadata={"deep_agent_model_id": "opencode-go/gemini-4-argon"},
+    )
+    model = build_chat_model(ModelProfile("opencode-go/gemini-4-argon", "gemini-4-argon", api="responses", base_url="https://standard.example/v1"))
+    payload = model._get_request_payload([HumanMessage(content="q1"), corrupted, HumanMessage(content="q2")])
+    msg_items = [i for i in payload["input"] if i.get("type") == "message" and i.get("role") == "assistant"]
+    rs_items = [i for i in payload["input"] if i.get("type") == "reasoning"]
+    assert len(msg_items) == 1
+    assert msg_items[0]["id"] == "msg_7fee"
+    assert msg_items[0]["content"][0]["text"] == "Full answer"
+    assert len(rs_items) == 1
+    assert rs_items[0]["id"] == "rs_5b82"
+    assert rs_items[0]["encrypted_content"] == "oc-google-thought-v1.ok"
+
+
+def test_cross_model_switches_sanitize_responses_and_chat_completions_history():
+    from langchain_core.messages import AIMessage, ToolMessage
+
+    argon_msg = AIMessage(
+        content=[
+            {"type": "text", "text": "Checking", "id": "msg_argon", "phase": "commentary"},
+            {"type": "reasoning", "id": "rs_argon", "summary": [], "encrypted_content": "oc-google-thought-v1.secret"},
+            {"type": "function_call", "id": "fc_argon", "call_id": "call_1", "name": "read", "arguments": '{"path":"a"}'},
+            {"type": "text", "text": "", "id": "msg_empty"},
+        ],
+        tool_calls=[{"name": "read", "args": {"path": "a"}, "id": "call_1", "type": "tool_call"}],
+        response_metadata={"deep_agent_model_id": "opencode-go/gemini-4-argon"},
+    )
+    tool_msg = ToolMessage(content="contents", tool_call_id="call_1", name="read")
+    deepseek_empty_tc = AIMessage(
+        content="",
+        tool_calls=[{"name": "ls", "args": {}, "id": "call_2", "type": "tool_call"}],
+        additional_kwargs={"reasoning_content": "ds thought"},
+        response_metadata={"deep_agent_model_id": "deepseek/deepseek-flash", "deep_agent_reasoning_fields": {"reasoning_content": True}},
+    )
+    tool_msg_2 = ToolMessage(content="ok", tool_call_id="call_2", name="ls")
+
+    # 1. gemini-4-argon -> gpt-6-luna (Responses -> Responses) + deepseek empty tc -> Responses
+    gpt_model = build_chat_model(ModelProfile("opencode-go/gpt-6-luna", "gpt-6-luna", api="responses", base_url="https://standard.example/v1"))
+    gpt_payload = gpt_model._get_request_payload([HumanMessage(content="hi"), argon_msg, tool_msg, deepseek_empty_tc, tool_msg_2])
+    assert not any(i.get("type") == "reasoning" for i in gpt_payload["input"])
+    asst_msgs = [i for i in gpt_payload["input"] if i.get("type") == "message" and i.get("role") == "assistant"]
+    assert len(asst_msgs) == 1  # empty deepseek msg & empty orphan dropped!
+    assert "id" not in asst_msgs[0] and "phase" not in asst_msgs[0]
+    assert asst_msgs[0]["content"][0]["text"] == "Checking"
+    fc_items = [i for i in gpt_payload["input"] if i.get("type") == "function_call"]
+    assert fc_items[0]["call_id"] == "call_1" and "id" not in fc_items[0]
+    assert fc_items[1]["call_id"] == "call_2"
+    # Original message was not mutated.
+    assert argon_msg.content[0]["id"] == "msg_argon"
+    assert argon_msg.content[1]["type"] == "reasoning"
+
+    # 2. gemini-4-argon (list content) -> deepseek (Chat Completions): flatten to str, no list
+    ds_model = build_chat_model(ModelProfile("deepseek/deepseek-flash", "deepseek-flash", api="chat_completions", base_url="https://standard.example/v1"))
+    ds_payload = ds_model._get_request_payload([HumanMessage(content="hi"), argon_msg, tool_msg])
+    ds_asst = [m for m in ds_payload["messages"] if m.get("role") == "assistant"]
+    assert ds_asst[0]["content"] == "Checking"
+    assert isinstance(ds_asst[0]["content"], str)
+
+    # 3. gemini-4-argon (empty text + tool call) -> deepseek: content becomes None
+    argon_only_tc = AIMessage(
+        content=[{"type": "text", "text": ""}, {"type": "reasoning", "id": "rs_x", "summary": []}],
+        tool_calls=[{"name": "read", "args": {"path": "a"}, "id": "call_3", "type": "tool_call"}],
+        response_metadata={"deep_agent_model_id": "opencode-go/gemini-4-argon"},
+    )
+    ds_payload2 = ds_model._get_request_payload([argon_only_tc])
+    assert ds_payload2["messages"][0]["content"] is None
+
+    # 4. deepseek -> zhipu (Chat Completions -> Chat Completions): drop foreign reasoning_content
+    zhipu_model = build_chat_model(ModelProfile("zhipu/glm-5.3", "glm-5.3", api="chat_completions", base_url="https://standard.example/v1"))
+    zhipu_payload = zhipu_model._get_request_payload([HumanMessage(content="hi"), deepseek_empty_tc, tool_msg_2])
+    z_asst = [m for m in zhipu_payload["messages"] if m.get("role") == "assistant"]
+    assert "reasoning_content" not in z_asst[0] and "reasoning" not in z_asst[0]
+
+    # 5. deepseek -> deepseek (same model): keeps reasoning_content
+    same_payload = ds_model._get_request_payload([HumanMessage(content="hi"), deepseek_empty_tc, tool_msg_2])
+    same_asst = [m for m in same_payload["messages"] if m.get("role") == "assistant"]
+    assert same_asst[0]["reasoning_content"] == "ds thought"

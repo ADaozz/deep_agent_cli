@@ -7,6 +7,7 @@ import atexit
 from contextvars import ContextVar, Token, copy_context
 import os
 import queue
+import random
 import threading
 from typing import Any, AsyncIterator, Callable, Generic, Iterator, Protocol, TypeVar
 
@@ -89,7 +90,10 @@ class _StreamLoop:
             self._loop = self._thread = None
         if loop is None or thread is None or not thread.is_alive():
             return True
-        loop.call_soon_threadsafe(loop.stop)
+        try:
+            loop.call_soon_threadsafe(loop.stop)
+        except RuntimeError:
+            pass
         thread.join(timeout)
         return not thread.is_alive()
 
@@ -98,6 +102,7 @@ _LOOP = _StreamLoop()
 atexit.register(_LOOP.shutdown)
 _LIVE_LOCK = threading.Lock()
 _LIVE: set[CancellableStreamBridge[Any]] = set()
+_PENDING_CLOSE_TASKS: set[asyncio.Task[Any]] = set()
 _CHUNK, _DONE, _ERROR, _CANCELLED, _WAKE = "chunk", "done", "error", "cancelled", "wake"
 
 
@@ -125,9 +130,10 @@ class CancellableStreamBridge(Generic[T]):
             raise ValueError("max_buffered must be positive")
         self._factory, self._max_buffered, self._close_timeout = factory, max_buffered, close_timeout
         self._queue: queue.Queue[tuple[str, Any]] = queue.Queue()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._state = "new"
         self._cancel_requested = False
+        self._close_timed_out = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._task: asyncio.Task[None] | None = None
         self._slots: asyncio.Semaphore | None = None
@@ -160,10 +166,27 @@ class CancellableStreamBridge(Generic[T]):
 
     def close(self) -> bool:
         with self._lock:
-            unfinished = self._state == "running" and not self._closed.is_set()
+            if self._state == "new":
+                return True
+            if self._closed.is_set():
+                return True
+            if self._close_timed_out:
+                return False
+            unfinished = self._state == "running"
         if unfinished:
             self.cancel()
-        return self._closed.wait(self._close_timeout) if self._state != "new" else True
+        closed = self._closed.wait(self._close_timeout)
+        if not closed:
+            with self._lock:
+                self._close_timed_out = True
+        return closed
+
+    def _wait_closed_once(self) -> bool:
+        closed = self._closed.wait(self._close_timeout)
+        if not closed:
+            with self._lock:
+                self._close_timed_out = True
+        return closed
 
     def iter_chunks(self) -> Iterator[T]:
         self._start()
@@ -171,13 +194,13 @@ class CancellableStreamBridge(Generic[T]):
             while True:
                 kind, value = self._queue.get()
                 if kind == _DONE:
-                    self._closed.wait(self._close_timeout)
+                    self._wait_closed_once()
                     return
                 if kind == _ERROR and not self._cancel_requested:
-                    self._closed.wait(self._close_timeout)
+                    self._wait_closed_once()
                     raise value
                 if self._cancel_requested or kind in (_CANCELLED, _ERROR, _WAKE):
-                    closed = self._closed.wait(self._close_timeout)
+                    closed = self._wait_closed_once()
                     msg = "Model stream cancelled" if closed else "Model stream cancelled, but the HTTP request did not confirm it closed"
                     raise ModelStreamCancelled(msg, closed=closed)
                 self._release_slot()
@@ -193,24 +216,27 @@ class CancellableStreamBridge(Generic[T]):
                 pass
 
     def _start(self) -> None:
+        cancelled_early = False
         with self._lock:
             if self._state != "new":
                 raise RuntimeError("A model stream bridge can only be iterated once")
             if self._cancel_requested:
                 self._state = "finished"
                 self._closed.set()
-                self._run_close_hook()
-                self._queue.put((_CANCELLED, None))
-                return
-            self._loop = loop = _LOOP.get()
-            self._state = "running"
-            with _LIVE_LOCK:
-                _LIVE.add(self)
-            try:
-                loop.call_soon_threadsafe(self._create_task, copy_context())
-            except RuntimeError as exc:
-                self._finish()
-                self._queue.put((_ERROR, exc))
+                cancelled_early = True
+            else:
+                self._loop = loop = _LOOP.get()
+                self._state = "running"
+                with _LIVE_LOCK:
+                    _LIVE.add(self)
+                try:
+                    loop.call_soon_threadsafe(self._create_task, copy_context())
+                except RuntimeError as exc:
+                    self._finish()
+                    self._queue.put((_ERROR, exc))
+        if cancelled_early:
+            self._run_close_hook()
+            self._queue.put((_CANCELLED, None))
 
     def _create_task(self, context: Any) -> None:
         assert self._loop is not None
@@ -257,7 +283,7 @@ class CancellableStreamBridge(Generic[T]):
         finally:
             if (aclose := getattr(iterator, "aclose", None)) is not None:
                 try:
-                    await aclose()
+                    await asyncio.wait_for(aclose(), timeout=2.0)
                 except BaseException:  # noqa: BLE001
                     pass
             self._queue.put(outcome)
@@ -286,7 +312,13 @@ def wait_for_stream_retry(attempt: int) -> None:
 
 
 def stream_retry_delay(attempt: int) -> float:
-    return min(0.5 * 2 ** min(attempt, 4), 8.0)
+    return min(0.5 * 2 ** min(attempt, 4), 8.0) * random.uniform(0.8, 1.2)
+
+
+def _track_close_task(loop: asyncio.AbstractEventLoop, coro: Any) -> None:
+    task = loop.create_task(coro)
+    _PENDING_CLOSE_TASKS.add(task)
+    task.add_done_callback(_PENDING_CLOSE_TASKS.discard)
 
 
 def close_model_http_clients(model: Any, timeout: float = CANCEL_CLOSE_SECONDS) -> None:
@@ -297,10 +329,27 @@ def close_model_http_clients(model: Any, timeout: float = CANCEL_CLOSE_SECONDS) 
             pass
     if (async_client := getattr(model, "http_async_client", None)) is None:
         return
-    if in_stream_loop_thread():
-        if (loop := _LOOP._loop) is not None and not loop.is_closed():
-            loop.create_task(async_client.aclose())
+    if getattr(async_client, "is_closed", False):
         return
+    if in_stream_loop_thread():
+        with _LOOP._lock:
+            loop = _LOOP._loop
+        if loop is not None and not loop.is_closed():
+            _track_close_task(loop, async_client.aclose())
+        return
+    with _LOOP._lock:
+        existing_loop = _LOOP._loop
+    if existing_loop is None or existing_loop.is_closed():
+        state = getattr(async_client, "_state", None)
+        if state is not None and getattr(state, "name", "") == "UNOPENED":
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is not None and not running.is_closed():
+            _track_close_task(running, async_client.aclose())
+            return
     try:
         asyncio.run_coroutine_threadsafe(async_client.aclose(), _LOOP.get()).result(timeout)
     except Exception:  # noqa: BLE001

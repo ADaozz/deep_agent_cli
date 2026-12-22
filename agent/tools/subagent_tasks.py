@@ -92,9 +92,9 @@ def _public_task(fields: dict[str, Any], *, with_result: bool) -> dict[str, Any]
 
 class ReadTaskSchema(BaseModel):
     run_id: str | None = Field(default=None, description="Direct child run to inspect. Omit to list direct children.")
-    include_logs: bool = Field(default=False, description="When true, include one page of that task's execution log. Requires run_id.")
-    offset: int = Field(default=0, description="Zero-based page start.")
-    limit: int = Field(default=100, description="Page size, from 1 to 100.")
+    include_logs: bool = Field(default=False, strict=True, description="When true, include one page of that task's execution log. Requires run_id.")
+    offset: int = Field(default=0, strict=True, description="Zero-based page start.")
+    limit: int = Field(default=100, strict=True, description="Page size, from 1 to 100.")
 
     @model_validator(mode="before")
     @classmethod
@@ -113,7 +113,7 @@ class CancelTaskSchema(BaseModel):
 
 class StartTaskSchema(BaseModel):
     description: str = Field(description=_DESCRIPTION)
-    run_in_background: bool = Field(default=False, description=_BACKGROUND)
+    run_in_background: bool = Field(default=False, strict=True, description=_BACKGROUND)
 
     @model_validator(mode="before")
     @classmethod
@@ -202,7 +202,10 @@ def _read_tool(manager: SubAgentManager | None, store: SubAgentLogStore) -> Stru
                 raise ToolException("Subagent log not found in this parent session")
             item = _public_task(rec, with_result=True)
             if include_logs:
-                item["logs"] = store.read(parent, run_id, offset, limit)
+                try:
+                    item["logs"] = store.read(parent, run_id, offset, limit)
+                except FileNotFoundError:
+                    item["logs"] = {"entries": [], "next_offset": offset, "has_more": False}
             return finish(item)
         except ToolException:
             raise
@@ -216,12 +219,14 @@ def _cancel_tool(manager: SubAgentManager | None) -> StructuredTool:
     def cancel_task(run_id: str, runtime: ToolRuntime) -> tuple[str, dict[str, Any]]:
         if not (parent := _parent_id(runtime)):
             raise ToolException("Parent session ID unavailable")
-        task = manager.task(run_id, parent) if manager is not None else None
-        if task is None or task.mode != "background":
+        if manager is None:
             raise ToolException(f"background task {run_id} not found for this agent")
-        if task.status != "running":
-            return _pack({"run_id": run_id, "status": task.status, "cancellation": "already_finished"})
-        manager.cancel(run_id, parent)
-        return _pack({"run_id": run_id, "status": "running", "cancellation": "requested"})
+        task = manager.cancel(run_id, parent)
+        if task is None:
+            raise ToolException(f"background task {run_id} not found for this agent")
+        status = task.status
+        if status != "running" and not task.report_cancel:
+            return _pack({"run_id": run_id, "status": status, "cancellation": "already_finished"})
+        return _pack({"run_id": run_id, "status": status, "cancellation": "requested"})
 
     return StructuredTool.from_function(cancel_task, name="cancel_task", description=CANCEL_TASK_DESCRIPTION, args_schema=CancelTaskSchema, response_format="content_and_artifact", handle_tool_error=True)

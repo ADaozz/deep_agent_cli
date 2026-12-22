@@ -1053,8 +1053,11 @@ def test_ssh_prepare_connection_closes_control_master_when_secret_store_fails(
     manager = SSHManager(config_dir=tmp_path / "cfg", secret_store=secrets, local_workspace=tmp_path)
     profile = SSHHostProfile(alias="leakcheck", host="10.0.0.5", user="neo", remote_dir="/srv")
 
+    from agent.ssh.askpass import AskPassPromptInfo
+
     fake_conn = MagicMock(spec=SSHConnection)
     fake_conn.is_alive.return_value = True
+    fake_conn.auth_prompt_info = AskPassPromptInfo(kind="password", raw_prompt="password:")
     monkeypatch.setattr(manager, "_connect_transport", lambda *_a, **_kw: fake_conn)
     monkeypatch.setattr(
         manager,

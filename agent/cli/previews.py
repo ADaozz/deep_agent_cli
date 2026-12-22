@@ -249,7 +249,7 @@ def _edit_diff(path: str, old: str, new: str, start_lines: tuple[int, ...]) -> s
         return snippet
     blocks: list[str] = []
     shift = 0
-    delta = new.count("\n") - old.count("\n")
+    delta = len(new.splitlines()) - len(old.splitlines())
     for start in start_lines:
         blocks.append(_shift_hunk_numbers(snippet, old_offset=start - 1, new_offset=start - 1 + shift))
         shift += delta

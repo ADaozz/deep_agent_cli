@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import threading
 from typing import Any, AsyncIterator, ClassVar, Iterator
@@ -39,6 +39,11 @@ from agent.sessions.images import ATTACHMENT_META_KEY, refs_from_message
 class _StreamStatus:
     done: bool = False
     reasoning_kind: str | None = None
+    item_id_to_slot: dict[str, str] = field(default_factory=dict)
+    out_idx_to_slot: dict[int, str] = field(default_factory=dict)
+    slot_has_id: dict[str, bool] = field(default_factory=dict)
+    key_to_index: dict[tuple[Any, ...], int] = field(default_factory=dict)
+    last_event_index: int | None = None
 
 
 _STREAM_STATUS: ContextVar[_StreamStatus | None] = ContextVar("deep_agent_stream_status", default=None)
@@ -47,6 +52,84 @@ _REASONING_EVENT_TYPES = {
     "response.reasoning_text.delta": "response.reasoning_summary_text.delta",
     "response.reasoning_text.done": "response.reasoning_summary_text.done",
 }
+_ENVELOPE_EVENT_TYPES = frozenset({
+    "response.created",
+    "response.completed",
+    "response.incomplete",
+    "response.failed",
+    "response.in_progress",
+    "response.reasoning_text.done",
+    "response.reasoning_summary_text.done",
+})
+_TEXT_EVENT_TYPES = frozenset({
+    "response.output_text.delta",
+    "response.output_text.annotation.added",
+    "response.output_text.done",
+})
+_REASONING_DELTA_TYPES = frozenset({
+    "response.reasoning_text.delta",
+    "response.reasoning_summary_text.delta",
+    "response.reasoning_summary_part.added",
+})
+
+
+def _resolve_responses_event_index(event: Any, raw_type: str, status: _StreamStatus) -> int | None:
+    if raw_type in _ENVELOPE_EVENT_TYPES:
+        return None
+    out_idx = _field_get(event, "output_index")
+    has_out = type(out_idx) is int
+    item = _field_get(event, "item")
+    raw_item_id = _field_get(item, "id") or _field_get(event, "item_id")
+    item_id = raw_item_id if isinstance(raw_item_id, str) and raw_item_id else None
+    item_type = _field_get(item, "type")
+    if item_id is not None and has_out:
+        if item_id in status.item_id_to_slot:
+            slot = status.item_id_to_slot[item_id]
+        elif out_idx in status.out_idx_to_slot and not status.slot_has_id.get(status.out_idx_to_slot[out_idx]):
+            slot = status.out_idx_to_slot[out_idx]
+            status.item_id_to_slot[item_id] = slot
+            status.slot_has_id[slot] = True
+        else:
+            slot = f"id:{item_id}"
+            status.item_id_to_slot[item_id] = slot
+            status.out_idx_to_slot[out_idx] = slot
+            status.slot_has_id[slot] = True
+    elif item_id is not None:
+        slot = status.item_id_to_slot.setdefault(item_id, f"id:{item_id}")
+        status.slot_has_id[slot] = True
+    elif has_out:
+        slot = status.out_idx_to_slot.setdefault(out_idx, f"out:{out_idx}")
+    else:
+        return None
+    if raw_type in _TEXT_EVENT_TYPES:
+        content_idx = _field_get(event, "content_index")
+        key: tuple[Any, ...] = ("text", slot, content_idx if type(content_idx) is int else 0)
+    elif raw_type in _REASONING_DELTA_TYPES or (
+        raw_type in {"response.output_item.added", "response.output_item.done"} and item_type == "reasoning"
+    ):
+        key = ("reasoning", slot, None)
+    elif raw_type == "response.function_call_arguments.delta" or (
+        raw_type in {"response.output_item.added", "response.output_item.done"} and item_type == "function_call"
+    ):
+        key = ("function_call", slot, None)
+    elif raw_type in {"response.output_item.added", "response.output_item.done"} and item_type:
+        key = (str(item_type), slot, None)
+    else:
+        return None
+    return status.key_to_index.setdefault(key, len(status.key_to_index))
+
+
+def _remap_responses_chunk(chunk: ChatGenerationChunk, status: _StreamStatus) -> None:
+    if (idx := status.last_event_index) is None or not isinstance(chunk.message, AIMessageChunk):
+        return
+    if isinstance(chunk.message.content, list):
+        for block in chunk.message.content:
+            if isinstance(block, dict) and "index" in block:
+                block["index"] = idx
+    if isinstance(chunk.message.tool_call_chunks, list):
+        for tc in chunk.message.tool_call_chunks:
+            if isinstance(tc, dict) and "index" in tc:
+                tc["index"] = idx
 
 
 def _field_get(obj: Any, name: str) -> Any:
@@ -117,6 +200,7 @@ def normalize_responses_event(event: Any) -> Any:
             status.reasoning_kind = "full"
         elif raw_type == "response.reasoning_summary_text.delta":
             status.reasoning_kind = "summary"
+        status.last_event_index = _resolve_responses_event_index(event, str(raw_type or ""), status)
     if (mapped := _REASONING_EVENT_TYPES.get(raw_type)) is not None:
         return ResponsesEventProxy(event, mapped)
     if raw_type in {"response.completed", "response.incomplete"}:
@@ -139,11 +223,160 @@ def _normalize_response_usage(response: Any) -> Any:
     return _Delegate(response, usage=None)
 
 
+def _is_foreign_model(msg: AIMessage, current_model_id: str | None) -> bool:
+    meta = msg.response_metadata if isinstance(msg.response_metadata, dict) else None
+    origin = meta.get("deep_agent_model_id") if meta is not None else None
+    return bool(
+        isinstance(origin, str) and origin
+        and isinstance(current_model_id, str) and current_model_id
+        and origin != current_model_id
+    )
+
+
+def _has_reasoning_state(block: dict[str, Any]) -> bool:
+    if block.get("encrypted_content"):
+        return True
+    if block.get("summary"):
+        return True
+    return bool(block.get("reasoning") or block.get("text"))
+
+
+def _extract_plain_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type") in {"text", "output_text"} and isinstance(t := item.get("text"), str):
+                parts.append(t)
+        return "".join(parts)
+    return ""
+
+
+def _retry_exhausted_error(attempt: int, exc: Exception) -> RuntimeError:
+    return RuntimeError(f"LLM stream failed after {attempt + 1} attempts: {exc}")
+
+
+def _is_empty_text_block(block: dict[str, Any], *, require_no_id: bool) -> bool:
+    if block.get("type") not in {"text", "output_text"} or block.get("text") != "" or block.get("annotations"):
+        return False
+    return (not block.get("id")) if require_no_id else True
+
+
+def _sanitize_foreign_blocks(content: list[Any]) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    for raw_block in content:
+        if isinstance(raw_block, str):
+            if raw_block:
+                cleaned.append({"type": "text", "text": raw_block})
+            continue
+        if not isinstance(raw_block, dict):
+            continue
+        block = dict(raw_block)
+        btype = block.get("type")
+        if btype == "reasoning":
+            continue
+        if btype in {"text", "output_text"}:
+            if not block.get("text") and not block.get("annotations"):
+                continue
+            block.pop("id", None)
+            block.pop("phase", None)
+        elif btype in {"refusal", "function_call", "custom_tool_call"}:
+            block.pop("id", None)
+        cleaned.append(block)
+    return cleaned
+
+
+def _repair_same_model_blocks(content: list[Any], *, has_tool_calls: bool) -> list[dict[str, Any]]:
+    cleaned: list[dict[str, Any]] = []
+    seen_reasoning: dict[str, dict[str, Any]] = {}
+    for raw_block in content:
+        if isinstance(raw_block, str):
+            block: dict[str, Any] = {"type": "text", "text": raw_block}
+        elif isinstance(raw_block, dict):
+            block = dict(raw_block)
+        else:
+            continue
+        btype = block.get("type")
+        if _is_empty_text_block(block, require_no_id=False) and isinstance(bid := block.get("id"), str) and bid:
+            target = next(
+                (prev for prev in reversed(cleaned) if prev.get("type") in {"text", "output_text"} and prev.get("text") and not prev.get("id")),
+                None,
+            )
+            if target is not None:
+                target["id"] = bid
+                if block.get("phase") is not None and target.get("phase") is None:
+                    target["phase"] = block["phase"]
+            continue
+        if btype == "reasoning" and isinstance(rid := block.get("id"), str) and rid:
+            if (existing := seen_reasoning.get(rid)) is not None:
+                if block.get("encrypted_content") and not existing.get("encrypted_content"):
+                    existing["encrypted_content"] = block["encrypted_content"]
+                if block.get("summary"):
+                    if not existing.get("summary"):
+                        existing["summary"] = list(block["summary"])
+                    else:
+                        existing["summary"].extend(s for s in block["summary"] if s not in existing["summary"])
+                if block.get("reasoning") and not existing.get("reasoning"):
+                    existing["reasoning"] = block["reasoning"]
+                continue
+            if isinstance(block.get("summary"), list):
+                block["summary"] = list(block["summary"])
+            seen_reasoning[rid] = block
+        cleaned.append(block)
+    cleaned = [b for b in cleaned if not (b.get("type") == "reasoning" and not _has_reasoning_state(b))]
+    if has_tool_calls or any(not _is_empty_text_block(b, require_no_id=True) for b in cleaned):
+        cleaned = [b for b in cleaned if not _is_empty_text_block(b, require_no_id=True)]
+    return cleaned
+
+
+def _sanitize_responses_messages(input_: Any, current_model_id: str | None) -> Any:
+    if hasattr(input_, "to_messages") and not isinstance(input_, (list, tuple)):
+        seq: Any = input_.to_messages()
+    elif isinstance(input_, (list, tuple)):
+        seq = input_
+    else:
+        return input_
+    messages: list[Any] = []
+    changed = False
+    for msg in seq:
+        if not isinstance(msg, AIMessage):
+            messages.append(msg)
+            continue
+        if isinstance(msg.content, str):
+            if msg.content == "" and msg.tool_calls:
+                messages.append(msg.model_copy(update={"content": []}))
+                changed = True
+            else:
+                messages.append(msg)
+            continue
+        if not isinstance(msg.content, list):
+            messages.append(msg)
+            continue
+        cleaned = (
+            _sanitize_foreign_blocks(msg.content)
+            if _is_foreign_model(msg, current_model_id)
+            else _repair_same_model_blocks(msg.content, has_tool_calls=bool(msg.tool_calls))
+        )
+        if cleaned != msg.content:
+            messages.append(msg.model_copy(update={"content": cleaned}))
+            changed = True
+        else:
+            messages.append(msg)
+    return messages if changed else input_
+
+
 def materialize_attachment_refs(input_: Any, store: ImageReader | None) -> Any:
-    if not isinstance(input_, (list, tuple)):
+    if hasattr(input_, "to_messages") and not isinstance(input_, (list, tuple)):
+        seq: Any = input_.to_messages()
+    elif isinstance(input_, (list, tuple)):
+        seq = input_
+    else:
         return input_
     messages, changed = [], False
-    for message in input_:
+    for message in seq:
         refs = refs_from_message(message) if isinstance(message, HumanMessage) else ()
         if not refs:
             messages.append(message)
@@ -248,7 +481,7 @@ class ProtocolChatOpenAI(ChatOpenAI):
 
     _attachment_store: ImageReader | None = PrivateAttr(default=None)
     _no_retry_stream_model: Any = PrivateAttr(default=None)
-    _no_retry_stream_root_id: int = PrivateAttr(default=0)
+    _no_retry_stream_key: tuple[Any, ...] | None = PrivateAttr(default=None)
     materializes_attachment_refs: ClassVar[bool] = True
     supports_stream_cancellation: ClassVar[bool] = True
 
@@ -274,7 +507,18 @@ class ProtocolChatOpenAI(ChatOpenAI):
         run_manager: CallbackManagerForLLMRun | None = None, **kwargs: Any,
     ) -> Iterator[ChatGenerationChunk]:
         if in_stream_loop_thread():
-            yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+            responses_api = isinstance(self, ResponsesChatOpenAI) or self._use_responses_api({**kwargs, **self.model_kwargs})
+            if not responses_api:
+                yield from super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs)
+                return
+            status = _StreamStatus()
+            token = _STREAM_STATUS.set(status)
+            try:
+                for chunk in super()._stream(messages, stop=stop, run_manager=run_manager, **kwargs):
+                    _remap_responses_chunk(chunk, status)
+                    yield chunk
+            finally:
+                _STREAM_STATUS.reset(token)
             return
         bridge: CancellableStreamBridge[ChatGenerationChunk] = CancellableStreamBridge(
             lambda: self._astream(messages, stop=stop, run_manager=None, **kwargs),
@@ -299,8 +543,9 @@ class ProtocolChatOpenAI(ChatOpenAI):
         root = self.root_async_client._target if isinstance(self.root_async_client, _ResponsesClient) else self.root_async_client
         request_model = self
         if isinstance(root, openai.AsyncOpenAI):
-            root_id = id(self.root_async_client)
-            if self._no_retry_stream_model is not None and self._no_retry_stream_root_id == root_id:
+            headers_key = tuple(sorted((self.default_headers or {}).items())) if isinstance(self.default_headers, dict) else repr(self.default_headers)
+            cache_key = (id(self.root_async_client), repr(self.model_kwargs), headers_key, repr(getattr(self, "extra_body", None)))
+            if self._no_retry_stream_model is not None and self._no_retry_stream_key == cache_key:
                 request_model = self._no_retry_stream_model
             else:
                 sdk = root.with_options(max_retries=0)
@@ -308,15 +553,18 @@ class ProtocolChatOpenAI(ChatOpenAI):
                     "root_async_client": _ResponsesClient(sdk) if isinstance(self.root_async_client, _ResponsesClient) else sdk,
                     "async_client": sdk.chat.completions,
                 })
-                self._no_retry_stream_model, self._no_retry_stream_root_id = request_model, root_id
+                self._no_retry_stream_model, self._no_retry_stream_key = request_model, cache_key
         if isinstance(client := getattr(request_model.root_async_client, "_client", None), httpx.AsyncClient):
             with _HOOKS_LOCK:
                 if _mark_stream_open not in client.event_hooks["response"]:
                     client.event_hooks["response"].append(_mark_stream_open)
+        responses_api = isinstance(self, ResponsesChatOpenAI) or self._use_responses_api({**kwargs, **self.model_kwargs})
         completed, status = False, _StreamStatus()
         token = _STREAM_STATUS.set(status)
         try:
             async for chunk in super(ProtocolChatOpenAI, request_model)._astream(*args, **kwargs):
+                if responses_api:
+                    _remap_responses_chunk(chunk, status)
                 completed = completed or bool((chunk.generation_info or {}).get("finish_reason") or chunk.message.chunk_position == "last")
                 if status.reasoning_kind is not None:
                     chunk.message.response_metadata["deep_agent_reasoning_kind"] = {status.reasoning_kind: True}
@@ -346,7 +594,7 @@ class ProtocolChatOpenAI(ChatOpenAI):
                 return super()._generate_with_cache(messages, stop=stop, run_manager=run_manager, **kwargs)
             except ModelStreamInterrupted as exc:
                 if attempt >= retries:
-                    raise RuntimeError(f"LLM stream failed after {attempt + 1} attempts: {exc}") from exc
+                    raise _retry_exhausted_error(attempt, exc) from exc
                 if run_manager is not None:
                     run_manager.on_retry(stream_retry_state(exc, attempt + 1))
                 wait_for_stream_retry(attempt)
@@ -361,7 +609,7 @@ class ProtocolChatOpenAI(ChatOpenAI):
                 return await super()._agenerate_with_cache(messages, stop=stop, run_manager=run_manager, **kwargs)
             except ModelStreamInterrupted as exc:
                 if attempt >= retries:
-                    raise RuntimeError(f"LLM stream failed after {attempt + 1} attempts: {exc}") from exc
+                    raise _retry_exhausted_error(attempt, exc) from exc
                 if run_manager is not None:
                     await run_manager.on_retry(stream_retry_state(exc, attempt + 1))
                 await asyncio.sleep(stream_retry_delay(attempt))
@@ -378,6 +626,10 @@ class ResponsesChatOpenAI(ProtocolChatOpenAI):
         if not isinstance(self.root_async_client, _ResponsesClient):
             self.root_async_client = _ResponsesClient(self.root_async_client)
         return self
+
+    def _get_request_payload(self, input_: Any, *, stop=None, **kwargs) -> dict[str, Any]:
+        sanitized = _sanitize_responses_messages(input_, getattr(self, "_deep_agent_model_id", None))
+        return super()._get_request_payload(sanitized, stop=stop, **kwargs)
 
 
 def _optional_reasoning(fields: Any) -> tuple[str, str] | None:
@@ -422,9 +674,33 @@ class ChatCompletionsChatOpenAI(ProtocolChatOpenAI):
     def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
         payload = super()._get_request_payload(input_, stop=stop, **kwargs)
         if "messages" in payload:
+            current_model_id = getattr(self, "_deep_agent_model_id", None)
             ai_src = [m for m in self._convert_input(input_).to_messages() if isinstance(m, AIMessage)]
             ai_out = [m for m in payload["messages"] if isinstance(m, dict) and m.get("role") == "assistant"]
-            for orig, out in zip(ai_src, ai_out, strict=False):
+            for out in ai_out:
+                if isinstance(out.get("content"), list):
+                    joined = _extract_plain_text(out["content"])
+                    out["content"] = joined if joined else (None if out.get("tool_calls") else "")
+            pairs: list[tuple[AIMessage, dict[str, Any]]]
+            if len(ai_src) == len(ai_out):
+                pairs = list(zip(ai_src, ai_out, strict=True))
+            else:
+                pairs = []
+                out_idx = 0
+                for orig in ai_src:
+                    orig_tc_ids = {str(c.get("id") or "") for c in (orig.tool_calls or ()) if isinstance(c, dict) and c.get("id")}
+                    orig_text = _extract_plain_text(orig.content)
+                    for j in range(out_idx, len(ai_out)):
+                        cand = ai_out[j]
+                        cand_tc_ids = {str(c.get("id") or "") for c in (cand.get("tool_calls") or ()) if isinstance(c, dict) and c.get("id")}
+                        cand_text = _extract_plain_text(cand.get("content"))
+                        if (orig_tc_ids and orig_tc_ids == cand_tc_ids) or (not orig_tc_ids and not cand_tc_ids and orig_text == cand_text):
+                            pairs.append((orig, cand))
+                            out_idx = j + 1
+                            break
+            for orig, out in pairs:
+                if _is_foreign_model(orig, current_model_id):
+                    continue
                 if isinstance(reasoning := orig.additional_kwargs.get("reasoning_content"), str) and reasoning:
                     fields = orig.response_metadata.get("deep_agent_reasoning_fields")
                     uses_reasoning = isinstance(fields, dict) and fields.get("reasoning") is True and fields.get("reasoning_content") is not True
@@ -459,13 +735,28 @@ def build_chat_model(
 
         transport = AutoHTTPTransport(trust_env=trust_env)
         async_transport = auto_async_transport(httpx, trust_env=trust_env)
-    model = adapter(
-        model=profile.model, api_key=profile.api_key, base_url=profile.base_url, streaming=streaming,
-        max_retries=profile.max_retries, timeout=timeout, stream_chunk_timeout=profile.stream_chunk_timeout,
-        http_socket_options=(), http_client=httpx.Client(trust_env=trust_env, transport=transport),
-        http_async_client=httpx.AsyncClient(trust_env=trust_env, transport=async_transport),
-        default_headers=headers or None, **proto,
-    )
+    http_client = httpx.Client(trust_env=trust_env, transport=transport)
+    http_async_client = httpx.AsyncClient(trust_env=trust_env, transport=async_transport)
+    try:
+        model = adapter(
+            model=profile.model, api_key=profile.api_key, base_url=profile.base_url, streaming=streaming,
+            max_retries=profile.max_retries, timeout=timeout, stream_chunk_timeout=profile.stream_chunk_timeout,
+            http_socket_options=(), http_client=http_client,
+            http_async_client=http_async_client,
+            default_headers=headers or None, **proto,
+        )
+    except BaseException:
+        try:
+            http_client.close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            from agent.models.stream_lifecycle import close_model_http_clients
+
+            close_model_http_clients(type("_C", (), {"http_client": None, "http_async_client": http_async_client})())
+        except Exception:  # noqa: BLE001
+            pass
+        raise
     object.__setattr__(model, "_deep_agent_model_id", profile.id)
     object.__setattr__(model, "_deep_agent_session_id", session_id)
     object.__setattr__(model, "_deep_agent_reasoning_effort", reasoning_effort)

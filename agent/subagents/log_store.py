@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from agent.core.io_atomic import open_private_dir
 from agent.redaction import SecretRef, replace_known_secrets
 
 
@@ -54,7 +55,7 @@ class SubAgentLogStore:
         if isinstance(value, str):
             return replace_known_secrets(value, active)
         if isinstance(value, dict):
-            return {str(key): self._sanitize(item, active) for key, item in value.items()}
+            return {replace_known_secrets(str(key), active): self._sanitize(item, active) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [self._sanitize(item, active) for item in value]
         if value is None or isinstance(value, (int, float, bool)):
@@ -88,24 +89,30 @@ class SubAgentLogStore:
             if isinstance(record.get("description"), str):
                 kept["description"] = self._truncate_utf8(record["description"], 2000)
             kept["truncated"] = True
-            kept["summary_truncated"] = True
-            source_summary = record.get("result_summary") or record.get("result") or record.get("summary") or ""
-            if not isinstance(source_summary, str):
-                source_summary = str(source_summary)
-            kept["result_summary"] = self._truncate_utf8(source_summary, 2000)
+            if event == "finish":
+                kept["summary_truncated"] = True
+                source_summary = record.get("result_summary") or record.get("result") or record.get("summary") or ""
+                if not isinstance(source_summary, str):
+                    source_summary = str(source_summary)
+                kept["result_summary"] = self._truncate_utf8(source_summary, 2000)
             encoded = json.dumps(kept, ensure_ascii=False)
             if len(encoded.encode("utf-8")) > MAX_EVENT_BYTES:
                 kept.pop("description", None)
-                kept["result_summary"] = self._truncate_utf8(kept["result_summary"], 512)
+                if event == "finish":
+                    kept["result_summary"] = self._truncate_utf8(kept["result_summary"], 512)
                 encoded = json.dumps(kept, ensure_ascii=False)
         with self._lock:
             directory = self._directory(parent)
-            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            descriptor = os.open(
-                directory / f"{run_id}.jsonl",
-                os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
-                0o600,
-            )
+            dir_fd = open_private_dir(directory, mode=0o700, create=True)
+            try:
+                descriptor = os.open(
+                    f"{run_id}.jsonl",
+                    os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+            finally:
+                os.close(dir_fd)
             try:
                 output = os.fdopen(descriptor, "a", encoding="utf-8")
             except BaseException:
@@ -129,7 +136,7 @@ class SubAgentLogStore:
         if not _ID.fullmatch(run_id):
             raise ValueError("Invalid subagent run ID")
         secrets = self._current_secrets()
-        records, size = [], 1024
+        records, size, next_offset = [], 1024, offset
         with self._lock:
             try:
                 descriptor = os.open(directory / f"{run_id}.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -146,17 +153,26 @@ class SubAgentLogStore:
                     for index, line in enumerate(source):
                         if index < offset:
                             continue
+                        if len(records) >= limit:
+                            break
                         line_bytes = len(line.encode("utf-8"))
-                        if len(records) >= limit or size + line_bytes > MAX_PAGE_BYTES:
+                        if size + line_bytes > MAX_PAGE_BYTES:
+                            if not records:
+                                records.append({"event": "oversized", "truncated": True, "bytes": line_bytes})
+                                next_offset = index + 1
                             break
                         try:
                             records.append(self._sanitize(json.loads(line), secrets))
                         except json.JSONDecodeError:
-                            break  # A crash may leave a partial final line.
+                            if not line.endswith("\n"):
+                                break  # A crash may leave a partial final line.
+                            next_offset = index + 1
+                            continue
                         size += line_bytes
+                        next_offset = index + 1
                 finally:
                     fcntl.flock(source.fileno(), fcntl.LOCK_UN)
-        return {"run_id": run_id, "records": records, "next_offset": offset + len(records)}
+        return {"run_id": run_id, "records": records, "next_offset": next_offset}
 
     def list_runs(self, parent: str) -> list[str]:
         """Every direct child run, newest first. Not limited to one page."""
@@ -164,8 +180,16 @@ class SubAgentLogStore:
         with self._lock:
             if not directory.is_dir():
                 return []
-            paths = sorted(directory.glob("*.jsonl"), key=lambda path: path.stat().st_mtime, reverse=True)
-            return [path.stem for path in paths if _ID.fullmatch(path.stem)]
+            stamped: list[tuple[int, str]] = []
+            for path in directory.glob("*.jsonl"):
+                if not _ID.fullmatch(path.stem):
+                    continue
+                try:
+                    stamped.append((path.stat().st_mtime_ns, path.stem))
+                except FileNotFoundError:
+                    continue
+            stamped.sort(key=lambda item: item[0], reverse=True)
+            return [stem for _, stem in stamped]
 
     def task_metadata(self, parent: str, run_id: str) -> dict[str, Any] | None:
         """The start record and the last finish record, ignoring page limits.
@@ -196,7 +220,9 @@ class SubAgentLogStore:
                         try:
                             record = json.loads(line)
                         except json.JSONDecodeError:
-                            break
+                            if not line.endswith("\n"):
+                                break
+                            continue
                         if not isinstance(record, dict):
                             continue
                         event = record.get("event")
@@ -243,4 +269,4 @@ class SubAgentLogStore:
             item["summary_truncated"] = True
         elif isinstance(finish.get("result"), str):
             item["result"] = finish["result"]
-        return item
+        return self._sanitize(item, self._current_secrets())

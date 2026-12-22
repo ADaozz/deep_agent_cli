@@ -88,7 +88,7 @@ def head_tail_excerpt(text: str, *, head_chars: int, tail_chars: int, marker: st
 
 def _is_skill_path(path: str) -> bool:
     root = SKILLS_ROOT.rstrip("/")
-    return path == root or path.startswith(root + "/") or "/skills/" in path
+    return path == root or path.startswith(root + "/")
 
 
 def _read_range_label(args: Mapping[str, Any]) -> str:
@@ -152,7 +152,11 @@ def mask_tool_observation(
                 "file was subsequently modified in this session. Call read again if you need the current contents.]"
             )
             return current.model_copy(update={"content": stub}), True, True, False, omitted_media
-        if supersede.is_read_superseded_by_reread(index, npath) and orig_len > 200:
+        raw_offset = args.get("offset")
+        raw_limit = args.get("limit")
+        offset = raw_offset if type(raw_offset) is int else None
+        limit = raw_limit if type(raw_limit) is int else None
+        if supersede.is_read_superseded_by_reread(index, npath, offset=offset, limit=limit) and orig_len > 200:
             stub = (
                 f"[Superseded read of '{display_path}'{range_label} ({orig_len} chars): "
                 "file was re-read later in this session.]"

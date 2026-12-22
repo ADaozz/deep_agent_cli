@@ -70,17 +70,48 @@ class SourceRepository:
         self,
         root: Path | str,
         protected: Iterable[Path | str] = (),
-        secrets: Iterable[Any] = (),
+        secrets: Iterable[Any] | Callable[[], Iterable[Any]] = (),
         *,
         max_read_lines: int = DEFAULT_READ_MAX_LINES,
         redact_fn: Callable[[str, tuple[Any, ...]], str] | None = None,
     ) -> None:
-        self.secrets = tuple(s for s in secrets if s)
-        self._secret_values = secret_values(self.secrets)
+        if callable(secrets):
+            self._secrets_provider: Callable[[], Iterable[Any]] | None = secrets
+            self._static_secrets: tuple[Any, ...] = ()
+            self._cached_raw: Any = None
+            self._cached_secrets: tuple[Any, ...] = ()
+            self._cached_secret_values: tuple[str, ...] = ()
+        else:
+            self._secrets_provider = None
+            self._static_secrets = tuple(s for s in secrets if s)
+            self._cached_raw = self._static_secrets
+            self._cached_secrets = self._static_secrets
+            self._cached_secret_values = secret_values(self._static_secrets)
         self.root = Path(root).resolve()
         self.protected = tuple(Path(path).resolve() for path in protected)
         self._max_read_lines = max_read_lines
         self._redact_fn = redact_fn or replace_known_secrets
+
+    def _active_secrets(self) -> tuple[tuple[Any, ...], tuple[str, ...]]:
+        if self._secrets_provider is None:
+            return self._static_secrets, self._cached_secret_values
+        raw = self._secrets_provider()
+        if isinstance(raw, tuple) and raw is self._cached_raw:
+            return self._cached_secrets, self._cached_secret_values
+        items = tuple(s for s in (raw or ()) if s)
+        if items != self._cached_secrets:
+            self._cached_secrets = items
+            self._cached_secret_values = secret_values(items)
+        self._cached_raw = raw if isinstance(raw, tuple) else None
+        return self._cached_secrets, self._cached_secret_values
+
+    @property
+    def secrets(self) -> tuple[Any, ...]:
+        return self._active_secrets()[0]
+
+    @property
+    def _secret_values(self) -> tuple[str, ...]:
+        return self._active_secrets()[1]
 
     @contextmanager
     def opened(self, path: str = "", *, directory: bool = False, budget: Any = None):
@@ -160,9 +191,10 @@ class SourceRepository:
             if len(data) > MAX_FILE or b"\0" in data:
                 raise ValueError("unsupported content")
             text = data.decode("utf-8")
-            if _PRIVATE_KEY_RE.search(text) or any("\n" in s and s in text for s in self._secret_values):
+            active_secrets, active_values = self._active_secrets()
+            if _PRIVATE_KEY_RE.search(text) or any("\n" in s and s in text for s in active_values):
                 raise ValueError("private key material")
-            lines = self._redact_fn(text, self.secrets).splitlines()
+            lines = self._redact_fn(text, active_secrets).splitlines()
             if budget:
                 budget.check()
             return lines

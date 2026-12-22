@@ -214,17 +214,18 @@ class SessionController:
 
     async def _wait_for_session(self, target_id: str) -> None:
         try:
-            snapshot = await self._run_blocking(
-                self.runner.complete_session_switch, target_id,
-                cancelled=lambda: self._wait_cancelled,
-            )
-        except (KeyError, RuntimeError) as exc:
+            try:
+                snapshot = await self._run_blocking(
+                    self.runner.complete_session_switch, target_id,
+                    cancelled=lambda: self._wait_cancelled,
+                )
+            except (KeyError, RuntimeError) as exc:
+                if not self.lifecycle().exiting:
+                    self.state.add_system(str(exc), error=True)
+                    self.set_status("Session switch failed")
+                return
+        finally:
             self._wait_target = None
-            if not self.lifecycle().exiting:
-                self.state.add_system(str(exc), error=True)
-                self.set_status("Session switch failed")
-            return
-        self._wait_target = None
         if self.lifecycle().exiting:
             return
         if snapshot is None:

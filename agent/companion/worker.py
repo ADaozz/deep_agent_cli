@@ -145,6 +145,8 @@ async def serve(reader, send, *, build_chat, config: CompanionConfig) -> None:
                         return reply["data"]
             except TimeoutError:
                 return format_inspect_response(diagnostic_error("tool_timeout", "Host did not return a tool reply in time."))
+            except ConnectionError:
+                raise
             except (OSError, ValueError):
                 return format_inspect_response(diagnostic_error("ipc_error", "Host query transport failed."))
 

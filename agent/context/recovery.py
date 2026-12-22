@@ -13,7 +13,7 @@ from agent.context.budget import estimate_messages_tokens
 from agent.context.contracts import ContextThresholds
 from agent.context.policies.observation_masking import limit_tool_media, shrink_all_tool_messages
 from agent.context.policies.tool_compaction import prune_historical_context
-from agent.context.projection import SummarizationEvent, cutoff_message_id, is_summary_message
+from agent.context.projection import SummarizationEvent, cutoff_message_id, is_summary_message, resolve_cutoff_index
 
 OVERFLOW_TERMINAL_MSG = (
     "Model input still exceeds the context window after deterministic pruning, "
@@ -89,7 +89,8 @@ class ContextOverflowRecovery:
             dropped_count = drop_end - 1
             reduced = [working[0], *working[drop_end:]]
             if current_event is not None:
-                new_cutoff = min(len(raw_messages), int(current_event.get("cutoff_index", 0)) + dropped_count)
+                base_cutoff = resolve_cutoff_index(raw_messages, current_event)  # type: ignore[arg-type]
+                new_cutoff = min(len(raw_messages), base_cutoff + dropped_count)
                 current_event["cutoff_index"] = new_cutoff
                 current_event["cutoff_message_id"] = cutoff_message_id(raw_messages, new_cutoff)
             return reduced

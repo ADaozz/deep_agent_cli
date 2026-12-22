@@ -31,7 +31,11 @@ def is_media_block(block: Any) -> bool:
     btype = block.get("type")
     if btype in _MEDIA_TYPES:
         return True
-    return any(key in block for key in ("image_url", "base64", "data")) and btype != "text"
+    if btype == "text":
+        return False
+    if "image_url" in block or "base64" in block:
+        return True
+    return "data" in block and (btype is None or "mime_type" in block or "media_type" in block)
 
 
 def extract_message_text(message: AnyMessage) -> str:
@@ -86,6 +90,12 @@ def estimate_message_tokens(message: AnyMessage) -> int:
             tokens += estimate_text_tokens(serialized) + 6
     if isinstance(message, ToolMessage) and message.name:
         tokens += 4
+    additional = getattr(message, "additional_kwargs", None)
+    if isinstance(additional, Mapping):
+        if isinstance(reasoning := additional.get("reasoning_content"), str) and reasoning:
+            tokens += estimate_text_tokens(reasoning)
+        if isinstance(attachments := additional.get("image_attachments"), list) and attachments:
+            tokens += MEDIA_BLOCK_TOKEN_ESTIMATE * len(attachments)
     return tokens
 
 
@@ -255,11 +265,9 @@ def estimate_request_budget(
         trailing_tokens = sum(estimate_message_tokens(m) for m in effective[anchor_idx + 1 :])
         pending_delta = anchor_out_tokens + trailing_tokens
         anchored_estimate = max(0, last_input + pending_delta - max(0, reclaimed_tokens))
-        estimated_input = (
-            max(1, min(anchored_estimate, direct_estimate))
-            if reclaimed_tokens > 0 and direct_estimate > 0
-            else max(anchored_estimate, direct_estimate)
-        )
+        # Direct estimate reflects the already-pruned message view, so never let
+        # double-subtracted reclaimed_tokens collapse the budget below it.
+        estimated_input = max(anchored_estimate, direct_estimate)
         usage_valid = True
     else:
         pending_delta = direct_estimate

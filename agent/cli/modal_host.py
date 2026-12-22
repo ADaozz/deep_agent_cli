@@ -156,6 +156,11 @@ class ModalHost:
         entry = _ModalEntry(controller, on_finish, on_dismiss, on_resume, validator, extract, saved, restore_draft)
         if not push and self._stack:
             replaced = self._stack.pop()
+            if replaced.on_dismiss is not None:
+                replaced.on_dismiss(replaced.controller)
+            elif replaced.controller.source == "runtime_auth" and callable(cb := replaced.controller.auth_callback):
+                replaced.controller.auth_callback = None
+                cb(None)
             self._wipe_entry_secrets(replaced.controller)
             if replaced.saved_draft is not None and entry.saved_draft is None:
                 entry.saved_draft = replaced.saved_draft
@@ -263,6 +268,23 @@ class ModalHost:
     async def secret(self, title: str, fields: Sequence[Mapping[str, Any]], **kwargs: Any) -> ModalResult[dict[str, SecretSubmission]]:
         return await self._await_modal(self.show_secret, title, fields, **kwargs)
 
+    def promote_deferred(self) -> bool:
+        if len(self._stack) < 2:
+            return False
+        deferred_entry = self._stack.pop(-2)
+        replaced = self._stack.pop()
+        if replaced.on_dismiss is not None:
+            replaced.on_dismiss(replaced.controller)
+        elif replaced.controller.source == "runtime_auth" and callable(cb := replaced.controller.auth_callback):
+            replaced.controller.auth_callback = None
+            cb(None)
+        self._wipe_entry_secrets(replaced.controller)
+        if replaced.saved_draft is not None and deferred_entry.saved_draft is None:
+            deferred_entry.saved_draft = replaced.saved_draft
+        self._stack.append(deferred_entry)
+        self._invalidate()
+        return True
+
     def finish(self, *, cancelled: bool = False) -> bool:
         if not self._stack:
             return True
@@ -273,15 +295,18 @@ class ModalHost:
             return False
         self._stack.pop()
         below = self._stack[-1] if self._stack else None
-        if entry.restore_draft and entry.saved_draft is not None:
-            self._restore_editor_draft(entry.saved_draft)
         value = None if cancelled else (entry.extract(entry.controller) if entry.extract is not None else dict(entry.controller.values))
         result = ModalResult("cancelled" if cancelled else "submitted", value=value)
-        if entry.on_finish is not None and entry.on_finish(entry.controller, result) is False:
-            self._stack.append(entry)
-            self._invalidate()
-            return False
-        self._wipe_entry_secrets(entry.controller)
+        try:
+            if entry.on_finish is not None and entry.on_finish(entry.controller, result) is False:
+                self._stack.append(entry)
+                self._invalidate()
+                return False
+            if entry.restore_draft and entry.saved_draft is not None:
+                self._restore_editor_draft(entry.saved_draft)
+        finally:
+            if not self._stack or self._stack[-1] is not entry:
+                self._wipe_entry_secrets(entry.controller)
         if below is not None and self._stack and self._stack[-1] is below and below.on_resume is not None:
             below.on_resume()
         self._invalidate()

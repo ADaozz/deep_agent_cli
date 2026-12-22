@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Callable, Awaitable
 from pathlib import Path
+import shutil
 from typing import Any
 
 from agent.sessions.attachments import image_attachment_from_path
@@ -174,3 +175,5 @@ class AttachmentsController:
             finally:
                 if temp is not None:
                     temp.unlink(missing_ok=True)
+                    if temp.parent.name.startswith("deep-agent-clipboard-"):
+                        shutil.rmtree(temp.parent, ignore_errors=True)

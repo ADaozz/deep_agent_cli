@@ -79,25 +79,34 @@ class SessionRuntime:
         return self._lease is not None and self._lease.thread_id == thread_id
 
     def acquire_initial(
-        self, thread_id: str | None, *, model_id: str, permission_mode: str,
+        self, thread_id: str | None, *, model_id: str, permission_mode: str, reasoning_effort: str = "default",
     ) -> str:
-        """Resolve or create the first thread, then take its lease."""
+        """Resolve or create the first thread, taking its lease before catalog creation."""
         if self._store is not None and thread_id is None and self._persist_on_first_message:
-            return self.create_new(model_id=model_id, permission_mode=permission_mode).id
+            return self.create_new(
+                model_id=model_id, permission_mode=permission_mode, reasoning_effort=reasoning_effort,
+            ).id
         if self._store is None:
             target = thread_id or f"cli-{uuid4()}"
-        elif thread_id is None:
-            info = self._store.create_session(model_id=model_id, permission_mode=permission_mode)
-            target = info.id
+            lease = self.try_acquire(target)
+            if lease is None:
+                raise SessionLockBusyError(f"Session {target} is already open in another window")
         else:
-            if self._store.get(thread_id) is None:
-                self._store.create_session(
-                    session_id=thread_id, model_id=model_id, permission_mode=permission_mode,
-                )
-            target = thread_id
-        lease = self.try_acquire(target)
-        if lease is None:
-            raise SessionLockBusyError(f"Session {target} is already open in another window")
+            target = thread_id or str(uuid4())
+            lease = self.try_acquire(target)
+            if lease is None:
+                raise SessionLockBusyError(f"Session {target} is already open in another window")
+            try:
+                if thread_id is None or self._store.get(target) is None:
+                    self._store.create_session(
+                        session_id=target,
+                        model_id=model_id,
+                        permission_mode=permission_mode,
+                        reasoning_effort=reasoning_effort,
+                    )
+            except Exception:
+                lease.release()
+                raise
         self._thread_id = target
         self._lease = lease
         return target

@@ -100,7 +100,8 @@ class EditBatchCoordinator:
                     invalid = True
                     break
                 if self._is_eligible is not None and not self._is_eligible(ai_message, call):
-                    continue
+                    invalid = True
+                    break
                 if (op := parse_edit_op(call.get("args"))) is None:
                     invalid = True
                     break
@@ -357,7 +358,11 @@ class WorkspaceFilesystemMiddleware(FilesystemMiddleware):
         return message
 
     async def aexecute_merged_edit(self, call_id: str, plan: MergedEditPlan) -> ToolMessage:
-        if _resolve_state_backend_leaf(self.backend, plan.file_path) is not None:
+        try:
+            validated_path = validate_path(plan.file_path)
+        except ValueError:
+            return self.execute_merged_edit(call_id, plan)
+        if _resolve_state_backend_leaf(self.backend, validated_path) is not None:
             return self.execute_merged_edit(call_id, plan)
         return await asyncio.to_thread(self.execute_merged_edit, call_id, plan)
 

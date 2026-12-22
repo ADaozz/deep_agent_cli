@@ -27,6 +27,7 @@ with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message=r"`langchain\.mcp` is in beta\..*", category=LangChainBetaWarning)
     from langchain.mcp import MCPAdapter
 
+from agent.core.io_atomic import open_private_dir
 from agent.mcp.bridge import MCPCallCancelled, MCPCallTimeout, SyncAsyncBridge
 from agent.mcp.config import MCPAuthError, MCPServerConfig
 from agent.mcp.contracts import MANAGEMENT_TOOLS, external_tool_name
@@ -36,6 +37,7 @@ from agent.secrets.store import SecretAccessError, load_or_create_fernet
 from agent.tools.catalog import NATIVE_TOOL_NAMES
 
 _BROWSER_RETRY_INTERVAL = 60
+_MAX_GENERIC_RESOURCE_B64 = 1024 * 1024
 _TOOL_NAME = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 _RESERVED = MANAGEMENT_TOOLS | NATIVE_TOOL_NAMES
 
@@ -76,7 +78,8 @@ def oauth_token_storage(directory: Path, *, server_name: str | None = None) -> A
 
     fernet = load_or_create_fernet(directory)
     tokens = _tokens_dir(directory, server_name)
-    tokens.mkdir(parents=True, mode=0o700, exist_ok=True)
+    dir_fd = open_private_dir(tokens, mode=0o700, create=True)
+    os.close(dir_fd)
     return FernetEncryptionWrapper(
         FileTreeStore(
             data_directory=tokens,
@@ -88,6 +91,9 @@ def oauth_token_storage(directory: Path, *, server_name: str | None = None) -> A
 
 
 def clear_oauth_tokens(directory: Path, *, server_name: str) -> None:
+    parent = _tokens_dir(directory)
+    if parent.is_symlink():
+        return
     target = _tokens_dir(directory, server_name)
     if target.exists() and not target.is_symlink():
         shutil.rmtree(target, ignore_errors=True)
@@ -106,6 +112,8 @@ def _generic_resource(block: Any) -> Any:
     if not isinstance(mime, str) or mime.split(";", 1)[0].strip().lower() != "application/octet-stream" or not isinstance(encoded, str):
         return block
     header = f"Embedded MCP resource ({mime})"
+    if len(encoded) > _MAX_GENERIC_RESOURCE_B64:
+        return {"type": "text", "text": f"{header}\nResource omitted: Base64 payload exceeds {_MAX_GENERIC_RESOURCE_B64} characters.", **({"id": block["id"]} if "id" in block else {})}
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error):
@@ -316,7 +324,7 @@ def _bridge_tool(
             return _redact_value(preserve_generic_resources(await bridge.acall(invoke_remote(**kwargs), timeout=timeout, cancel_event=_cancel_event())), secrets)
 
     def _handle(error: ToolException) -> Any:
-        if error.__class__ is ToolException:
+        if error.__class__ is ToolException or orig_handler is True:
             return redact(str(error), secrets)[:400]
         if not callable(orig_handler):
             raise error
@@ -366,20 +374,28 @@ class _IdentifiedMCPTool(StructuredTool):
         return _stamp_tool_message(await super().arun(*args, **kwargs), server_name=self.mcp_server_name, tool_name=self.mcp_remote_name)
 
 
-def _redact_value(value: Any, secrets: list[SecretRef]) -> Any:
+def _redact_value(value: Any, secrets: list[SecretRef], _seen: set[int] | None = None) -> Any:
     if not secrets:
         return value
     if isinstance(value, str):
         return redact(value, secrets)
-    if isinstance(value, list):
-        return [_redact_value(i, secrets) for i in value]
-    if isinstance(value, tuple):
-        return tuple(_redact_value(i, secrets) for i in value)
-    if isinstance(value, dict):
-        return {k: _redact_value(v, secrets) for k, v in value.items()}
-    if hasattr(value, "model_dump") and hasattr(value, "model_copy"):
-        return value.model_copy(update={k: _redact_value(getattr(value, k), secrets) for k in type(value).model_fields})
-    return value
+    if not isinstance(value, (list, tuple, dict)) and not (hasattr(value, "model_dump") and hasattr(value, "model_copy")):
+        return value
+    seen = set() if _seen is None else _seen
+    obj_id = id(value)
+    if obj_id in seen:
+        return value
+    seen.add(obj_id)
+    try:
+        if isinstance(value, list):
+            return [_redact_value(i, secrets, seen) for i in value]
+        if isinstance(value, tuple):
+            return tuple(_redact_value(i, secrets, seen) for i in value)
+        if isinstance(value, dict):
+            return {(redact(k, secrets) if isinstance(k, str) else k): _redact_value(v, secrets, seen) for k, v in value.items()}
+        return value.model_copy(update={k: _redact_value(getattr(value, k), secrets, seen) for k in type(value).model_fields})
+    finally:
+        seen.discard(obj_id)
 
 
 async def close_client(client: Any) -> None:

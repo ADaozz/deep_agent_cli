@@ -9,6 +9,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import stat
 import threading
 from typing import Literal
 
@@ -486,7 +487,7 @@ class SecretStore:
                 meta_by_name: dict[str, SecretMetadata] = {}
                 pending_retires: list[tuple[str, str]] = []
                 try:
-                    for rec, _encrypted, old in planned_pers:
+                    for rec, encrypted, old in planned_pers:
                         self._write_persistent_locked(rec, fernet)
                         w_pers.append(rec.name)
                         if old is not None and old.value != rec.value:
@@ -650,25 +651,34 @@ class SecretStore:
             if storage in (None, "persistent") and self.entries_dir.is_dir():
                 with self._file_lock():
                     path, cached = self._entry_path(v), self._persistent_cache.pop(v, None)
-                    if path.exists():
-                        retired_val = ""
+                    dir_fd = open_private_dir(self.entries_dir, mode=0o700, create=False)
+                    try:
                         try:
-                            if (old := self._read_persistent_locked(v)) is not None:
-                                retired_val = old.value
-                        except OSError:
-                            retired_val = cached[1].value if cached is not None else ""
-                        if retired_val:
-                            self._retire_locked(v, retired_val)
-                        path.unlink(missing_ok=True)
-                        dir_fd = open_private_dir(self.entries_dir, mode=0o700, create=False)
-                        try:
-                            fsync_dir_fd(dir_fd)
-                        finally:
-                            os.close(dir_fd)
-                        self._record_entries_mtime_locked()
-                        removed = True
-                    elif cached is not None:
-                        self._retire_locked(v, cached[1].value)
+                            st = os.lstat(path.name, dir_fd=dir_fd)
+                        except FileNotFoundError:
+                            if cached is not None:
+                                self._retire_locked(v, cached[1].value)
+                        else:
+                            if stat.S_ISLNK(st.st_mode):
+                                os.unlink(path.name, dir_fd=dir_fd)
+                                fsync_dir_fd(dir_fd)
+                                self._record_entries_mtime_locked()
+                                removed = True
+                            else:
+                                retired_val = ""
+                                try:
+                                    if (old := self._read_persistent_locked(v)) is not None:
+                                        retired_val = old.value
+                                except OSError:
+                                    retired_val = cached[1].value if cached is not None else ""
+                                if retired_val:
+                                    self._retire_locked(v, retired_val)
+                                os.unlink(path.name, dir_fd=dir_fd)
+                                fsync_dir_fd(dir_fd)
+                                self._record_entries_mtime_locked()
+                                removed = True
+                    finally:
+                        os.close(dir_fd)
         return removed
 
     def list_secrets(self, *, session_id: str | None = None) -> list[SecretMetadata]:

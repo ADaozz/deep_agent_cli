@@ -406,3 +406,167 @@ def test_transcript_content_tolerates_rows_removed_by_lazy_layout() -> None:
     assert document.line_count == 1
     assert content.get_line(8) == []
     assert control.create_content(80, 10).line_count == 1
+
+
+def _screen_rows(app: CliApplication) -> list[str]:
+    screen = app.application.renderer._last_screen
+    assert screen is not None
+    size = app.application.output.get_size()
+    return [
+        "".join(screen.data_buffer[y][x].char for x in range(size.columns)).rstrip()
+        for y in range(size.rows)
+    ]
+
+
+def test_running_tool_spinner_ticks_preserve_height_and_do_not_bounce_status_or_anchor(monkeypatch) -> None:
+    """Spinner ticks and output deltas on running tools must not reset height or bounce above-input chrome."""
+    import agent.cli.rendering as rendering
+
+    tick = [0]
+    monkeypatch.setattr(rendering, "_spinner_tick", lambda: tick[0])
+
+    async def driver() -> None:
+        runner = AgentRunner(
+            model=scripted_model([AIMessage(content="unused")]),
+            backend=StateBackend(),
+            thread_id="running-tool-stability",
+        )
+        try:
+            with create_pipe_input() as pipe:
+                output = DummyOutput()
+                output.get_size = lambda: Size(rows=30, columns=100)  # type: ignore[method-assign]
+                app = CliApplication(runner, input=pipe, output=output)
+                app.state.running = True
+                app.state.status = "Working…  Esc to cancel"
+                for idx in range(15):
+                    app.state.blocks.append(MessageBlock(kind="user", content=f"Prompt {idx}"))
+                    app.state.blocks.append(MessageBlock(kind="assistant", content=f"Answer {idx}"))
+                running_tool = ToolBlock(
+                    "t-exec", "execute", {"command": "sleep 10"},
+                    output="l1\nl2\nl3\nl4\nl5",
+                    artifact={"running": True, "execution_id": "ex1"},
+                    status="running",
+                )
+                app.state.blocks.append(running_tool)
+
+                _paint(app)
+                app.transcript.scroll_transcript(-1)
+                _paint(app)
+                pinned_anchor = app.transcript.transcript_anchor
+                pinned_lines = app.transcript.transcript_line_count
+                assert pinned_anchor is not None
+
+                # Alternate spinner ticks and same-tick redraws (e.g. avatar/clock/typing):
+                # status bar and "Back to bottom" bar above the input box must never jump.
+                for step in range(8):
+                    tick[0] = step // 2
+                    _paint(app)
+                    rows = _screen_rows(app)
+                    assert app.transcript.transcript_anchor == pinned_anchor
+                    assert app.transcript.transcript_line_count == pinned_lines
+                    assert "Working…" in rows[23]
+                    assert "Back to bottom" in rows[24]
+
+                # Streaming more output lines while tail_lines is already saturated must not
+                # drop estimated document height during preferred_height either.
+                running_tool.output += "\nl6"
+                running_tool.revision += 1
+                doc = app._transcript_document()
+                assert doc.line_count == pinned_lines
+                _paint(app)
+                assert app.transcript.transcript_line_count == pinned_lines
+                assert "Back to bottom" in _screen_rows(app)[24]
+
+                # Collapsing the card changes height_fingerprint and shrinks cleanly.
+                assert app.state.toggle_card("card:t-exec")
+                collapsed_doc = app._transcript_document()
+                assert collapsed_doc.line_count < pinned_lines
+
+                # Running tool positioned above the viewport within overscan must not drift anchor.
+                assert app.state.toggle_card("card:t-exec")
+                for idx in range(15, 25):
+                    app.state.blocks.append(MessageBlock(kind="user", content=f"Prompt {idx}"))
+                    app.state.blocks.append(MessageBlock(kind="assistant", content=f"Answer {idx}"))
+                _paint(app)
+                full_doc = app._transcript_document()
+                full_doc.materialize_all()
+                assert full_doc._virtual is not None
+                tool_unit_idx = next(
+                    i for i in range(full_doc._virtual.unit_count)
+                    if full_doc._virtual.unit_at_index(i).owner is running_tool
+                )
+                tool_end = full_doc._virtual.unit_start(tool_unit_idx) + full_doc._virtual.unit_height(tool_unit_idx)
+                app.transcript.scroll_transcript_to(tool_end + 3)
+                _paint(app)
+                overscan_anchor = app.transcript.transcript_anchor
+                for next_tick in range(1, 7):
+                    tick[0] = next_tick
+                    _paint(app)
+                    assert app.transcript.transcript_anchor == overscan_anchor
+        finally:
+            runner.close()
+
+    asyncio.run(driver())
+
+
+def test_mid_frame_spinner_tick_does_not_truncate_or_shift_running_tool(monkeypatch) -> None:
+    """Crossing a 0.1s tick boundary mid-render must not unmaterialize or clip running tool rows."""
+    import agent.cli.rendering as rendering
+
+    calls = [0]
+
+    def advancing_tick() -> int:
+        calls[0] += 1
+        return calls[0] % 10
+
+    monkeypatch.setattr(rendering, "_spinner_tick", advancing_tick)
+
+    async def driver() -> None:
+        runner = AgentRunner(
+            model=scripted_model([AIMessage(content="unused")]),
+            backend=StateBackend(),
+            thread_id="mid-frame-tick",
+        )
+        try:
+            with create_pipe_input() as pipe:
+                output = DummyOutput()
+                output.get_size = lambda: Size(rows=30, columns=100)  # type: ignore[method-assign]
+                app = CliApplication(runner, input=pipe, output=output)
+                app.state.running = True
+                app.state.status = "Working…  Esc to cancel"
+                for idx in range(12):
+                    app.state.blocks.append(MessageBlock(kind="user", content=f"Prompt {idx}"))
+                    app.state.blocks.append(MessageBlock(kind="assistant", content=f"Answer {idx}"))
+                app.state.blocks.append(ToolBlock(
+                    "t-exec", "execute", {"command": "sleep 10"},
+                    output="line1\nline2\nline3\nline4\nline5",
+                    artifact={"running": True, "execution_id": "ex1"},
+                    status="running",
+                ))
+
+                from prompt_toolkit.application.current import set_app
+
+                # 1. Even without before_render (e.g. direct paint), _TurnTranscriptWindow's
+                #    use_document() prevents mid-frame create_content ticks from clipping rows.
+                for _ in range(3):
+                    _paint(app)
+                    rows = _screen_rows(app)
+                    assert rows[23].strip() == "line5", rows[18:26]
+
+                # 2. Full Application._redraw lifecycle pins one spinner tick per frame so
+                #    transcript and status bar spinners stay synchronized without mid-frame drift.
+                for _ in range(5):
+                    app.application.render_counter += 1
+                    app.application.before_render.fire()
+                    with set_app(app.application):
+                        app.application.renderer.render(app.application, app.application.layout)
+                    app.application.after_render.fire()
+                    rows = _screen_rows(app)
+                    assert rows[23].strip() == "line5", rows[18:26]
+                    tool_spinner = rows[18][0]
+                    status_spinner = rows[24].lstrip()[0]
+                    assert tool_spinner == status_spinner
+        finally:
+            runner.close()
+
+    asyncio.run(driver())

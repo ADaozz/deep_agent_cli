@@ -258,10 +258,12 @@ class RunController:
         with self._lock:
             if (scope := self._active) is None or scope.cancel_event.is_set():
                 return False
+            stream.on_closed = lambda closed=stream: self._notify_model_stream_closed(closed)
+            if getattr(stream, "closed", False):
+                return True
             scope.model_streams.add(stream)
             self._stream_scopes[stream] = scope
-        stream.on_closed = lambda closed=stream: self._notify_model_stream_closed(closed)
-        return True
+            return True
 
     def unregister_model_stream(self, stream: Any) -> None:
         with self._lock:
@@ -327,10 +329,11 @@ class RunController:
         with self._lock:
             scope = self._current_scope()
             event = scope.cancel_event if scope is not None else threading.Event()
-        ctx = ToolCancelContext(tool_name=tool_name, tool_call_id=tool_call_id, cancel_event=event)
-        if self.cancel_requested:
+            ctx = ToolCancelContext(tool_name=tool_name, tool_call_id=tool_call_id, cancel_event=event)
+            cancelled = scope is not None and scope.cancel_event.is_set()
+            self._active_tools[ctx.tool_call_id or ctx.token] = ctx
+        if cancelled:
             ctx.request_cancel()
-        self.register_tool(ctx)
         set_cancel_context(ctx)
         return ctx
 

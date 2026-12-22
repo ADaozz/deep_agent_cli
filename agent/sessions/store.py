@@ -15,6 +15,7 @@ from uuid import uuid4
 from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from langgraph.checkpoint.sqlite import SqliteSaver
 
+from agent.core.io_atomic import open_private_dir
 from agent.sessions.attachments import AttachmentStore
 from agent.sessions.contracts import SessionInfo, SessionStatus, StopReason
 from agent.sessions.images import AttachmentCleanupResult, ImageAttachmentRef, find_attachment_storage_keys
@@ -68,33 +69,35 @@ class SessionStore:
         self.path = path
         if self.path.is_symlink():
             raise OSError(errno.ELOOP, f"Refusing symlinked session database: {self.path}")
-        self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        try:
-            os.chmod(self.path.parent, 0o700)
-        except OSError:
-            pass
+        dir_fd = open_private_dir(self.path.parent, mode=0o700, create=True)
+        os.close(dir_fd)
         self._conn = sqlite3.connect(str(self.path), check_same_thread=False)
-        for pragma in ("PRAGMA busy_timeout=5000;", "PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;"):
-            self._conn.execute(pragma)
         try:
+            for pragma in ("PRAGMA busy_timeout=5000;", "PRAGMA journal_mode=WAL;", "PRAGMA synchronous=NORMAL;"):
+                self._conn.execute(pragma)
             self._initialize_catalog()
+            self._tighten_db_permissions()
+            self.checkpointer = SqliteSaver(self._conn, serde=_strict_serde())
+            self.session_locks = SessionLockManager(self.path)
+            self.attachment_store = AttachmentStore.beside_database(self.path)
         except Exception:
             self._conn.close()
             raise
-        if self.path.exists():
-            try:
-                os.chmod(self.path, 0o600)
-            except OSError:
-                pass
-        self.checkpointer = SqliteSaver(self._conn, serde=_strict_serde())
-        self.session_locks = SessionLockManager(self.path)
-        self.attachment_store = AttachmentStore.beside_database(self.path)
         try:
             self.startup_cleanup: AttachmentCleanupResult | None = self.cleanup_attachments()
         except Exception:  # noqa: BLE001
             self.startup_cleanup = None
         self.attachment_store.acquire_runtime_lease()
         self._closed = False
+
+    def _tighten_db_permissions(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            target = Path(f"{self.path}{suffix}")
+            try:
+                if target.exists() and not target.is_symlink():
+                    os.chmod(target, 0o600)
+            except OSError:
+                pass
 
     @classmethod
     def for_workspace(cls, workspace: Path, *, override: str | Path | None = None) -> SessionStore:
@@ -119,7 +122,8 @@ class SessionStore:
         self._closed = True
         self.session_locks.close()
         self.attachment_store.close()
-        self._conn.close()
+        with self.checkpointer.lock:
+            self._conn.close()
 
     def _initialize_catalog(self) -> None:
         expected = {

@@ -26,58 +26,21 @@ def message_text(message: Any) -> str:
         return content
     if isinstance(content, list):
         return "".join(
-            str(b.get("text", "")) if isinstance(b, dict) and b.get("type") == "text" else (b if isinstance(b, str) else "")
+            str(b.get("text") or "") if isinstance(b, dict) and b.get("type") in {"text", "output_text"} else (b if isinstance(b, str) else "")
             for b in content
         )
     text = getattr(message, "text", None)
     return text if isinstance(text, str) else ""
 
 
-def _without_partial_tag(text: str) -> str:
-    if (marker := text.rfind("<")) >= 0:
-        tail = text[marker:].lower()
-        if _THINK_OPEN.startswith(tail) or _THINK_CLOSE.startswith(tail):
-            return text[:marker]
-    return text
-
-
-def _find_outside_code(lower: str, needle: str, start: int) -> int:
-    n, i, in_fence, in_inline = len(lower), start, False, False
-    while i < n:
-        if lower.startswith("```", i):
-            in_fence, i = not in_fence, i + 3
-        elif not in_fence and lower[i] == "`":
-            in_inline, i = not in_inline, i + 1
-        elif not in_fence and not in_inline and lower.startswith(needle, i):
-            return i
-        else:
-            i += 1
-    return -1
-
-
 def _split_think(text: str, *, streaming: bool = False) -> tuple[str, str]:
     if not text or "<" not in text:
         return text, ""
-    lower = text.lower()
-    if _THINK_OPEN not in lower and _THINK_CLOSE not in lower:
-        return (_without_partial_tag(text) if streaming else text), ""
-    visible, reasoning, cursor = [], [], 0
-    first_open, first_close = _find_outside_code(lower, _THINK_OPEN, 0), _find_outside_code(lower, _THINK_CLOSE, 0)
-    if first_close >= 0 and (first_open < 0 or first_close < first_open):
-        reasoning.append(text[:first_close])
-        cursor = first_close + len(_THINK_CLOSE)
-    while (start := _find_outside_code(lower, _THINK_OPEN, cursor)) >= 0:
-        visible.append(text[cursor:start])
-        end = _find_outside_code(lower, _THINK_CLOSE, start + len(_THINK_OPEN))
-        if end < 0:
-            rem = text[start + len(_THINK_OPEN) :]
-            reasoning.append(_without_partial_tag(rem) if streaming else rem)
-            return "".join(visible), "".join(reasoning)
-        reasoning.append(text[start + len(_THINK_OPEN) : end])
-        cursor = end + len(_THINK_CLOSE)
-    tail = text[cursor:]
-    visible.append(_without_partial_tag(tail) if streaming else tail)
-    return "".join(visible), "".join(reasoning)
+    splitter = _IncrementalThinkSplitter()
+    splitter.feed(text)
+    if not streaming:
+        splitter.flush()
+    return splitter.visible_text(), splitter.reasoning_text()
 
 
 def _reasoning_block_parts(content: Any) -> list[str]:
@@ -121,7 +84,7 @@ def final_answer(messages: Any) -> str:
 
     for message in reversed(list(messages or [])):
         if isinstance(message, AIMessage) and not message.tool_calls:
-            return visible_text(message) or message_text(message)
+            return visible_text(message)
     return ""
 
 
@@ -149,13 +112,13 @@ def requested_tool_names(message: BaseMessage | None) -> list[str]:
 class _IncrementalThinkSplitter:
     """O(len(delta)) streaming splitter for `<think>...</think>` avoiding O(N^2) rescans."""
 
-    __slots__ = ("_in_think", "_in_fence", "_in_inline", "_pending", "_vis", "_rea", "_vis_len", "_rea_len")
+    __slots__ = ("_in_think", "_seen_close", "_in_fence", "_in_inline", "_pending", "_vis", "_rea", "_vis_len", "_rea_len")
 
     def __init__(self) -> None:
         self.reset()
 
     def reset(self) -> None:
-        self._in_think = self._in_fence = self._in_inline = False
+        self._in_think = self._seen_close = self._in_fence = self._in_inline = False
         self._pending = ""
         self._vis: list[str] = []
         self._rea: list[str] = []
@@ -202,15 +165,17 @@ class _IncrementalThinkSplitter:
                 if not self._in_think:
                     if rem.startswith(_THINK_OPEN):
                         flush_slice(i)
-                        self._in_think, i = True, i + len(_THINK_OPEN)
-                        out_start = i
+                        self._in_think, self._in_fence, self._in_inline = True, False, False
+                        i = out_start = i + len(_THINK_OPEN)
                         continue
-                    if rem.startswith(_THINK_CLOSE) and self._rea_len == 0 and self._vis_len > 0:
+                    if rem.startswith(_THINK_CLOSE) and self._rea_len == 0 and not self._seen_close:
                         flush_slice(i)
                         self._rea.extend(self._vis)
                         self._rea_len += self._vis_len
                         self._vis.clear()
                         self._vis_len = 0
+                        self._seen_close = True
+                        self._in_fence = self._in_inline = False
                         i = out_start = i + len(_THINK_CLOSE)
                         continue
                     if len(rem) < len(_THINK_CLOSE) and (_THINK_OPEN.startswith(rem) or _THINK_CLOSE.startswith(rem)):
@@ -220,8 +185,9 @@ class _IncrementalThinkSplitter:
                 else:
                     if rem.startswith(_THINK_CLOSE):
                         flush_slice(i)
-                        self._in_think, i = False, i + len(_THINK_CLOSE)
-                        out_start = i
+                        self._in_think, self._seen_close = False, True
+                        self._in_fence = self._in_inline = False
+                        i = out_start = i + len(_THINK_CLOSE)
                         continue
                     if len(rem) < len(_THINK_CLOSE) and _THINK_CLOSE.startswith(rem):
                         flush_slice(i)
@@ -320,16 +286,21 @@ class StreamDeltaCallback(BaseCallbackHandler):
             self._on_assistant(text)
 
     def _accumulate_explicit_reasoning(self, message: AIMessageChunk) -> bool:
+        ak, rm, content = message.additional_kwargs, message.response_metadata, message.content
+        if not ak and not rm and isinstance(content, str):
+            return False
         changed = False
-        for src, keys, prefix in (
-            (message.additional_kwargs or {}, _EXTRA_REASONING_KEYS, ""),
-            (message.response_metadata or {}, _META_REASONING_KEYS, "meta:"),
-        ):
-            for key in keys:
-                if isinstance(val := src.get(key), str) and val:
-                    self._explicit_reasoning_by_key.setdefault(f"{prefix}{key}", []).append(val)
+        if ak:
+            for key in _EXTRA_REASONING_KEYS:
+                if isinstance(val := ak.get(key), str) and val:
+                    self._explicit_reasoning_by_key.setdefault(key, []).append(val)
                     changed = True
-        if (parts := _reasoning_block_parts(message.content)):
+        if rm:
+            for key in _META_REASONING_KEYS:
+                if isinstance(val := rm.get(key), str) and val:
+                    self._explicit_reasoning_by_key.setdefault(f"meta:{key}", []).append(val)
+                    changed = True
+        if isinstance(content, list) and (parts := _reasoning_block_parts(content)):
             self._explicit_reasoning_blocks.extend(parts)
             changed = True
         return changed
@@ -337,8 +308,8 @@ class StreamDeltaCallback(BaseCallbackHandler):
     def _current_explicit_reasoning(self) -> str:
         for key in (*_EXTRA_REASONING_KEYS, *(f"meta:{k}" for k in _META_REASONING_KEYS)):
             if (parts := self._explicit_reasoning_by_key.get(key)):
-                return "".join(parts)
-        return "".join(self._explicit_reasoning_blocks) if self._explicit_reasoning_blocks else ""
+                return _IncrementalThinkSplitter._join_collapse(parts)
+        return _IncrementalThinkSplitter._join_collapse(self._explicit_reasoning_blocks) if self._explicit_reasoning_blocks else ""
 
     def _merge_usage(self, usage: dict[str, Any]) -> dict[str, int]:
         if isinstance(usage, dict) and usage:
@@ -363,19 +334,20 @@ class StreamDeltaCallback(BaseCallbackHandler):
             self._on_start()
 
     def on_llm_new_token(self, token: str, *, chunk: Any = None, **kwargs: Any) -> None:
-        if kwargs.get("run_id") in self._summary_runs:
+        if self._summary_runs and kwargs.get("run_id") in self._summary_runs:
             return
         message, explicit_changed = _chunk_message(chunk), False
         if isinstance(message, AIMessageChunk):
-            if isinstance(message.usage_metadata, dict):
+            if message.usage_metadata is not None and isinstance(message.usage_metadata, dict):
                 merged = self._merge_usage(message.usage_metadata)
                 if self._on_usage:
                     self._on_usage(merged)
-            for item in message.tool_call_chunks or ():
-                if isinstance(item, dict) and item.get("name"):
-                    self._tool_call_names.append({"name": item["name"], "args": {}})
+            if message.tool_call_chunks:
+                for item in message.tool_call_chunks:
+                    if isinstance(item, dict) and item.get("name"):
+                        self._tool_call_names.append({"name": item["name"], "args": {}})
             explicit_changed = self._accumulate_explicit_reasoning(message)
-            text_delta = message_text(message)
+            text_delta = message.content if isinstance(message.content, str) else message_text(message)
         else:
             text_delta = token
         vis_changed, think_changed = self._splitter.feed(text_delta)
@@ -390,7 +362,10 @@ class StreamDeltaCallback(BaseCallbackHandler):
                     if (st := _STREAM_STATUS.get()) is not None and st.reasoning_kind is not None:
                         kind = {st.reasoning_kind: True}
                 has_summary = any(isinstance(b, dict) and b.get("summary") for b in (message.content if isinstance(message.content, list) else []))
-                uses_summary = bool(self._explicit_reasoning_by_key.get("reasoning_summary")) and not any(self._explicit_reasoning_by_key.get(k) for k in _META_REASONING_KEYS)
+                uses_summary = bool(self._explicit_reasoning_by_key.get("reasoning_summary")) and not any(
+                    self._explicit_reasoning_by_key.get(k) or self._explicit_reasoning_by_key.get(f"meta:{k}")
+                    for k in _META_REASONING_KEYS
+                )
                 if uses_summary or kind.get("summary") or (has_summary and not kind.get("full")):
                     self._timing.summarized_reasoning = True
             self._timing.mark(monotonic(), reasoning=bool(reasoning) and reasoning != self._reasoning, answer=(bool(visible) and visible != self._assistant) or bool(tool_out))
@@ -424,7 +399,9 @@ class StreamDeltaCallback(BaseCallbackHandler):
         if args and (gens := getattr(args[0], "generations", [])) and gens[0]:
             if isinstance(gen_msg := getattr(gens[0][0], "message", None), BaseMessage):
                 final = gen_msg
-        usage = self._latest_usage if isinstance(self._latest_usage, dict) else (getattr(final, "usage_metadata", None) if final is not None else None)
+        if final is not None and isinstance(final.usage_metadata, dict):
+            self._merge_usage(final.usage_metadata)
+        usage = self._latest_usage if isinstance(self._latest_usage, dict) else None
         if self._on_metrics and self._timing is not None:
             metrics = self._timing.snapshot(usage)
             metrics["tool_calls"] = requested_tool_names(final) if final is not None else [it["name"] for it in self._tool_call_names if it.get("name")]
@@ -437,6 +414,7 @@ class StreamDeltaCallback(BaseCallbackHandler):
     def on_llm_error(self, *args: Any, **kwargs: Any) -> None:
         if not self._finish_summary(kwargs.get("run_id")):
             self._timing = None
+            self._reset_buffers()
 
     def _finish_summary(self, run_id: Any) -> bool:
         if run_id not in self._summary_runs:

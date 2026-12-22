@@ -82,8 +82,14 @@ def _open_menu(app: Any) -> None:
             return
         act = str(res.value or "")
         if act == "disconnect":
+            if _ssh_busy(app):
+                app.set_status("An SSH operation is already running")
+                return
             app.lifecycle.spawn(_begin_disconnect(app, force=False, keep_bg=False, stop_services=False), stop=TaskStop.CANCEL, name="ssh-disconnect")
         elif act == "reconnect" and (prof := app.runner.ssh.active_profile) is not None:
+            if _ssh_busy(app):
+                app.set_status("An SSH operation is already running")
+                return
             _spawn_connect(app, prof, is_reconnect=True)
         elif act == "status":
             app.state.add_command_panel("/ssh status", _format_status(app))
@@ -92,6 +98,9 @@ def _open_menu(app: Any) -> None:
         elif act == "remove":
             _begin_remove_picker(app)
         elif act.startswith("connect:"):
+            if _ssh_busy(app):
+                app.set_status("An SSH operation is already running")
+                return
             try:
                 _spawn_connect(app, app.runner.ssh.resolve_spec(act.removeprefix("connect:")))
             except SSHConfigError as exc:
@@ -131,12 +140,16 @@ async def handle_ssh_command(app: Any, arg: str) -> None:
         force, keep_bg, stop_services = "--force" in rest, "--keep-bg" in rest, "--stop-services" in rest
         if any(t not in {"--force", "--keep-bg", "--stop-services"} for t in rest) or (keep_bg and stop_services):
             app.state.add_system("Usage: /ssh disconnect [--force] [--keep-bg|--stop-services]", error=True)
+        elif _ssh_busy(app):
+            app.set_status("An SSH operation is already running")
         else:
             await _begin_disconnect(app, force=force, keep_bg=keep_bg, stop_services=stop_services)
         return
     if cmd == "reconnect":
         if rest:
             app.state.add_system("Usage: /ssh reconnect", error=True)
+        elif _ssh_busy(app):
+            app.set_status("An SSH operation is already running")
         elif (active := app.runner.active_ssh_backend()) is None:
             app.state.add_system("No active SSH target to reconnect.", error=True)
         else:
@@ -394,16 +407,20 @@ def _spawn_connect(
                     verified_fingerprint=fp, skip_host_check=True, is_reconnect=is_reconnect,
                 )
 
+            secret_source = "runtime_auth" if prompt_kind in {"keyboard_interactive", "unknown"} else "ssh_auth"
             app.dialogs.show_secret(
                 f"SSH authentication ({profile.alias})",
                 [{"id": "secret", "type": "secret", "required": True, "label": f"SSH credential ({profile.default_credential_ref()})", "secret_name": profile.default_credential_ref(), "secret_scope": "host", "options": []}],
-                kind="ssh_auth_secret", source="ssh_auth", question=reason, on_finish=_on_secret, status="Enter SSH password or passphrase",
+                kind="ssh_auth_secret", source=secret_source, question=reason, on_finish=_on_secret, status="Enter SSH password or passphrase",
             )
             return
         except (SSHError, SSHDisconnectedError, ValueError, OSError) as exc:
             app.state.add_system(f"SSH connection failed: {exc}", error=True)
             app.set_status("SSH connection failed")
             app.application.invalidate()
+            return
+        if app.lifecycle.exiting:
+            backend.close(stop_services=False)
             return
         try:
             app.runner.request_ssh_activate(backend)

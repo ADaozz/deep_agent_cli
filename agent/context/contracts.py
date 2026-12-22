@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+import re
 from typing import Any, Literal
 
 DEFAULT_COMPACTION_THRESHOLD = 0.85
@@ -263,14 +264,17 @@ def derive_context_thresholds(
 
     if context_window > 0:
         auto_frac = config.effective_trigger_fraction(model_default_fraction)
-        if auto_frac <= 0.15:
-            prune_frac = max(0.05, round(auto_frac * 0.65, 4))
+        if auto_frac <= 0.02:
+            prune_frac = max(0.0001, round(auto_frac * 0.75, 6))
+        elif auto_frac <= 0.15:
+            prune_frac = max(0.01, round(auto_frac * 0.65, 4))
         else:
             prune_frac = round(max(0.15, min(auto_frac - 0.15, auto_frac * 0.75)), 4)
         if prune_frac >= auto_frac:
-            prune_frac = round(max(0.01, auto_frac * 0.75), 4)
+            prune_frac = max(0.0001, round(auto_frac * 0.75, 6))
         auto_keep_frac = round(min(0.10, auto_frac / 2.0), 4)
-        prune_keep_frac = round(min(max(auto_keep_frac * 1.5, 0.12), prune_frac * 0.5), 4)
+        prune_keep_frac = min(max(auto_keep_frac * 1.5, 0.12), prune_frac * 0.5)
+        prune_keep_frac = round(prune_keep_frac, 6 if prune_frac < 0.02 else 4)
         return ContextThresholds(
             prune_trigger=("fraction", prune_frac),
             prune_keep=("fraction", prune_keep_frac),
@@ -342,8 +346,15 @@ class StructuredTaskState:
         ))
 
 
+_RUNTIME_TAG_RE = re.compile(r"(?i)(</?runtime_(?:task|live)_state\b[^>]*>)")
+
+
+def _escape_runtime_tags(text: str) -> str:
+    return _RUNTIME_TAG_RE.sub(lambda m: m.group(1).replace("<", "&lt;").replace(">", "&gt;"), text)
+
+
 def _trim_line(text: str, limit: int) -> str:
-    clean = " ".join(str(text).split())
+    clean = _escape_runtime_tags(" ".join(str(text).split()))
     return clean if len(clean) <= limit else f"{clean[: max(1, limit - 1)]}…"
 
 

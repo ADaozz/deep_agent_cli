@@ -50,7 +50,8 @@ def classify_tool_result(*, status: str = "", content: str = "", name: str = "",
         if status == "error" or payload.get("stdin_error"):
             return "cancelled" if termination == "cancelled" else "failed"
         return "success"
-    if termination == "cancelled" or "cancelled by user" in text:
+    stripped = text.strip().rstrip(".")
+    if termination == "cancelled" or (status == "error" and "cancelled by user" in text) or stripped == "cancelled by user":
         return "cancelled"
     return "failed" if (status == "error" or text.lstrip().startswith("error:")) else "success"
 

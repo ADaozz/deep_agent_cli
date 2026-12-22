@@ -149,8 +149,7 @@ class RunEventsController:
             else:
                 self._reopen_pending_interaction()
         elif self.dialogs.deferred is not None:
-            self.dialogs.current = self.dialogs.deferred
-            self.dialogs.deferred = None
+            self.dialogs.promote_deferred()
             self._show_allow_confirm_status()
         elif result.status == "completed" or (result.status == "cancelled" and send_queued and not result.error):
             # Input can arrive after the worker's final queue check, while

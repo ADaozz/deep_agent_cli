@@ -550,23 +550,27 @@ def _kill(request_id):
 def _check_idle(request_id):
     with _running_lock:
         if _running or _inputs:
-            _send({"op": "idle_status", "id": request_id, "idle": False, "other_pids": max(len(_running), len(_inputs))})
-            return
-        while True:
-            try:
-                pid, _ = os.waitpid(-1, os.WNOHANG)
-                if pid <= 0:
+            reply = {"op": "idle_status", "id": request_id, "idle": False, "other_pids": max(len(_running), len(_inputs))}
+        else:
+            reply = None
+            while True:
+                try:
+                    pid, _ = os.waitpid(-1, os.WNOHANG)
+                    if pid <= 0:
+                        break
+                except (ChildProcessError, OSError):
                     break
-            except (ChildProcessError, OSError):
-                break
-        baseline = _baseline_pids or frozenset({os.getpid()})
-        try:
-            entries = os.listdir("/proc")
-        except OSError:
-            _send({"op": "idle_status", "id": request_id, "idle": False, "other_pids": -1})
-            return
-        other = sum(1 for name in entries if name.isdigit() and int(name) not in baseline)
-        _send({"op": "idle_status", "id": request_id, "idle": other == 0, "other_pids": other})
+            baseline = _baseline_pids or frozenset({os.getpid()})
+    if reply is not None:
+        _send(reply)
+        return
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        _send({"op": "idle_status", "id": request_id, "idle": False, "other_pids": -1})
+        return
+    other = sum(1 for name in entries if name.isdigit() and int(name) not in baseline)
+    _send({"op": "idle_status", "id": request_id, "idle": other == 0, "other_pids": other})
 
 
 def _shutdown():

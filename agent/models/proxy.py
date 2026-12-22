@@ -162,13 +162,27 @@ class _Routes:
             return list(self.pools.values())
 
     def can_retry(self, error):
-        if not isinstance(error, (self.library.ConnectError, self.library.ConnectTimeout)):
+        retryable = (self.library.ConnectError, self.library.ConnectTimeout)
+        if (proxy_err := getattr(self.library, "ProxyError", None)) is not None:
+            retryable = (*retryable, proxy_err)
+        if not isinstance(error, retryable):
             return False
-        cause = error
-        while cause is not None:
+        stack: list[BaseException] = [error]
+        seen: set[int] = set()
+        while stack:
+            cause = stack.pop()
+            cid = id(cause)
+            if cid in seen:
+                continue
+            seen.add(cid)
             if isinstance(cause, ssl.SSLError):
                 return False
-            cause = cause.__cause__
+            if isinstance(cause, BaseExceptionGroup):
+                stack.extend(cause.exceptions)
+            if cause.__cause__ is not None:
+                stack.append(cause.__cause__)
+            if cause.__context__ is not None:
+                stack.append(cause.__context__)
         return True
 
 
@@ -233,7 +247,7 @@ class AutoHTTPTransport(httpx.BaseTransport):
             try:
                 with attempts.connect(proxy, timeout) as transport:
                     response = transport.handle_request(request)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as exc:
                 if not attempts.can_continue(idx, exc):
                     raise
                 error = exc
@@ -257,7 +271,7 @@ def auto_async_transport(library, *, pin_on_response=False, **options):
                 try:
                     with attempts.connect(proxy, timeout) as transport:
                         response = await transport.handle_async_request(request)
-                except (library.ConnectError, library.ConnectTimeout) as exc:
+                except (library.ConnectError, library.ConnectTimeout, library.ProxyError) as exc:
                     if not attempts.can_continue(idx, exc):
                         raise
                     error = exc

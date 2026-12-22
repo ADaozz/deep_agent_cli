@@ -31,8 +31,6 @@ from agent.ssh.known_hosts import SSHResolvedConfig
 _MAX_CONTROL_SOCK_BYTES = 88
 
 LOG = logging.getLogger(__name__)
-_INITIAL_UMASK = os.umask(0o022)
-os.umask(_INITIAL_UMASK)
 
 
 def _current_umask() -> int:
@@ -43,7 +41,15 @@ def _current_umask() -> int:
                     return int(line.split(":", 1)[1].strip(), 8)
     except (OSError, ValueError):
         pass
-    return _INITIAL_UMASK
+    return 0o022
+
+
+def _quote_ssh_opt(value: str, *, allow_keyword: bool = False) -> str:
+    if any(ch in value for ch in ('"', "\n", "\r", "\x00")):
+        raise ValueError(f"Invalid characters in SSH option value: {value!r}")
+    if allow_keyword and value in ("none", "SSH_AUTH_SOCK"):
+        return value
+    return f'"{value}"' if any(ch.isspace() for ch in value) else value
 
 
 DEFAULT_CONNECT_TIMEOUT = 15.0
@@ -117,7 +123,15 @@ def remote_worker_shell_command(bootstrap_len: int) -> str:
 def _sftp_quote(path: str) -> str:
     if any(c in path for c in ("\n", "\r", "\x00")):
         raise ValueError("Path cannot contain newline or NUL bytes")
-    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    escaped = (
+        path.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("*", "\\*")
+        .replace("?", "\\?")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+    )
+    return f'"{escaped}"'
 
 
 def _looks_like_auth_failure(stderr: str) -> bool:
@@ -201,7 +215,7 @@ class SSHConnection:
         effective_kh = self._pinned_known_hosts_path or self.known_hosts
         if effective_kh is not None:
             opts += [
-                "-o", f'UserKnownHostsFile="{effective_kh}"',
+                "-o", f'UserKnownHostsFile={_quote_ssh_opt(str(effective_kh))}',
                 "-o", "GlobalKnownHostsFile=/dev/null",
             ]
         if self._resolved_config is not None and self._resolved_config.resolved_from_ssh:
@@ -218,8 +232,8 @@ class SSHConnection:
                 opts += [
                     "-o", f"ProxyJump={rc.proxy_jump or 'none'}",
                     "-o", f"ProxyCommand={rc.proxy_command or 'none'}",
-                    "-o", f"IdentityAgent={rc.identity_agent or 'SSH_AUTH_SOCK'}",
-                    "-o", f"RevokedHostKeys={rc.revoked_host_keys or 'none'}",
+                    "-o", f"IdentityAgent={_quote_ssh_opt(rc.identity_agent or 'SSH_AUTH_SOCK', allow_keyword=True)}",
+                    "-o", f"RevokedHostKeys={_quote_ssh_opt(rc.revoked_host_keys or 'none', allow_keyword=True)}",
                 ]
                 if rc.identities_only:
                     opts += ["-o", f"IdentitiesOnly={rc.identities_only}"]
@@ -340,6 +354,8 @@ class SSHConnection:
                         )
                     raise SSHError(f"SSH connection to {self.profile.alias} failed: {self._last_error}")
                 if sock_path.exists() and self.check_alive(timeout=2.0):
+                    if askpass is not None:
+                        askpass.revoke()
                     return
                 time.sleep(0.08)
 
@@ -349,19 +365,31 @@ class SSHConnection:
         except BaseException:
             self.close()
             raise
+        finally:
+            if askpass is not None:
+                askpass.revoke()
+
+    def _current_socket(self) -> Path | None:
+        with self._lock:
+            return None if self._closed else self._socket_path
+
+    def _mux_config_args(self) -> list[str]:
+        return ["-F", str(self.ssh_config_path)] if self.ssh_config_path is not None else []
 
     def is_alive(self) -> bool:
-        return (
-            not self._closed and self._master is not None and self._master.poll() is None
-            and self._socket_path is not None and self._socket_path.exists()
-        )
+        with self._lock:
+            return (
+                not self._closed and self._master is not None and self._master.poll() is None
+                and self._socket_path is not None and self._socket_path.exists()
+            )
 
     def check_alive(self, *, timeout: float = 3.0) -> bool:
-        if self._closed or self._socket_path is None or not self._socket_path.exists():
+        sock = self._current_socket()
+        if sock is None or not sock.exists():
             return False
         try:
             proc = subprocess.run(  # noqa: S603
-                [self.ssh_bin, "-S", str(self._socket_path), "-O", "check", "--", self.profile.host],
+                [self.ssh_bin, *self._mux_config_args(), "-S", str(sock), "-O", "check", "--", self.profile.host],
                 stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False,
             )
             return proc.returncode == 0
@@ -369,16 +397,18 @@ class SSHConnection:
             return False
 
     def worker_launch_args(self, bootstrap_len: int) -> list[str]:
-        if not self.is_alive() or self._socket_path is None:
-            raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is not active")
+        with self._lock:
+            sock = self._socket_path
+            if not self.is_alive() or sock is None:
+                raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is not active")
         return [
-            self.ssh_bin, "-S", str(self._socket_path), "-T", "-o", "BatchMode=yes",
+            self.ssh_bin, "-S", str(sock), "-T", "-o", "BatchMode=yes",
             "-o", "ClearAllForwardings=yes", *self._base_ssh_options(for_mux_client=True), "--",
             self.profile.host, remote_worker_shell_command(bootstrap_len),
         ]
 
     def upload_file(self, local_path: Path, remote_path: str, *, max_bytes: int = MAX_TRANSFER_BYTES, timeout: float = DEFAULT_TRANSFER_TIMEOUT) -> int:
-        if not self.is_alive() or self._socket_path is None:
+        if not self.is_alive() or self._current_socket() is None:
             raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is disconnected")
         if not local_path.is_file():
             raise FileNotFoundError(f"Local file not found: {local_path}")
@@ -388,15 +418,20 @@ class SSHConnection:
         return size
 
     def download_file(self, remote_path: str, local_path: Path, *, max_bytes: int = MAX_TRANSFER_BYTES, timeout: float = DEFAULT_TRANSFER_TIMEOUT) -> int:
-        if not self.is_alive() or self._socket_path is None:
+        if not self.is_alive() or self._current_socket() is None:
             raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is disconnected")
+        if local_path.parent.is_symlink() or local_path.is_symlink():
+            raise PermissionError(f"Refusing to overwrite local symlink: {local_path}")
         local_path.parent.mkdir(parents=True, exist_ok=True)
         fd, temp_name = tempfile.mkstemp(dir=local_path.parent, prefix=".ssh-dl-", suffix=".tmp")
         os.close(fd)
         temp_path = Path(temp_name)
         try:
             self._run_sftp_batch(f"get {_sftp_quote(remote_path)} {_sftp_quote(str(temp_path))}\n", timeout=timeout)
-            if (size := temp_path.stat().st_size) > max_bytes:
+            temp_st = os.lstat(temp_path)
+            if not stat.S_ISREG(temp_st.st_mode):
+                raise PermissionError(f"Downloaded target is not a regular file: {temp_path}")
+            if (size := temp_st.st_size) > max_bytes:
                 raise ValueError(f"Downloaded file exceeds transfer limit ({size} > {max_bytes} bytes)")
             try:
                 existing_st = os.lstat(local_path)
@@ -423,13 +458,15 @@ class SSHConnection:
             raise
 
     def _run_sftp_batch(self, batch: str, *, timeout: float) -> None:
-        assert self._socket_path is not None
+        sock = self._current_socket()
+        if sock is None:
+            raise SSHDisconnectedError(f"SSH connection to {self.profile.alias} is disconnected")
         cmd = [self.sftp_bin]
         if self.ssh_config_path is not None:
             cmd += ["-F", str(self.ssh_config_path)]
         cmd += [
             "-b", "-",
-            "-o", f"ControlPath={self._socket_path}",
+            "-o", f"ControlPath={_quote_ssh_opt(str(sock))}",
             "-o", "ControlMaster=no",
             "-o", "ProxyJump=none",
             "-o", "ProxyCommand=/bin/false",
@@ -440,13 +477,13 @@ class SSHConnection:
         ]
         effective_kh = self._pinned_known_hosts_path or self.known_hosts
         if effective_kh is not None:
-            cmd += ["-o", f'UserKnownHostsFile="{effective_kh}"', "-o", "GlobalKnownHostsFile=/dev/null"]
+            cmd += ["-o", f"UserKnownHostsFile={_quote_ssh_opt(str(effective_kh))}", "-o", "GlobalKnownHostsFile=/dev/null"]
         if self._resolved_config is not None and self._resolved_config.resolved_from_ssh:
             rc = self._resolved_config
             cmd += [
                 "-o", f"HostName={rc.hostname}",
                 "-P", str(rc.port),
-                "-o", f"RevokedHostKeys={rc.revoked_host_keys or 'none'}",
+                "-o", f"RevokedHostKeys={_quote_ssh_opt(rc.revoked_host_keys or 'none', allow_keyword=True)}",
             ]
             if rc.user:
                 cmd += ["-o", f"User={rc.user}"]
@@ -471,7 +508,7 @@ class SSHConnection:
     def _ctl_forward(self, op: str, spec: str, timeout: float) -> subprocess.CompletedProcess[bytes]:
         assert self._socket_path is not None
         return subprocess.run(  # noqa: S603
-            [self.ssh_bin, "-S", str(self._socket_path), "-O", op, "-L", spec, "--", self.profile.host],
+            [self.ssh_bin, *self._mux_config_args(), "-S", str(self._socket_path), "-O", op, "-L", spec, "--", self.profile.host],
             stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout, check=False,
         )
 
@@ -530,7 +567,7 @@ class SSHConnection:
             if sock is not None and sock.exists():
                 try:
                     subprocess.run(  # noqa: S603
-                        [self.ssh_bin, "-S", str(sock), "-O", "exit", "--", self.profile.host],
+                        [self.ssh_bin, *self._mux_config_args(), "-S", str(sock), "-O", "exit", "--", self.profile.host],
                         stdin=subprocess.DEVNULL, capture_output=True, timeout=3.0, check=False,
                     )
                 except (OSError, subprocess.SubprocessError):

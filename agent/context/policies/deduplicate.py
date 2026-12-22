@@ -33,7 +33,8 @@ class HistorySupersedeIndex:
 
     call_index: dict[str, tuple[str, Mapping[str, Any]]]
     latest_mutation: dict[str, int]
-    latest_read: dict[str, int]
+    latest_read: dict[tuple[str, int | None, int | None], int]
+    latest_read_full: dict[str, int]
     latest_exec_cmd: dict[str, int]
 
     def call_for(self, msg: ToolMessage) -> tuple[str, Mapping[str, Any]]:
@@ -46,18 +47,38 @@ class HistorySupersedeIndex:
     def is_read_superseded_by_mutation(self, index: int, path: str | None) -> bool:
         return bool(path and self.latest_mutation.get(path, -1) > index)
 
-    def is_read_superseded_by_reread(self, index: int, path: str | None) -> bool:
-        return bool(path and self.latest_read.get(path, -1) > index)
+    def is_read_superseded_by_reread(
+        self,
+        index: int,
+        path: str | None,
+        *,
+        offset: int | None = None,
+        limit: int | None = None,
+    ) -> bool:
+        if not path:
+            return False
+        if self.latest_read_full.get(path, -1) > index:
+            return True
+        return self.latest_read.get((path, offset, limit), -1) > index
 
     def is_duplicate_older_exec(self, index: int, cmd: str | None) -> bool:
         return bool(cmd and self.latest_exec_cmd.get(cmd, -1) > index)
+
+
+def _read_slice_key(args: Mapping[str, Any]) -> tuple[int | None, int | None]:
+    raw_offset = args.get("offset")
+    raw_limit = args.get("limit")
+    offset = raw_offset if type(raw_offset) is int else None
+    limit = raw_limit if type(raw_limit) is int else None
+    return offset, limit
 
 
 def build_supersede_index(messages: Sequence[AnyMessage]) -> HistorySupersedeIndex:
     """Single O(N) forward scan indexing tool calls, latest file mutations/reads, and latest commands."""
     call_index: dict[str, tuple[str, Mapping[str, Any]]] = {}
     latest_mutation: dict[str, int] = {}
-    latest_read: dict[str, int] = {}
+    latest_read: dict[tuple[str, int | None, int | None], int] = {}
+    latest_read_full: dict[str, int] = {}
     latest_exec_cmd: dict[str, int] = {}
 
     for idx, msg in enumerate(messages):
@@ -80,7 +101,10 @@ def build_supersede_index(messages: Sequence[AnyMessage]) -> HistorySupersedeInd
                     latest_mutation[path] = idx
             elif name in {"read", "read_file"}:
                 if (path := norm_path(args.get("file_path"))) is not None:
-                    latest_read[path] = idx
+                    offset, limit = _read_slice_key(args)
+                    latest_read[(path, offset, limit)] = idx
+                    if offset in (None, 0) and limit is None:
+                        latest_read_full[path] = idx
             elif name == EXECUTE_TOOL:
                 if (cmd := norm_command(args.get("command"))) is not None:
                     latest_exec_cmd[cmd] = idx
@@ -89,6 +113,7 @@ def build_supersede_index(messages: Sequence[AnyMessage]) -> HistorySupersedeInd
         call_index=call_index,
         latest_mutation=latest_mutation,
         latest_read=latest_read,
+        latest_read_full=latest_read_full,
         latest_exec_cmd=latest_exec_cmd,
     )
 

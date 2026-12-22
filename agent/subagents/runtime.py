@@ -198,16 +198,26 @@ class SubAgentRuntime(Runnable):
             scope, root_sid = observation_scope.get(), root_session_id() or parent
 
             def work() -> None:
+                pending_notice: dict[str, Any] | None = None
                 try:
-                    Context().run(self._run, {"messages": [HumanMessage(content=description)]}, parent, run_id, controller, scope, tool_call_id, root_sid)
+                    Context().run(self._run, {"messages": [HumanMessage(content=description)]}, parent, run_id, controller, scope, tool_call_id, root_sid, _deferred_notice=lambda n: None)
                 except BaseException as exc:  # noqa: BLE001
-                    if not task.done.is_set():
-                        self.manager.record_terminal(run_id, "cancelled" if controller.cancel_requested else "failed", _error_reason(exc, self.store._redact), None)
+                    if not task.done.is_set() and not task.discarded:
+                        pending_notice = self.manager.record_terminal(
+                            run_id, "cancelled" if controller.cancel_requested else "failed",
+                            _error_reason(exc, self.store._redact), None, emit_notify=False,
+                        )
                 status, content = task.status, task.result
+                deferred = getattr(task, "_pending_notice", None)
+                if deferred is not None:
+                    pending_notice = deferred
+                    task._pending_notice = None  # type: ignore[attr-defined]
                 try:
                     self.manager.release(run_id)
                 finally:
                     if not task.discarded:
+                        if pending_notice is not None:
+                            self.manager.parent.notify(pending_notice)
                         self.manager.parent._emit("subagent_finished", {"run_id": run_id, "tool_call_id": tool_call_id, "parent_run_id": parent, "status": status, "content": content})
 
             task.thread = threading.Thread(target=work, name=f"subagent-{run_id[:8]}", daemon=True)
@@ -223,7 +233,7 @@ class SubAgentRuntime(Runnable):
             raise
         return task
 
-    def _run(self, input: dict, parent: str, run_id: str, controller: Any, scope=None, tool_call_id: str = "", root_sid: str = "") -> dict:
+    def _run(self, input: dict, parent: str, run_id: str, controller: Any, scope=None, tool_call_id: str = "", root_sid: str = "", *, _deferred_notice: Any = None) -> dict:
         started = monotonic()
         description = visible_text(input["messages"][-1])
         redacted, published = self.store._redact(description), False
@@ -305,14 +315,28 @@ class SubAgentRuntime(Runnable):
                 content = summary = "Cancelled by parent" if controller.cancel_requested else _error_reason(exc, self.store._redact)
                 saw_error = True
                 if not isinstance(exc, Exception):
-                    self.manager.record_terminal(run_id, status, content, round(max(0.0, monotonic() - started), 3))
+                    elapsed = round(max(0.0, monotonic() - started), 3)
+                    notice = self.manager.record_terminal(run_id, status, content, elapsed, emit_notify=_deferred_notice is None)
+                    if _deferred_notice is not None and notice is not None:
+                        record._pending_notice = notice  # type: ignore[attr-defined]
+                    try:
+                        write("error", status=status, reason=summary)
+                        write(
+                            "finish", status=status, elapsed_seconds=elapsed, tool_count=callback.tool_count,
+                            mode=record.mode, parent_run_id=parent, tool_call_id=tool_call_id,
+                            depth=record.depth, description=brief(description, SUMMARY_LIMIT), result=content,
+                        )
+                    except Exception:
+                        LOG.exception("Subagent log write failed")
                     raise
             if status != "completed" and controller.cancel_requested:
                 status = "cancelled"
                 if not content:
                     content = summary = "Cancelled by parent"
             elapsed = round(max(0.0, monotonic() - started), 3)
-            self.manager.record_terminal(run_id, status, content, elapsed)
+            notice = self.manager.record_terminal(run_id, status, content, elapsed, emit_notify=_deferred_notice is None)
+            if _deferred_notice is not None and notice is not None:
+                record._pending_notice = notice  # type: ignore[attr-defined]
             try:
                 if saw_error:
                     write("error", status=status, reason=summary)

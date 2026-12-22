@@ -73,17 +73,31 @@ class SteeringMiddleware(AgentMiddleware):
         text = self._controller.pop_steering()
         if text is None:
             return response
+        if isinstance(response, ExtendedModelResponse):
+            model_response = response.model_response
+            inner_cmd = response.command
+        else:
+            model_response = response
+            inner_cmd = None
         # A proposed tool call has not reached approval or execution yet. Remove it
         # from the model result (including Responses/Anthropic content blocks) so both
         # paths replan cleanly with the new user message without orphaned tool_call_ids.
         messages = [
             _strip_tool_proposals(message)
             if isinstance(message, AIMessage) and message.tool_calls else message
-            for message in response.result
+            for message in model_response.result
         ]
+        merged_update: dict[str, Any] = {}
+        if inner_cmd is not None and isinstance(inner_cmd.update, dict):
+            merged_update.update(inner_cmd.update)
+        prior_msgs = merged_update.get("messages")
+        merged_msgs = list(prior_msgs) if isinstance(prior_msgs, list) else ([prior_msgs] if prior_msgs is not None else [])
+        merged_msgs.append(HumanMessage(content=text))
+        merged_update["messages"] = merged_msgs
+        merged_update["steering_replan"] = True
         return ExtendedModelResponse(
-            model_response=ModelResponse(result=messages, structured_response=response.structured_response),
-            command=Command(update={"messages": [HumanMessage(content=text)], "steering_replan": True}),
+            model_response=ModelResponse(result=messages, structured_response=model_response.structured_response),
+            command=Command(update=merged_update),
         )
 
     @hook_config(can_jump_to=["model"])

@@ -5,7 +5,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
+from agent.core.io_atomic import read_private_text
+
 AgentsSource = Literal["local", "global"]
+_MAX_AGENTS_MD_BYTES = 512 * 1024
 
 
 def read_prompt(path: Path) -> str:
@@ -18,6 +21,13 @@ def read_prompt(path: Path) -> str:
     return text
 
 
+def _read_agents_doc(path: Path) -> str:
+    try:
+        return read_private_text(path, max_bytes=_MAX_AGENTS_MD_BYTES)
+    except (OSError, ValueError, UnicodeError):
+        return ""
+
+
 def resolve_agents_md(
     workspace: Path,
     *,
@@ -25,20 +35,10 @@ def resolve_agents_md(
 ) -> tuple[AgentsSource, Path, str] | None:
     """Resolve active AGENTS.md with override precedence: workspace (local) -> global -> None."""
     local_doc = workspace.expanduser().resolve() / "AGENTS.md"
-    if local_doc.is_file():
-        try:
-            text = local_doc.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        if text.strip():
-            return ("local", local_doc, text)
+    if (text := _read_agents_doc(local_doc)).strip():
+        return ("local", local_doc, text)
     global_root = (config_dir or (Path.home() / ".deep-agent")).expanduser().resolve()
     global_doc = global_root / "AGENTS.md"
-    if global_doc.is_file() and not global_doc.is_symlink():
-        try:
-            text = global_doc.read_text(encoding="utf-8")
-        except OSError:
-            text = ""
-        if text.strip():
-            return ("global", global_doc, text)
+    if (text := _read_agents_doc(global_doc)).strip():
+        return ("global", global_doc, text)
     return None

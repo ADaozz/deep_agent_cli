@@ -158,6 +158,8 @@ class WorkspaceSummarizationToolMiddleware(AgentMiddleware):
             }
             if outcome.session_id is not None:
                 update[SUMMARIZATION_SESSION_ID_KEY] = outcome.session_id
+            if outcome.files_update:
+                update["files"] = dict(outcome.files_update)
             return Command(update=update)
         if outcome.status in {"ineligible", "nothing_to_compact"}:
             return Command(
@@ -182,64 +184,48 @@ class WorkspaceSummarizationToolMiddleware(AgentMiddleware):
             }
         )
 
-    def _run_sync(self, runtime: ToolRuntime, *, instructions: str | None = None) -> Command:
-        tool_call_id = runtime.tool_call_id or ""
+    @staticmethod
+    def _compact_tool_kwargs(runtime: ToolRuntime, instructions: str | None) -> tuple[str, dict[str, Any]]:
         state = runtime.state or {}
+        return (runtime.tool_call_id or ""), {
+            "raw_messages": list(state.get("messages", []) or []),
+            "previous_event": state.get(SUMMARIZATION_EVENT_KEY),
+            "session_id": state.get(SUMMARIZATION_SESSION_ID_KEY),
+            "reason": "tool",
+            "instructions": instructions,
+            "force": False,
+            "state_files": state.get("files"),
+        }
+
+    @staticmethod
+    def _compact_error_command(tool_call_id: str, exc: Exception) -> Command:
+        logger.exception("compact_conversation tool failed")
+        return Command(
+            update={
+                "messages": [
+                    ToolMessage(
+                        content=f"Compaction failed ({type(exc).__name__}: {exc}). The conversation has not been compacted.",
+                        tool_call_id=tool_call_id,
+                        status="error",
+                    )
+                ]
+            }
+        )
+
+    def _run_sync(self, runtime: ToolRuntime, *, instructions: str | None = None) -> Command:
+        tool_call_id, kwargs = self._compact_tool_kwargs(runtime, instructions)
         try:
-            outcome = self.manager.compact(
-                raw_messages=list(state.get("messages", []) or []),
-                previous_event=state.get(SUMMARIZATION_EVENT_KEY),
-                session_id=state.get(SUMMARIZATION_SESSION_ID_KEY),
-                reason="tool",
-                instructions=instructions,
-                force=False,
-            )
+            outcome = self.manager.compact(**kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("compact_conversation tool failed")
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=(
-                                f"Compaction failed ({type(exc).__name__}: {exc}). "
-                                "The conversation has not been compacted."
-                            ),
-                            tool_call_id=tool_call_id,
-                            status="error",
-                        )
-                    ]
-                }
-            )
+            return self._compact_error_command(tool_call_id, exc)
         return self._outcome_to_command(tool_call_id, outcome)
 
     async def _run_async(self, runtime: ToolRuntime, *, instructions: str | None = None) -> Command:
-        tool_call_id = runtime.tool_call_id or ""
-        state = runtime.state or {}
+        tool_call_id, kwargs = self._compact_tool_kwargs(runtime, instructions)
         try:
-            outcome = await self.manager.acompact(
-                raw_messages=list(state.get("messages", []) or []),
-                previous_event=state.get(SUMMARIZATION_EVENT_KEY),
-                session_id=state.get(SUMMARIZATION_SESSION_ID_KEY),
-                reason="tool",
-                instructions=instructions,
-                force=False,
-            )
+            outcome = await self.manager.acompact(**kwargs)
         except Exception as exc:  # noqa: BLE001
-            logger.exception("compact_conversation tool failed")
-            return Command(
-                update={
-                    "messages": [
-                        ToolMessage(
-                            content=(
-                                f"Compaction failed ({type(exc).__name__}: {exc}). "
-                                "The conversation has not been compacted."
-                            ),
-                            tool_call_id=tool_call_id,
-                            status="error",
-                        )
-                    ]
-                }
-            )
+            return self._compact_error_command(tool_call_id, exc)
         return self._outcome_to_command(tool_call_id, outcome)
 
 

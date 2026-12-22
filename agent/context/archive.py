@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+import re
 from typing import Any
 import uuid
 
@@ -25,6 +26,7 @@ from agent.context.policies.observation_masking import (
 )
 
 _MIN_HEAD_CHARS = 120
+_SAFE_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 def backend_artifacts_root(backend: BackendProtocol) -> str:
@@ -106,12 +108,17 @@ class ContextArchive:
         self._helper._media_prefix = self.media_prefix
 
     def resolve_session_id(self, existing: object) -> str:
-        if isinstance(existing, str) and existing.strip():
-            return existing.strip()
+        if isinstance(existing, str):
+            cleaned = existing.strip()
+            if cleaned and _SAFE_SESSION_ID_RE.fullmatch(cleaned) and ".." not in cleaned:
+                return cleaned
         return f"session_{uuid.uuid4().hex}"
 
     def history_path(self, session_id: str) -> str:
-        return f"{self.history_path_prefix}/{session_id}.md"
+        safe = session_id.strip()
+        if not safe or not _SAFE_SESSION_ID_RE.fullmatch(safe) or ".." in safe:
+            safe = f"session_{uuid.uuid4().hex}"
+        return f"{self.history_path_prefix}/{safe}.md"
 
     def offload_history(
         self,
@@ -177,10 +184,10 @@ class ContextArchive:
                 )
             if clipped.content != msg.content:
                 changed = True
-                if persist_offload and clipped.id is None:
-                    clipped = clipped.model_copy(update={"id": str(uuid.uuid4())})
                 new_tail.append(clipped)
-                if persist_offload:
+                # Only persist replacements when msg already has a stable ID; minting a
+                # new UUID for id=None causes LangGraph's add_messages reducer to append duplicates.
+                if persist_offload and msg.id is not None:
                     replacements.append(clipped)
             else:
                 new_tail.append(msg)

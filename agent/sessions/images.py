@@ -134,6 +134,7 @@ def find_attachment_storage_keys(value: Any) -> set[str]:
     """Recursively collect only versioned, valid attachment references."""
     found: set[str] = set()
     stack = [value]
+    keepalive: list[Any] = [value]
     seen: set[int] = set()
     while stack:
         item = stack.pop()
@@ -152,9 +153,15 @@ def find_attachment_storage_keys(value: Any) -> set[str]:
             stack.extend(item)
         elif hasattr(item, "model_dump"):
             try:
-                stack.append(item.model_dump())
+                dumped = item.model_dump()
             except Exception:  # noqa: BLE001
                 continue
+            # Retain dumped containers so CPython's PyDict_FreeList cannot reuse
+            # an evicted dict's id() and cause live attachment keys to be skipped.
+            keepalive.append(dumped)
+            stack.append(dumped)
         elif hasattr(item, "__dict__"):
-            stack.append(vars(item))
+            attrs = vars(item)
+            keepalive.append(attrs)
+            stack.append(attrs)
     return found

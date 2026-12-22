@@ -91,12 +91,31 @@ def read_readonly_transcript(
     path = Path(db_path)
     if not path.is_file():
         return [], False
-    conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.25)
-    try:
+    uri = path.absolute().as_uri() + "?mode=ro"
+    wal_path = Path(f"{path}-wal")
+    def _open(target_uri: str) -> sqlite3.Connection:
+        c = sqlite3.connect(target_uri, uri=True, timeout=0.25)
         if budget is not None:
-            conn.set_progress_handler(budget.expired, 1000)
-        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 8 * 1024 * 1024)
-        columns = {row[1] for row in conn.execute("PRAGMA table_info(writes)")}
+            c.set_progress_handler(budget.expired, 1000)
+        return c
+
+    conn = _open(uri)
+    try:
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(writes)")}
+        except sqlite3.OperationalError as exc:
+            if "readonly" not in str(exc).lower() and "unable to open" not in str(exc).lower():
+                raise
+            has_live_wal = False
+            try:
+                has_live_wal = wal_path.exists() and wal_path.stat().st_size > 0
+            except OSError:
+                has_live_wal = True
+            if has_live_wal:
+                raise
+            conn.close()
+            conn = _open(uri + "&immutable=1")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(writes)")}
         if not columns:
             return [], False
         saver = SqliteSaver(conn, serde=serde)

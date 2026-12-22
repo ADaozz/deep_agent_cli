@@ -2,14 +2,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from typing import Any, Literal
-
-from deepagents.backends.utils import validate_path
-from deepagents.middleware.filesystem import EditFileSchema
-from pydantic import ValidationError
 
 from agent.core.edit_ops import (
     BatchEditResult,
@@ -25,14 +21,37 @@ from agent.tools.catalog import FILE_MUTATION_TOOLS
 FileMutationOperation = Literal["create", "modify", "overwrite", "delete"]
 WriteOperation = Literal["create", "overwrite"]
 
+_EDIT_SCHEMA_DEPS: tuple[Any, Any] | None = None
+_VALIDATE_PATH: Callable[[str], str] | None = None
+
+
+def _edit_schema_deps() -> tuple[Any, Any]:
+    global _EDIT_SCHEMA_DEPS
+    if _EDIT_SCHEMA_DEPS is None:
+        from deepagents.middleware.filesystem import EditFileSchema
+        from pydantic import ValidationError
+
+        _EDIT_SCHEMA_DEPS = (EditFileSchema, ValidationError)
+    return _EDIT_SCHEMA_DEPS
+
+
+def _validate_virtual_path(path: str) -> str:
+    global _VALIDATE_PATH
+    if _VALIDATE_PATH is None:
+        from deepagents.backends.utils import validate_path
+
+        _VALIDATE_PATH = validate_path
+    return _VALIDATE_PATH(path)
+
 
 def parse_edit_op(args: Any) -> EditOp | None:
     """Validate `edit` tool arguments against upstream `EditFileSchema` (single source of truth)."""
     if not isinstance(args, Mapping):
         return None
+    schema_cls, validation_error = _edit_schema_deps()
     try:
-        validated = EditFileSchema.model_validate(dict(args))
-    except ValidationError:
+        validated = schema_cls.model_validate(dict(args))
+    except validation_error:
         return None
     return EditOp(
         old_string=validated.old_string,
@@ -46,7 +65,7 @@ def normalize_edit_path(path: object) -> str | None:
     if not isinstance(path, str) or not path:
         return None
     try:
-        return validate_path(path)
+        return _validate_virtual_path(path)
     except ValueError:
         return None
 

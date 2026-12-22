@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from itertools import islice
 from typing import Any
 
@@ -46,7 +47,8 @@ def interaction_render_key(
     custom_values = getattr(controller, "custom_values", None)
     custom_val = custom_values.get(field_id) if isinstance(custom_values, dict) else None
     return (
-        id(controller),
+        getattr(controller, "_render_id", id(controller)),
+        field_id,
         len(fields),
         getattr(controller, "index", 0),
         getattr(controller, "option_index", 0),
@@ -214,9 +216,10 @@ class _InteractionControl(_ScrollableTextControl):
         controller = self._controller()
         if controller is None:
             self._render_cache = None
+            self._selection_context = None
             return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
         theme = self._theme_provider() if self._theme_provider is not None else DEFAULT_THEME
-        context = (controller, controller.index if controller else None, width)
+        context = (getattr(controller, "_render_id", id(controller)), controller.index if controller else None, width)
         if context != self._selection_context:
             self._option_offset = 0
             self._selection_context = context
@@ -286,6 +289,7 @@ class _InlineCompletionControl(UIControl):
         self._on_select_outside = on_select_outside
         self._scroll_top = 0
         self._last_state: Any = None
+        self._last_limit: int | None = None
 
     def _sync_state(self, state: Any) -> None:
         if state is not self._last_state:
@@ -341,18 +345,20 @@ class _InlineCompletionControl(UIControl):
         if state is None or not state.completions:
             self._last_state = None
             self._scroll_top = 0
+            self._last_limit = None
             return UIContent(get_line=lambda _i: [], line_count=0, show_cursor=False)
         self._sync_state(state)
         selected = 0 if state.complete_index is None else state.complete_index
         limit = self.effective_limit()
+        total = len(state.completions)
         if height is not None and height > 0:
-            total = len(state.completions)
             if height == 1:
                 limit = 1
             elif total > height:
                 limit = min(limit, max(1, height - 1))
             else:
                 limit = min(limit, height)
+        self._last_limit = min(total, limit)
         lines, self._scroll_top = format_completion_menu(
             state.completions,
             selected_index=selected,
@@ -379,7 +385,7 @@ class _InlineCompletionControl(UIControl):
         if mouse_event.event_type is MouseEventType.MOUSE_DOWN and mouse_event.button is MouseButton.LEFT:
             self._sync_state(state)
             total = len(state.completions)
-            limit = min(total, self.effective_limit())
+            limit = min(total, self._last_limit if self._last_limit is not None else self.effective_limit())
             row = mouse_event.position.y
             if 0 <= row < limit and self._scroll_top + row < total:
                 state.go_to_index(self._scroll_top + row)
@@ -396,13 +402,23 @@ class _TranscriptControl(UIControl):
 
     def __init__(self, document: Any, cursor: Any, on_scroll: Any, on_select: Any, selected_line: Any) -> None:
         self._document = document
+        self._active_document: Any = None
         self._cursor = cursor
         self._on_scroll = on_scroll
         self._on_select = on_select
         self._selected_line = selected_line
 
+    @contextmanager
+    def use_document(self, document: Any) -> Iterator[None]:
+        previous = self._active_document
+        self._active_document = document
+        try:
+            yield
+        finally:
+            self._active_document = previous
+
     def create_content(self, width: int, height: int) -> UIContent:
-        document = self._document()
+        document = self._active_document if self._active_document is not None else self._document()
 
         def get_line(row: int):
             # Lazy layout can shrink the document while prompt_toolkit is
@@ -444,15 +460,15 @@ class _EditorScrollControl(BufferControl):
         start = column = 0
         text = self.buffer.text
         for index, char in enumerate(text):
-            cells = 1 if char == "\n" else get_cwidth(Char.display_mappings.get(char, char))
-            if column and column + cells > width:
-                yield start, index
-                start, column = index, 0
             if char == "\n":
                 yield start, index + 1
                 start, column = index + 1, 0
-            else:
-                column += cells
+                continue
+            cells = get_cwidth(Char.display_mappings.get(char, char))
+            if column and column + cells > width:
+                yield start, index
+                start, column = index, 0
+            column += cells
         if column >= width:
             yield start, len(text)
             start = len(text)
@@ -591,6 +607,7 @@ class _TurnTranscriptWindow(_TranscriptWindow):
             self._viewport.record_unit_anchor(document, top)
         self.preview = []
         pinned = document.pinned_turn_at(top) if (pos.height > 1 and hasattr(document, "pinned_turn_at")) else None
+        self._viewport.transcript_line_count = document.line_count
         if pinned is not None:
             summary, turns_before = pinned
             label = f"{turns_before} before" if turns_before else "current"
@@ -603,4 +620,10 @@ class _TurnTranscriptWindow(_TranscriptWindow):
                 parent_style, erase_bg, z_index,
             )
             pos = WritePosition(pos.xpos, pos.ypos + 1, pos.width, pos.height - 1)
-        super().write_to_screen(screen, mouse_handlers, pos, parent_style, erase_bg, z_index)
+            if anchor is None and hasattr(self._viewport, "record_unit_anchor"):
+                self._viewport.record_unit_anchor(document, max(0, document.line_count - pos.height))
+        if hasattr(self.content, "use_document"):
+            with self.content.use_document(document):
+                super().write_to_screen(screen, mouse_handlers, pos, parent_style, erase_bg, z_index)
+        else:
+            super().write_to_screen(screen, mouse_handlers, pos, parent_style, erase_bg, z_index)

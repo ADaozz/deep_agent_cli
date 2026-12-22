@@ -82,6 +82,9 @@ def _has_priority_overlap(ordered: list[str]) -> bool:
     """O(sum(len)) check: True when an earlier-starting lower-priority value could shadow a higher-priority one."""
     if len(ordered) < 2:
         return False
+    first1 = frozenset(w[0] for w in ordered if w)
+    if not any(any(ch in first1 for ch in w[1:]) for w in ordered if len(w) > 1):
+        return False
     seen_prefixes: set[str] = set()
     for word in ordered:
         wlen = len(word)
@@ -105,7 +108,10 @@ class _CompiledRedactor:
         "pattern",
         "mapping",
         "first1",
+        "first2_literal",
+        "first2_re",
         "tail_re",
+        "min_len",
         "max_len",
         "has_overlap",
         "_sub_fn",
@@ -117,9 +123,13 @@ class _CompiledRedactor:
         self.ordered: tuple[str, ...] = tuple(ordered)
         self.sorted_vals: tuple[str, ...] = tuple(sorted(ordered))
         self.max_len = len(ordered[0]) if ordered else 0
+        self.min_len = len(ordered[-1]) if ordered else 0
         self.pattern = re.compile(_build_trie_regex(ordered)) if ordered else None
         self.has_overlap = _has_priority_overlap(ordered)
         self.first1: frozenset[str] = frozenset(v[0] for v in ordered if len(v) > 1)
+        first2_all = sorted({v[:2] for v in ordered if len(v) >= 2})
+        self.first2_literal: str | None = first2_all[0] if len(first2_all) == 1 else None
+        self.first2_re = re.compile(_build_trie_regex(first2_all)) if len(first2_all) > 1 else None
         first2 = sorted({v[:2] for v in ordered if len(v) > 2})
         self.tail_re = re.compile(_build_trie_regex(first2)) if first2 else None
         mapping = self.mapping
@@ -128,6 +138,12 @@ class _CompiledRedactor:
     def redact(self, text: str) -> str:
         if not text or self.pattern is None:
             return text
+        if self.min_len >= 2:
+            if self.first2_literal is not None:
+                if self.first2_literal not in text:
+                    return text
+            elif self.first2_re is not None and self.first2_re.search(text) is None:
+                return text
         if not self.has_overlap:
             return self.pattern.sub(self._sub_fn, text)
         if self.pattern.search(text) is None:
@@ -158,11 +174,36 @@ class _CompiledRedactor:
         """Split ``text`` into ``(redacted_emit, raw_carry)`` without leaking longer-secret suffixes."""
         if not text or self.pattern is None:
             return text, ""
+        if self.min_len >= 2:
+            if self.first2_literal is not None:
+                has_p2 = self.first2_literal in text
+            else:
+                has_p2 = self.first2_re is not None and self.first2_re.search(text) is not None
+            if not has_p2:
+                if text[-1] in self.first1:
+                    return text[:-1], text[-1]
+                return text, ""
         n = len(text)
         hold_start = self._earliest_prefix_start(text, 0, n)
         if hold_start == n:
             return self.redact(text), ""
         if self.has_overlap:
+            # Pull hold_start backward across any match straddling the holdback boundary
+            # so a lower-priority earlier secret cannot shadow a pending longer secret.
+            while hold_start > 0:
+                new_hold = hold_start
+                for val in self.ordered:
+                    wlen = len(val)
+                    if wlen < 2:
+                        continue
+                    lo = max(0, hold_start - wlen + 1)
+                    hi = min(n, hold_start + wlen - 1)
+                    pos = text.find(val, lo, hi)
+                    if pos != -1 and pos < new_hold and pos + wlen > hold_start:
+                        new_hold = pos
+                if new_hold == hold_start:
+                    break
+                hold_start = new_hold
             return self.redact(text[:hold_start]), text[hold_start:]
 
         out_parts: list[str] = []
@@ -325,19 +366,21 @@ def replace_known_secrets(
 class StreamingSecretRedactor:
     """Exact-match streaming redactor preventing cross-chunk splits and longer-secret suffix leaks."""
 
-    __slots__ = ("_provider", "_carry", "_cached_raw", "_cached_compiled")
+    __slots__ = ("_provider", "_carry", "_cached_raw", "_cached_compiled", "_cached_split")
 
     def __init__(self, provider: Callable[[], Iterable[SecretRef]]) -> None:
         self._provider = provider
         self._carry = ""
         self._cached_raw: tuple[SecretRef, ...] | None = None
         self._cached_compiled: _CompiledRedactor | None = None
+        self._cached_split: Callable[[str], tuple[str, str]] | None = None
 
     def _compiled(self) -> _CompiledRedactor | None:
         provided = self._provider()
         if not provided:
             self._cached_raw = ()
             self._cached_compiled = None
+            self._cached_split = None
             return None
         if isinstance(provided, tuple) and provided is self._cached_raw:
             return self._cached_compiled
@@ -348,17 +391,19 @@ class StreamingSecretRedactor:
         compiled = _compile_pairs(pairs) if pairs else None
         self._cached_raw = refs
         self._cached_compiled = compiled
+        self._cached_split = compiled.stream_split if compiled is not None else None
         return compiled
 
     def feed(self, chunk: str) -> str:
         if not chunk:
             return ""
-        combined = self._carry + chunk
+        combined = self._carry + chunk if self._carry else chunk
         self._carry = ""
         compiled = self._compiled()
         if compiled is None:
             return combined
-        emitted, carry = compiled.stream_split(combined)
+        split = self._cached_split
+        emitted, carry = split(combined) if split is not None else compiled.stream_split(combined)
         self._carry = carry
         return emitted
 

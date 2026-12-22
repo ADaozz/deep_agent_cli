@@ -10,16 +10,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import stat
 import subprocess
 import tempfile
 from typing import Literal
 
+from agent.core.io_atomic import open_private_dir
 from agent.ssh.config import SSHHostProfile, normalize_identity_path
 
 KnownHostState = Literal["trusted", "unknown", "changed", "error"]
 _DEFAULT_KNOWN_HOSTS = Path.home() / ".ssh" / "known_hosts"
 _KEY_PREFERENCE = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
+_SSH_KEY_TYPE_RE = re.compile(r"^(?:ssh-|ecdsa-sha2-|sk-|rsa-sha2-)[A-Za-z0-9@._-]+$")
 
 
 def _normalize_ssh_bool(value: str, *, allow_extra: tuple[str, ...] = ()) -> str:
@@ -368,18 +372,19 @@ def _extract_pubkey_fields(line: str) -> tuple[str, str] | None:
     if len(parts) < 2:
         return None
     idx = 2 if parts[0].startswith("@") else 1
-    if len(parts) >= idx + 2:
+    if len(parts) >= idx + 2 and _SSH_KEY_TYPE_RE.fullmatch(parts[idx]):
         try:
             if base64.b64decode(parts[idx + 1].encode("ascii"), validate=True):
                 return parts[idx], parts[idx + 1]
         except (ValueError, UnicodeEncodeError):
             pass
     # Plain public key format: "<key_type> <base64> [comment]"
-    try:
-        if base64.b64decode(parts[1].encode("ascii"), validate=True):
-            return parts[0], parts[1]
-    except (ValueError, UnicodeEncodeError):
-        return None
+    if _SSH_KEY_TYPE_RE.fullmatch(parts[0]):
+        try:
+            if base64.b64decode(parts[1].encode("ascii"), validate=True):
+                return parts[0], parts[1]
+        except (ValueError, UnicodeEncodeError):
+            return None
     return None
 
 
@@ -620,22 +625,35 @@ def trust_known_host(key_line: str, *, known_hosts: Path | None = None) -> Path:
     if not normalized or "\n" in key_line or "\r" in key_line or len(normalized.split()) < 3:
         raise ValueError("Invalid SSH known_hosts key entry")
     kh = (known_hosts or _DEFAULT_KNOWN_HOSTS).expanduser()
+    if os.fspath(kh) == "/dev/null":
+        raise ValueError("Refusing to write host key to /dev/null")
     ssh_dir = kh.parent
-    if ssh_dir.exists() and ssh_dir.is_symlink():
-        raise OSError(f"Refusing symlinked SSH directory: {ssh_dir}")
-    ssh_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(ssh_dir, 0o700)
-    if kh.exists() and kh.is_symlink():
-        raise OSError(f"Refusing symlinked known_hosts: {kh}")
-    fd = os.open(kh, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "r+", encoding="utf-8") as h:
-        fcntl.flock(h, fcntl.LOCK_EX)
-        os.fchmod(h.fileno(), 0o600)
-        existing = h.read()
-        if normalized not in existing.splitlines():
-            if existing and not existing.endswith("\n"):
-                h.write("\n")
-            h.write(normalized + "\n")
-            h.flush()
-            os.fsync(h.fileno())
+    dir_fd = open_private_dir(ssh_dir, mode=0o700, create=True)
+    try:
+        fd = os.open(
+            kh.name,
+            os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+            0o600,
+            dir_fd=dir_fd,
+        )
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(f"Refusing non-regular known_hosts: {kh}")
+            handle = os.fdopen(fd, "r+", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            os.fchmod(handle.fileno(), 0o600)
+            existing = handle.read()
+            if normalized not in existing.splitlines():
+                if existing and not existing.endswith("\n"):
+                    handle.write("\n")
+                handle.write(normalized + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+    finally:
+        os.close(dir_fd)
     return kh

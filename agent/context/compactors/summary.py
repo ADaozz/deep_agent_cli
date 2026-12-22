@@ -136,7 +136,7 @@ class LLMSummaryCompactor:
         if addenda:
             extra = "\n\n".join(addenda)
             prompt = prompt.replace("\n<messages>\n", f"\n{extra}\n\n<messages>\n", 1)
-        return prompt.format(messages=formatted_history).rstrip()
+        return prompt.replace("{messages}", formatted_history, 1).rstrip()
 
     def _prepare_history_text(self, messages: Sequence[AnyMessage], *, file_path: str | None) -> str:
         pruned, _ = prune_historical_context(
@@ -249,6 +249,9 @@ class LLMSummaryCompactor:
             summary_output_tokens=usage.get("output_tokens"),
         )
 
+    def _empty_draft(self) -> CompactionDraft:
+        return CompactionDraft(summary="No previous conversation history.", compactor_name=self.name, model_name=self._model_label)
+
     def summarize(
         self,
         messages: Sequence[AnyMessage],
@@ -258,11 +261,7 @@ class LLMSummaryCompactor:
         has_task_state: bool = False,
     ) -> CompactionDraft:
         if not messages:
-            return CompactionDraft(
-                summary="No previous conversation history.",
-                compactor_name=self.name,
-                model_name=self._model_label,
-            )
+            return self._empty_draft()
         formatted, current_budget = self._initial_shrink_state(messages, file_path=file_path)
         for shrink_attempt in range(_MAX_OVERFLOW_SHRINKS + 1):
             prompt = self._build_prompt(formatted, instructions=instructions, has_task_state=has_task_state)
@@ -270,12 +269,8 @@ class LLMSummaryCompactor:
                 return self._draft_from_response(self._invoke_sync(prompt))
             except Exception as exc:  # noqa: BLE001
                 formatted, current_budget, fallback = self._shrink_or_fallback(
-                    exc,
-                    shrink_attempt=shrink_attempt,
-                    formatted=formatted,
-                    current_budget=current_budget,
-                    messages=messages,
-                    file_path=file_path,
+                    exc, shrink_attempt=shrink_attempt, formatted=formatted,
+                    current_budget=current_budget, messages=messages, file_path=file_path,
                 )
                 if fallback is not None:
                     return fallback
@@ -290,11 +285,7 @@ class LLMSummaryCompactor:
         has_task_state: bool = False,
     ) -> CompactionDraft:
         if not messages:
-            return CompactionDraft(
-                summary="No previous conversation history.",
-                compactor_name=self.name,
-                model_name=self._model_label,
-            )
+            return self._empty_draft()
         formatted, current_budget = self._initial_shrink_state(messages, file_path=file_path)
         for shrink_attempt in range(_MAX_OVERFLOW_SHRINKS + 1):
             prompt = self._build_prompt(formatted, instructions=instructions, has_task_state=has_task_state)
@@ -302,12 +293,8 @@ class LLMSummaryCompactor:
                 return self._draft_from_response(await self._invoke_async(prompt))
             except Exception as exc:  # noqa: BLE001
                 formatted, current_budget, fallback = self._shrink_or_fallback(
-                    exc,
-                    shrink_attempt=shrink_attempt,
-                    formatted=formatted,
-                    current_budget=current_budget,
-                    messages=messages,
-                    file_path=file_path,
+                    exc, shrink_attempt=shrink_attempt, formatted=formatted,
+                    current_budget=current_budget, messages=messages, file_path=file_path,
                 )
                 if fallback is not None:
                     return fallback

@@ -128,12 +128,14 @@ def _decode_tail_snapshot(data: bytes) -> str:
 
 
 class _ByteRingBuffer:
-    """O(1)-amortized byte-bounded ring buffer avoiding O(N) bytearray front-memmoves."""
+    """O(1)-amortized byte-bounded ring buffer coalescing small appends into 16 KiB blocks with zero memmove."""
 
-    __slots__ = ("_chunks", "_size", "_limit")
+    _BLOCK_SIZE = 16_384
+    __slots__ = ("_chunks", "_head_offset", "_size", "_limit")
 
     def __init__(self, limit: int) -> None:
-        self._chunks: deque[bytes] = deque()
+        self._chunks: deque[bytearray] = deque()
+        self._head_offset = 0
         self._size = 0
         self._limit = max(0, limit)
 
@@ -142,6 +144,7 @@ class _ByteRingBuffer:
 
     def clear(self) -> None:
         self._chunks.clear()
+        self._head_offset = 0
         self._size = 0
 
     def append(self, data: bytes) -> None:
@@ -153,27 +156,41 @@ class _ByteRingBuffer:
         n = len(data)
         if n >= limit:
             self._chunks.clear()
-            self._chunks.append(data[-limit:])
+            self._chunks.append(bytearray(data[-limit:]))
+            self._head_offset = 0
             self._size = limit
             return
-        self._chunks.append(data)
+        chunks = self._chunks
+        if chunks and len(chunks[-1]) + n <= self._BLOCK_SIZE:
+            chunks[-1].extend(data)
+        else:
+            chunks.append(bytearray(data))
         self._size += n
         excess = self._size - limit
-        while excess > 0 and self._chunks:
-            head = self._chunks[0]
-            if (hlen := len(head)) <= excess:
-                self._chunks.popleft()
-                self._size -= hlen
-                excess -= hlen
+        while excess > 0 and chunks:
+            head = chunks[0]
+            avail = len(head) - self._head_offset
+            if avail <= excess:
+                chunks.popleft()
+                self._head_offset = 0
+                self._size -= avail
+                excess -= avail
             else:
-                self._chunks[0] = head[excess:]
+                self._head_offset += excess
                 self._size -= excess
                 excess = 0
 
     def to_bytes(self, *, drop_utf8_head: bool = True) -> bytes:
-        if not self._chunks:
+        chunks = self._chunks
+        if not chunks:
             return b""
-        raw = self._chunks[0] if len(self._chunks) == 1 else b"".join(self._chunks)
+        off = self._head_offset
+        if len(chunks) == 1:
+            raw = bytes(chunks[0][off:]) if off else bytes(chunks[0])
+        elif off:
+            raw = b"".join([chunks[0][off:], *(chunks[i] for i in range(1, len(chunks)))])
+        else:
+            raw = b"".join(chunks)
         if not drop_utf8_head or not raw:
             return raw
         idx, end = 0, min(3, len(raw))
@@ -182,8 +199,17 @@ class _ByteRingBuffer:
         return raw[idx:] if idx else raw
 
     def write_to_fd(self, fd: int) -> None:
-        for chunk in self._chunks:
-            _write_all(fd, chunk)
+        chunks = self._chunks
+        if not chunks:
+            return
+        off = self._head_offset
+        first = True
+        for chunk in chunks:
+            if first and off:
+                _write_all(fd, memoryview(chunk)[off:])
+            else:
+                _write_all(fd, chunk)
+            first = False
 
 
 class _OutputCollector:
@@ -193,6 +219,7 @@ class _OutputCollector:
         self, *, tool_call_id: str, max_output_bytes: int, workspace_root: Path,
         emit: ToolOutputEmitter | None = None, execution_id: str = "", thread_id: str = "",
         redaction_provider: Callable[[], Iterable[SecretRef]] | None = None,
+        expose_agent_log_path: bool = True,
     ) -> None:
         self.tool_call_id = tool_call_id
         self.max_output_bytes = max_output_bytes
@@ -200,6 +227,7 @@ class _OutputCollector:
         self._emit = emit
         self.execution_id = execution_id
         self.thread_id = thread_id
+        self._expose_agent_log_path = expose_agent_log_path
         self._redactor = StreamingSecretRedactor(redaction_provider) if redaction_provider is not None else None
         self.decoder: IncrementalDecoder = getincrementaldecoder("utf-8")(errors="replace")
         self._tail = _ByteRingBuffer(max_output_bytes)
@@ -277,10 +305,10 @@ class _OutputCollector:
         self._last_snapshot_at, self._snapshot_dirty = now, False
         self._emit_output(_decode_tail_snapshot(self._tail.to_bytes()), stream="tail_snapshot")
 
-    def _ingest_safe_text_locked(self, safe_text: str) -> None:
+    def _ingest_safe_text_locked(self, safe_text: str, *, pre_encoded: bytes | None = None) -> None:
         if not safe_text:
             return
-        safe_bytes = safe_text.encode("utf-8")
+        safe_bytes = pre_encoded if pre_encoded is not None else safe_text.encode("utf-8")
         remaining, was_truncated = max(0, self.max_output_bytes - self.total_bytes), self.truncated
         self._record_log_and_tail_locked(safe_bytes)
         self._pending.append(safe_bytes)
@@ -296,7 +324,11 @@ class _OutputCollector:
             return
         with self._lock:
             if self._redactor is not None:
-                if (decoded := self.decoder.decode(raw)) and (safe := self._redactor.feed(decoded)):
+                if raw.isascii() and not self.decoder.getstate()[0]:
+                    decoded = raw.decode("ascii")
+                    if (safe := self._redactor.feed(decoded)):
+                        self._ingest_safe_text_locked(safe, pre_encoded=raw if safe is decoded else None)
+                elif (decoded := self.decoder.decode(raw)) and (safe := self._redactor.feed(decoded)):
                     self._ingest_safe_text_locked(safe)
                 return
             remaining, was_truncated = max(0, self.max_output_bytes - self.total_bytes), self.truncated
@@ -349,7 +381,7 @@ class _OutputCollector:
         if truncated and log_error is None and log_name is not None:
             rel = Path(".deep-agent/logs/exec") / log_name
             host_log = str(self.workspace_root / rel)
-            agent_log = f"{sandbox_workspace_root(self.workspace_root)}/{rel.as_posix()}"
+            agent_log = f"{sandbox_workspace_root(self.workspace_root)}/{rel.as_posix()}" if self._expose_agent_log_path else None
         return {
             "truncated": truncated, "host_log_path": host_log, "agent_log_path": agent_log,
             "log_error": log_error, "max_output_bytes": max_bytes,
@@ -364,6 +396,8 @@ class _OutputCollector:
             detail += f"\nFull output could not be saved: {meta['log_error']}"
         elif meta["host_log_path"] is not None and meta["agent_log_path"] is not None:
             detail += f"\nFull output saved to: {meta['host_log_path']}\nAgent path: {meta['agent_log_path']}"
+        elif meta["host_log_path"] is not None:
+            detail += f"\nFull output saved locally to: {meta['host_log_path']}"
         return detail
 
     def close(self) -> None:
@@ -480,6 +514,7 @@ def _run_in_sandbox(
         collector = _OutputCollector(
             tool_call_id=tool_call_id, max_output_bytes=max_output_bytes, workspace_root=workspace,
             emit=emit, execution_id=handle.execution_id, thread_id=thread_id, redaction_provider=effective_redactor,
+            expose_agent_log_path=sandbox_mode != "remote-ssh",
         )
         return CommandSession(
             handle=handle, pool=pool, collector=collector, thread_id=thread_id, timeout=timeout,

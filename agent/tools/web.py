@@ -31,12 +31,44 @@ _HTTP_ERRORS = {
 
 
 class _ClientCancelAdapter:
-    __slots__ = ("_client",)
+    __slots__ = ("_client", "_lock", "_response")
 
     def __init__(self, client: httpx.Client) -> None:
+        import threading
+
         self._client = client
+        self._lock = threading.Lock()
+        self._response: httpx.Response | None = None
+
+    def set_response(self, response: httpx.Response | None) -> None:
+        with self._lock:
+            self._response = response
 
     def cancel_execution(self) -> None:
+        import socket
+
+        with self._lock:
+            resp = self._response
+        # On Linux, client.close() alone may not unblock an active recv(); shut down live socket(s).
+        for obj in (resp, getattr(self._client, "_transport", None)):
+            if obj is None:
+                continue
+            try:
+                raw_stream = getattr(obj, "extensions", {}).get("network_stream") if hasattr(obj, "extensions") else None
+                sock = raw_stream.get_extra_info("socket") if raw_stream is not None else None
+                if sock is not None:
+                    sock.shutdown(socket.SHUT_RDWR)
+            except Exception:  # noqa: BLE001
+                pass
+            pool = getattr(obj, "_pool", None)
+            for conn in list(getattr(pool, "_connections", ()) or ()):
+                try:
+                    c_stream = getattr(getattr(conn, "_connection", None), "_network_stream", None)
+                    sock = c_stream.get_extra_info("socket") if c_stream is not None else None
+                    if sock is not None:
+                        sock.shutdown(socket.SHUT_RDWR)
+                except Exception:  # noqa: BLE001
+                    pass
         try:
             self._client.close()
         except Exception:  # noqa: BLE001
@@ -56,16 +88,24 @@ def _post(
             if cancel_ctx is not None:
                 cancel_ctx.register_process(adapter)
             try:
-                response = client.post(
+                with client.stream(
+                    "POST",
                     f"{DEEPSEEK_TOOLS_URL}/{operation}",
                     headers={"Authorization": f"Bearer {api_key}"},
                     json=payload,
-                )
-                response.raise_for_status()
-                if len(response.content) > MAX_WEB_RESPONSE_BYTES:
-                    raise ToolException(f"{label} failed: response exceeded {MAX_WEB_RESPONSE_BYTES} bytes.")
-                data = response.json()
+                ) as response:
+                    adapter.set_response(response)
+                    response.raise_for_status()
+                    buf = bytearray()
+                    for chunk in response.iter_bytes():
+                        if cancel_ctx is not None and cancel_ctx.cancelled:
+                            raise ToolException(f"{label} cancelled by user.")
+                        if len(buf) + len(chunk) > MAX_WEB_RESPONSE_BYTES:
+                            raise ToolException(f"{label} failed: response exceeded {MAX_WEB_RESPONSE_BYTES} bytes.")
+                        buf.extend(chunk)
+                    data = json.loads(buf.decode("utf-8"))
             finally:
+                adapter.set_response(None)
                 if cancel_ctx is not None:
                     cancel_ctx.clear_process(adapter)
     except ToolException:

@@ -95,6 +95,7 @@ class _BaseLockManager(Generic[_L]):
     def __init__(self) -> None:
         self._mutex = threading.Lock()
         self._leases: dict[str, ref[_L]] = {}
+        self._closed = False
 
     def try_acquire(self, thread_id: str) -> _L | None:
         raise NotImplementedError
@@ -120,15 +121,23 @@ class _BaseLockManager(Generic[_L]):
     def close(self) -> None:
         """Release every lease acquired through this manager; idempotent."""
         with self._mutex:
+            self._closed = True
             leases = [item() for item in self._leases.values()]
             self._leases.clear()
         for lease in leases:
             if lease is not None:
                 lease.release()
 
-    def _track(self, lease: _L) -> _L:
+    def _track(self, lease: _L) -> _L | None:
         with self._mutex:
-            self._leases[lease.thread_id] = ref(lease)
+            if self._closed:
+                should_release = True
+            else:
+                self._leases[lease.thread_id] = ref(lease)
+                should_release = False
+        if should_release:
+            lease.release()
+            return None
         return lease
 
     def _forget(self, lease: _L) -> None:
@@ -151,6 +160,9 @@ class SessionLockManager(_BaseLockManager[SessionLease]):
         return self._root / f"{hashlib.sha256(thread_id.encode('utf-8')).hexdigest()}.lock"
 
     def try_acquire(self, thread_id: str) -> SessionLease | None:
+        with self._mutex:
+            if self._closed:
+                return None
         fd = os.open(
             self.lock_path(thread_id),
             os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC,
@@ -188,6 +200,9 @@ class InProcessSessionLockManager(_BaseLockManager[InProcessSessionLease]):
         self._checkpointer = checkpointer
 
     def try_acquire(self, thread_id: str) -> InProcessSessionLease | None:
+        with self._mutex:
+            if self._closed:
+                return None
         if self._checkpointer is None:
             return InProcessSessionLease(thread_id, {})
         with _IN_PROCESS_GUARD:

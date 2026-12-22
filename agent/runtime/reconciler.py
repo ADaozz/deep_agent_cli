@@ -159,17 +159,23 @@ def _build_profile_model(runner: AgentRunner, profile: ModelProfile, *, effort: 
     )
 
 
+def _close_model_quiet(model: Any) -> None:
+    if model is None:
+        return
+    from agent.models.stream_lifecycle import close_model_http_clients
+
+    try:
+        close_model_http_clients(model)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _close_extra_models(prepared: Any) -> None:
     extra = getattr(prepared, "owned_extra_models", ())
     if not extra:
         return
-    from agent.models.stream_lifecycle import close_model_http_clients
-
     for extra_model in extra:
-        try:
-            close_model_http_clients(extra_model)
-        except Exception:  # noqa: BLE001
-            pass
+        _close_model_quiet(extra_model)
     try:
         prepared.owned_extra_models = ()
     except Exception:  # noqa: BLE001
@@ -179,21 +185,34 @@ def _close_extra_models(prepared: Any) -> None:
 def rebuild_prepared(
     runner: AgentRunner, *, model: BaseChatModel | None = None, permission_mode: PermissionMode | None = None,
     thread_id: str | None = ..., backend_selection: BackendSelection | None = ...,  # type: ignore[assignment]
+    owns_model: bool | None = None,
 ) -> None:
     mode = permission_mode or runner.configuration.permission_mode
     tid = (runner._runtime.thread_id if runner._runtime is not None else None) if thread_id is ... else thread_id
     chat = model if model is not None else runner._chat_model
+    built_new_chat = False
     if chat is None and runner.settings is not None:
         chat = _build_profile_model(runner, runner.settings.get_profile(runner.configuration.current_model_id), effort=runner.configuration.reasoning_effort, thread_id=tid)
+        built_new_chat = True
     eff_sel = runner.prepared.backend_selection if backend_selection is ... else backend_selection
-    old_prepared = runner.prepared
-    runner.prepared = build_agent(
-        runner._spec, chat, mode, runner._checkpointer, runner.control, runner._pause_condition,
-        interrupt_on_override=runner._custom_interrupt_on if mode is PermissionMode.ASK else None,
-        backend_selection=eff_sel, mcp=runner.mcp, settings=runner.settings, thread_id=tid,
-    )
+    old_prepared, old_chat, old_owned = runner.prepared, runner._chat_model, bool(getattr(runner, "_owns_chat_model", False))
+    try:
+        next_prepared = build_agent(
+            runner._spec, chat, mode, runner._checkpointer, runner.control, runner._pause_condition,
+            interrupt_on_override=runner._custom_interrupt_on if mode is PermissionMode.ASK else None,
+            backend_selection=eff_sel, mcp=runner.mcp, settings=runner.settings, thread_id=tid,
+        )
+    except BaseException:
+        if built_new_chat and chat is not old_chat:
+            _close_model_quiet(chat)
+        raise
+    runner.prepared = next_prepared
     runner._bind_backend_secrets()
     runner._chat_model = chat
+    if chat is not old_chat:
+        runner._owns_chat_model = built_new_chat if owns_model is None else owns_model
+        if old_owned:
+            _close_model_quiet(old_chat)
     if old_prepared is not runner.prepared:
         _close_extra_models(old_prepared)
 
@@ -219,7 +238,12 @@ def ensure_runtime_ready(runner: AgentRunner, thread_id: str | None) -> None:
         and (bool(thread_id) and ApprovalJournal.has_thread(runner._checkpointer, thread_id)) != runner.prepared.approval_guard
     )
     if model is not None or guard_mismatch:
-        runner._rebuild_prepared(model=model, thread_id=thread_id)
+        try:
+            runner._rebuild_prepared(model=model, thread_id=thread_id, owns_model=True if model is not None else None)
+        except BaseException:
+            if model is not None:
+                _close_model_quiet(model)
+            raise
 
 
 def apply_sandbox_mode(runner: AgentRunner, mode: SandboxMode) -> None:
@@ -248,7 +272,12 @@ def apply_restore_plan(runner: AgentRunner, plan: RestorePlan, *, thread_id: str
         model = session_model(runner, thread_id)
     guard_needed = plan.permission_mode is PermissionMode.ASK and bool(thread_id) and ApprovalJournal.has_thread(runner._checkpointer, thread_id)
     if model is not None or plan.permission_mode is not runner.configuration.permission_mode or plan.permission_mode is not runner.prepared.permission_mode or guard_needed != runner.prepared.approval_guard:
-        runner._rebuild_prepared(model=model, permission_mode=plan.permission_mode, thread_id=thread_id)
+        try:
+            runner._rebuild_prepared(model=model, permission_mode=plan.permission_mode, thread_id=thread_id, owns_model=True if model is not None else None)
+        except BaseException:
+            if model is not None:
+                _close_model_quiet(model)
+            raise
     if profile is not None:
         runner.configuration.current_model_id = profile.id
     runner.configuration.reasoning_effort = plan.reasoning_effort
@@ -258,7 +287,7 @@ def apply_restore_plan(runner: AgentRunner, plan: RestorePlan, *, thread_id: str
 def load_and_commit_switch(runner: AgentRunner, info: SessionInfo, lease: SessionLeaseLike | None) -> SessionSnapshot:
     assert runner._runtime is not None
     cfg = runner.configuration
-    prev = (runner._chat_model, cfg.current_model_id, cfg.permission_mode, cfg.pending_model_id, cfg.pending_permission_mode, cfg.reasoning_effort, cfg.pending_reasoning_effort)
+    prev = (runner._chat_model, bool(getattr(runner, "_owns_chat_model", False)), cfg.current_model_id, cfg.permission_mode, cfg.pending_model_id, cfg.pending_permission_mode, cfg.reasoning_effort, cfg.pending_reasoning_effort)
     plan = runner._runtime.restore_plan(info, execution_mode=runner.prepared.execution_mode, auto_available=runner.auto_available())
     try:
         if (snapshot := runner.load_session(info.id)) is None:
@@ -269,8 +298,8 @@ def load_and_commit_switch(runner: AgentRunner, info: SessionInfo, lease: Sessio
         refreshed = runner._runtime.get(info.id)
     except Exception:
         try:
-            old_m, old_id, old_mode, old_pm, old_pp, old_eff, old_peff = prev
-            runner._rebuild_prepared(model=old_m, permission_mode=old_mode)
+            old_m, old_owned, old_id, old_mode, old_pm, old_pp, old_eff, old_peff = prev
+            runner._rebuild_prepared(model=old_m, permission_mode=old_mode, owns_model=old_owned)
             with cfg.lock:
                 cfg.current_model_id, cfg.permission_mode, cfg.pending_model_id, cfg.pending_permission_mode, cfg.reasoning_effort, cfg.pending_reasoning_effort = old_id, old_mode, old_pm, old_pp, old_eff, old_peff
         finally:
@@ -315,66 +344,108 @@ def apply_pending_runtime_config(runner: AgentRunner, handler: RunEventHandler |
     activated_ssh: SSHExecutionBackend | None = None
     replaced_ssh: SSHExecutionBackend | None = None
     failed_ssh: SSHExecutionBackend | None = None
+    old_owned_model: Any = None
+    new_chat: BaseChatModel | None = None
+    old_prepared: Any = None
 
-    with runner.configuration.lock:
-        cfg = runner.configuration
-        model_id, mode, effort, sandbox_mode, ssh_action = cfg.pending_model_id, cfg.pending_permission_mode, cfg.pending_reasoning_effort, cfg.pending_sandbox_mode, cfg.pending_ssh_action
+    cfg = runner.configuration
+    with cfg.lock:
+        snap_model_id = cfg.pending_model_id
+        snap_mode = cfg.pending_permission_mode
+        snap_effort = cfg.pending_reasoning_effort
+        snap_sandbox_mode = cfg.pending_sandbox_mode
+        snap_ssh_action = cfg.pending_ssh_action
+        cur_permission_mode = cfg.permission_mode
+        cur_reasoning_effort = cfg.reasoning_effort
+        cur_model_id = cfg.current_model_id
         mcp_dirty = runner.mcp is not None and runner.mcp.toolset_dirty()
-        if all(v is None for v in (model_id, mode, effort, sandbox_mode, ssh_action)) and not mcp_dirty:
+        if all(v is None for v in (snap_model_id, snap_mode, snap_effort, snap_sandbox_mode, snap_ssh_action)) and not mcp_dirty:
             return
-        profile = runner.current_model()
-        if model_id is not None:
-            try:
-                if runner.settings is None:
-                    raise KeyError(model_id)
-                profile = runner.settings.get_profile(model_id)
-                effort = effort or "default"
-            except KeyError:
-                failures.append(f"Pending model {model_id} is unavailable")
-                model_id = effort = None
-        if effort is not None and effort != "default" and (profile is None or effort not in profile.reasoning_efforts):
-            failures.append(f"Pending reasoning effort {effort} is unavailable; using default")
-            effort = "default"
+        model_id, mode, effort, sandbox_mode, ssh_action = snap_model_id, snap_mode, snap_effort, snap_sandbox_mode, snap_ssh_action
+        prev_prepared, prev_chat, prev_spec = runner.prepared, runner._chat_model, runner._spec
+        prev_owns_chat = bool(getattr(runner, "_owns_chat_model", False))
+        local_sel, local_spec_backend = runner._local_backend_selection, runner._local_spec_backend
 
-        next_exec, next_sel, next_spec_backend = runner.prepared.execution_mode, runner.prepared.backend_selection, runner._spec.backend
-        if ssh_action is not None:
-            kind, payload = ssh_action
-            if kind == "activate":
-                next_exec, next_spec_backend = ExecutionMode.REMOTE_SSH, payload
-                next_sel = BackendSelection(payload, ExecutionMode.REMOTE_SSH, warning=f"Remote SSH ({payload.profile.alias}): no local Bubblewrap sandbox isolation; commands run with remote SSH user permissions.")
-                if (mode or cfg.permission_mode) is PermissionMode.ALLOW:
-                    mode = PermissionMode.ASK
-                    ssh_notices.append(f"Permission downgraded from allow to ask on SSH connect ({payload.profile.alias}); remote SSH has no local bwrap sandbox.")
-            elif kind == "deactivate":
-                next_sel, next_spec_backend = runner._local_backend_selection, runner._local_spec_backend
-                next_exec = next_sel.mode if next_sel is not None else ExecutionMode.CUSTOM
+    profile = runner.current_model()
+    if model_id is not None:
+        try:
+            if runner.settings is None:
+                raise KeyError(model_id)
+            profile = runner.settings.get_profile(model_id)
+            effort = effort or "default"
+        except KeyError:
+            failures.append(f"Pending model {model_id} is unavailable")
+            model_id = effort = None
+    if effort is not None and effort != "default" and (profile is None or effort not in profile.reasoning_efforts):
+        failures.append(f"Pending reasoning effort {effort} is unavailable; using default")
+        effort = "default"
 
-        if mode is PermissionMode.ALLOW and not allow_mode_available(next_exec):
-            failures.append(allow_mode_unavailable_reason(next_exec))
-            mode = None
-        if mode is PermissionMode.AUTO and not permission_available(PermissionMode.AUTO, execution_mode=next_exec, has_deepseek_key=bool(runner._spec.deepseek_api_key)):
-            failures.append(AUTO_FALLBACK_REASON)
-            mode = PermissionMode.ASK
+    next_exec, next_sel, next_spec_backend = prev_prepared.execution_mode, prev_prepared.backend_selection, prev_spec.backend
+    if ssh_action is not None:
+        kind, payload = ssh_action
+        if kind == "activate":
+            next_exec, next_spec_backend = ExecutionMode.REMOTE_SSH, payload
+            next_sel = BackendSelection(payload, ExecutionMode.REMOTE_SSH, warning=f"Remote SSH ({payload.profile.alias}): no local Bubblewrap sandbox isolation; commands run with remote SSH user permissions.")
+            if (mode or cur_permission_mode) is PermissionMode.ALLOW:
+                mode = PermissionMode.ASK
+                ssh_notices.append(f"Permission downgraded from allow to ask on SSH connect ({payload.profile.alias}); remote SSH has no local bwrap sandbox.")
+        elif kind == "deactivate":
+            next_sel, next_spec_backend = local_sel, local_spec_backend
+            next_exec = next_sel.mode if next_sel is not None else ExecutionMode.CUSTOM
 
-        previous = runner.prepared, runner._chat_model, runner._spec
-        target_mode, target_effort = mode or cfg.permission_mode, effort if effort is not None else cfg.reasoning_effort
-        rebuild_ok = False
-        if any((model_id is not None, mode is not None, effort is not None, mcp_dirty, ssh_action is not None)):
-            try:
-                chat = _build_profile_model(runner, profile, effort=target_effort, thread_id=runner.thread_id) if (profile is not None and (model_id is not None or effort is not None)) else runner._chat_model
-                if ssh_action is not None:
-                    runner._spec = replace(runner._spec, backend=next_spec_backend)
-                runner._rebuild_prepared(model=chat, permission_mode=target_mode, backend_selection=next_sel)
-                rebuild_ok = True
-            except Exception as exc:  # noqa: BLE001
-                runner.prepared, runner._chat_model, runner._spec = previous
-                if ssh_action is not None and ssh_action[0] == "activate":
-                    failed_ssh = ssh_action[1]
-                failures.append(str(exc))
-                model_id = mode = effort = None
+    if mode is PermissionMode.ALLOW and not allow_mode_available(next_exec):
+        failures.append(allow_mode_unavailable_reason(next_exec))
+        mode = None
+    if mode is PermissionMode.AUTO and not permission_available(PermissionMode.AUTO, execution_mode=next_exec, has_deepseek_key=bool(prev_spec.deepseek_api_key)):
+        failures.append(AUTO_FALLBACK_REASON)
+        mode = PermissionMode.ASK
 
-        if rebuild_ok:
+    target_mode, target_effort = mode or cur_permission_mode, effort if effort is not None else cur_reasoning_effort
+    need_rebuild = any((model_id is not None, mode is not None, effort is not None, mcp_dirty, ssh_action is not None))
+    rebuild_ok = False
+    built_new_model = False
+    next_prepared = None
+    next_spec = prev_spec
+    if need_rebuild:
+        try:
+            if profile is not None and (model_id is not None or effort is not None):
+                new_chat = _build_profile_model(runner, profile, effort=target_effort, thread_id=runner.thread_id)
+                built_new_model = True
+            else:
+                new_chat = prev_chat
+            if ssh_action is not None:
+                next_spec = replace(prev_spec, backend=next_spec_backend)
+                runner._spec = next_spec
+            runner._rebuild_prepared(
+                model=new_chat, permission_mode=target_mode,
+                backend_selection=next_sel, owns_model=True if built_new_model else None,
+            )
+            next_prepared = runner.prepared
+            rebuild_ok = True
+        except Exception as exc:  # noqa: BLE001
+            runner._spec = prev_spec
+            runner.prepared = prev_prepared
+            runner._chat_model = prev_chat
+            runner._owns_chat_model = prev_owns_chat
+            if built_new_model and new_chat is not prev_chat:
+                _close_model_quiet(new_chat)
+            if ssh_action is not None and ssh_action[0] == "activate":
+                failed_ssh = ssh_action[1]
+            failures.append(str(exc))
+            model_id = mode = effort = None
+
+    with cfg.lock:
+        if rebuild_ok and next_prepared is not None:
             applied_mcp = mcp_dirty
+            old_prepared = runner.prepared
+            runner._spec = next_spec
+            runner.prepared = next_prepared
+            runner._bind_backend_secrets()
+            runner._chat_model = new_chat
+            if built_new_model and new_chat is not prev_chat:
+                runner._owns_chat_model = True
+                if prev_owns_chat:
+                    old_owned_model = prev_chat
             if ssh_action is not None:
                 applied_ssh = True
                 if ssh_action[0] == "activate":
@@ -382,41 +453,62 @@ def apply_pending_runtime_config(runner: AgentRunner, handler: RunEventHandler |
                     replaced_ssh = runner.ssh.commit_active_backend(activated_ssh, session_id=runner.thread_id)
                     cfg.sandbox_mode = activated_ssh.scope
                 elif ssh_action[0] == "deactivate":
-                    try:
-                        ssh_cleanup = runner.ssh.disconnect(stop_services=bool(ssh_action[1]))
-                    except Exception as exc:  # noqa: BLE001
-                        failures.append(f"SSH disconnect cleanup error: {exc}")
                     cfg.sandbox_mode = runner._sandbox_config.mode if runner._sandbox_config is not None else runner._configured_sandbox_mode
-                try:
-                    runner._environment.invalidate(runner.thread_id)
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(f"Environment cache invalidation failed: {exc}")
-            if model_id is not None:
+            if model_id is not None and profile is not None:
                 runner._context_usage_invalidated = True
                 cfg.current_model_id = profile.id
             if mode is not None:
                 cfg.permission_mode = mode
             if effort is not None:
                 cfg.reasoning_effort = effort
-            if runner.session_store is not None:
-                try:
-                    runner.session_store.touch(runner.thread_id, model_id=cfg.current_model_id, permission_mode=target_mode.value, reasoning_effort=target_effort)
-                except Exception as exc:  # noqa: BLE001
-                    failures.append(f"Session metadata update failed: {exc}")
+            committed_model_id = cfg.current_model_id
+        else:
+            committed_model_id = cur_model_id
 
-        if sandbox_mode is not None:
+        if cfg.pending_model_id == snap_model_id:
+            cfg.pending_model_id = None
+        if cfg.pending_permission_mode == snap_mode:
+            cfg.pending_permission_mode = None
+        if cfg.pending_reasoning_effort == snap_effort:
+            cfg.pending_reasoning_effort = None
+        if cfg.pending_sandbox_mode == snap_sandbox_mode:
+            cfg.pending_sandbox_mode = None
+        if cfg.pending_ssh_action is snap_ssh_action:
+            cfg.pending_ssh_action = None
+
+    if rebuild_ok:
+        if old_prepared is not None and old_prepared is not runner.prepared:
+            _close_extra_models(old_prepared)
+        if old_owned_model is not None:
+            _close_model_quiet(old_owned_model)
+        if ssh_action is not None:
+            if ssh_action[0] == "deactivate":
+                try:
+                    ssh_cleanup = runner.ssh.disconnect(stop_services=bool(ssh_action[1]))
+                except Exception as exc:  # noqa: BLE001
+                    failures.append(f"SSH disconnect cleanup error: {exc}")
             try:
-                runner._apply_sandbox_mode(sandbox_mode)
-                applied_sandbox = sandbox_mode
+                runner._environment.invalidate(runner.thread_id)
             except Exception as exc:  # noqa: BLE001
-                failures.append(str(exc))
-        cfg.pending_model_id = cfg.pending_permission_mode = cfg.pending_reasoning_effort = cfg.pending_sandbox_mode = cfg.pending_ssh_action = None
-        if applied_sandbox is not None:
-            cfg.sandbox_mode = applied_sandbox
+                failures.append(f"Environment cache invalidation failed: {exc}")
+        if runner.session_store is not None:
+            try:
+                runner.session_store.touch(runner.thread_id, model_id=committed_model_id, permission_mode=target_mode.value, reasoning_effort=target_effort)
+            except Exception as exc:  # noqa: BLE001
+                failures.append(f"Session metadata update failed: {exc}")
+
+    if sandbox_mode is not None:
         try:
-            runner._save_pending_config()
+            runner._apply_sandbox_mode(sandbox_mode)
+            applied_sandbox = sandbox_mode
+            with cfg.lock:
+                cfg.sandbox_mode = applied_sandbox
         except Exception as exc:  # noqa: BLE001
-            failures.append(f"Failed to clear pending session config: {exc}")
+            failures.append(str(exc))
+    try:
+        runner._save_pending_config()
+    except Exception as exc:  # noqa: BLE001
+        failures.append(f"Failed to clear pending session config: {exc}")
 
     forwards: dict[int, int] = {}
     if activated_ssh is not None and activated_ssh._restore_forwards_on_activate:

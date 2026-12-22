@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from pydantic import Field
 
@@ -112,7 +113,7 @@ def _execute_description(
     else:
         policy = _ASK_POLICY
     guidance = _SEARCH_GUIDANCE if resolve_rg() else _SEARCH_UNAVAILABLE
-    common = _SYNC_COMMON + (_INTERACTIVE_GUIDANCE if interactive_capable else "") + _SECRET_GUIDANCE
+    common = _SYNC_COMMON + ((_INTERACTIVE_GUIDANCE + _SECRET_GUIDANCE) if interactive_capable else "")
     return (common + policy + guidance).replace("{workspace_root}", workspace_root)
 
 
@@ -147,6 +148,12 @@ def build_execute_tool(
     network_by_default = permission is PermissionMode.ALLOW
     interactive_exec = interactive_backend(backend)
 
+    def _validate_timing(timeout: int | None, yield_time: float | None) -> None:
+        if timeout is not None and (isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0):
+            raise ValueError("timeout must be a positive finite number")
+        if yield_time is not None and (isinstance(yield_time, bool) or not isinstance(yield_time, (int, float)) or not math.isfinite(yield_time) or yield_time < 0):
+            raise ValueError("yield_time must be a non-negative finite number")
+
     def execute_interactive(
         command: Annotated[str, Field(description="Shell command to execute.")],
         timeout: Annotated[int | None, Field(description="Maximum process lifetime in seconds. Omit to use the configured timeout.")] = None,
@@ -165,6 +172,7 @@ def build_execute_tool(
         ] = None,
     ) -> tuple[str, dict[str, object]]:
         assert interactive_exec is not None
+        _validate_timing(timeout, yield_time)
         token = set_execute_network(network or network_by_default)
         mode = _stdin_mode(interactive=interactive, tty=tty)
         try:
@@ -182,6 +190,7 @@ def build_execute_tool(
         timeout: Annotated[int | None, Field(description="Maximum process lifetime in seconds. Omit to use the configured timeout.")] = None,
         network: Annotated[bool, Field(description="Enable network access for this command. Always enabled in Allow mode.")] = False,
     ) -> tuple[str, dict[str, object]]:
+        _validate_timing(timeout, None)
         token = set_execute_network(network or network_by_default)
         try:
             response = backend.execute(command, timeout=timeout)
@@ -237,8 +246,8 @@ def build_write_stdin_tool(backend: SandboxBackendProtocol) -> BaseTool:
     ) -> tuple[str, dict[str, object]]:
         from agent.execution.pool import StdinWriteUncertainError
 
-        if yield_time < 0:
-            raise ValueError("yield_time must be non-negative")
+        if isinstance(yield_time, bool) or not isinstance(yield_time, (int, float)) or not math.isfinite(yield_time) or yield_time < 0:
+            raise ValueError("yield_time must be a non-negative finite number")
         if action in {"close", "cancel"} and chars:
             raise ValueError(f"{action} cannot include chars")
         try:

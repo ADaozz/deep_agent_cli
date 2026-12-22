@@ -48,7 +48,7 @@ from agent.models.messages import DeltaHandler, StreamDeltaCallback, merge_strea
 from agent.models.profile import InputKind, ModelProfile
 from agent.models.stream_lifecycle import reset_stream_owner, set_stream_owner
 from agent.redaction import SecretRef
-from agent.runtime.cancellation import set_output_emitter
+from agent.runtime.cancellation import reset_output_emitter, set_output_emitter
 from agent.runtime.configuration import RuntimeConfiguration
 from agent.runtime.contracts import (
     CompactResult,
@@ -219,6 +219,7 @@ class AgentRunner:
         cfg = settings or Settings()
         profile = cfg.get_profile(model_id) if model_id else cfg.active_profile
         self.configuration.current_model_id = profile.id
+        self._owns_chat_model = model is None and prepared is None
         initial_model = model or (
             prepared.model if prepared is not None else build_chat_model(
                 profile, attachment_store=self.attachment_store, trust_env=cfg.trust_env,
@@ -665,8 +666,12 @@ class AgentRunner:
     def _rebuild_prepared(
         self, *, model: BaseChatModel | None = None, permission_mode: PermissionMode | None = None,
         thread_id: str | None = ..., backend_selection: BackendSelection | None = ...,  # type: ignore[assignment]
+        owns_model: bool | None = None,
     ) -> None:
-        rebuild_prepared(self, model=model, permission_mode=permission_mode, thread_id=thread_id, backend_selection=backend_selection)
+        rebuild_prepared(
+            self, model=model, permission_mode=permission_mode,
+            thread_id=thread_id, backend_selection=backend_selection, owns_model=owns_model,
+        )
 
     def _bind_backend_secrets(self) -> None:
         if callable(bind := getattr(self.prepared.backend, "set_secret_provider", None)):
@@ -845,6 +850,11 @@ class AgentRunner:
             for extra_model in extra:
                 close_model_http_clients(extra_model)
             self.prepared.owned_extra_models = ()
+        if self._owns_chat_model and self._chat_model is not None:
+            from agent.models.stream_lifecycle import close_model_http_clients
+
+            close_model_http_clients(self._chat_model)
+            self._owns_chat_model = False
         with self.configuration.lock:
             pending_ssh, self.configuration.pending_ssh_action = self.configuration.pending_ssh_action, None
         self._discard_pending_ssh_action(pending_ssh)
@@ -875,7 +885,7 @@ class AgentRunner:
                 self.session_store.touch(self.thread_id, last_run_status=StopReason.PENDING)
         except Exception:
             for item in notices:
-                self.control.enqueue_notification(item)
+                self.control.notify(item)
             raise
         return self._stream({"messages": [notification_message(i) for i in notices]}, on_delta=on_delta, on_event=on_event)
 
@@ -1161,7 +1171,7 @@ class AgentRunner:
                 payload = result
             _emit(ev, RunEvent(type="tool_output_delta", tool_call_id=tool_call_id, content=content, stream=stream, result=payload, name=name or "execute"))
 
-        set_output_emitter(_emit_tool_output)
+        emitter_tok = set_output_emitter(_emit_tool_output)
         root_tok, att_tok = set_root_session_id(self.thread_id), set_attachment_store(self.attachment_store)
         rec_tok, env_tok, stream_tok = set_recovery_context(self._resume_context), set_environment_cache(self._environment), set_stream_owner(self.control)
         self.secret_store.acquire_redaction_hold()
@@ -1204,7 +1214,7 @@ class AgentRunner:
             observation_scope.reset(scope_tok)
             self._busy = False
             self.control.end_run()
-            set_output_emitter(None)
+            reset_output_emitter(emitter_tok)
             reset_root_session_id(root_tok)
             self.secret_store.release_redaction_hold()
             reset_stream_owner(stream_tok)

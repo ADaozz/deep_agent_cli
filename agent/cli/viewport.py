@@ -15,10 +15,12 @@ from prompt_toolkit.data_structures import Point
 from prompt_toolkit.formatted_text import StyleAndTextTuples, to_formatted_text
 from prompt_toolkit.formatted_text.ansi import _256_colors
 from prompt_toolkit.formatted_text.utils import split_lines
+from rich.cells import cell_len
 from rich.color import Color, ColorType
-from rich.console import Console
+from rich.console import Console, Group
 from rich.segment import Segment
 from rich.style import Style
+from rich.text import Text
 
 ModelT = TypeVar("ModelT")
 
@@ -36,6 +38,9 @@ _CONSOLE_CACHE_LIMIT = 32
 _CONSOLE_CACHE: OrderedDict[int, Console] = OrderedDict()
 _STYLE_CACHE_LIMIT = 4096
 _STYLE_CACHE: dict[Style, str] = {}
+_STYLE_SPEC_CACHE: dict[Any, Style] = {}
+_STYLE_PAIR_PTK_CACHE: dict[tuple[Any, Any], str] = {}
+_NULL_STYLE = Style.null()
 
 
 def console_for_width(width: int) -> Console:
@@ -111,8 +116,126 @@ def rendered_unit_from_ansi(text: str) -> RenderedUnit:
     return RenderedUnit(fragments, len(lines), lines)
 
 
+def _parse_rich_style(spec: Any) -> Style | None:
+    if spec is None or spec == "":
+        return _NULL_STYLE
+    if isinstance(spec, Style):
+        return spec
+    if (cached := _STYLE_SPEC_CACHE.get(spec)) is not None:
+        return cached
+    try:
+        parsed = Style.parse(spec)
+    except Exception:  # noqa: BLE001
+        return None
+    if len(_STYLE_SPEC_CACHE) >= _STYLE_CACHE_LIMIT:
+        _STYLE_SPEC_CACHE.clear()
+    _STYLE_SPEC_CACHE[spec] = parsed
+    return parsed
+
+
+def _style_pair_ptk(base: Any, span: Any) -> str | None:
+    key = (base, span)
+    if (cached := _STYLE_PAIR_PTK_CACHE.get(key)) is not None:
+        return cached
+    b = _parse_rich_style(base)
+    s = _parse_rich_style(span)
+    if b is None or s is None:
+        return None
+    combined = b if s is _NULL_STYLE or s == _NULL_STYLE else (s if b is _NULL_STYLE or b == _NULL_STYLE else b + s)
+    result = rich_style_to_ptk(combined)
+    if len(_STYLE_PAIR_PTK_CACHE) >= _STYLE_CACHE_LIMIT:
+        _STYLE_PAIR_PTK_CACHE.clear()
+    _STYLE_PAIR_PTK_CACHE[key] = result
+    return result
+
+
+def _try_render_text_unit_fast(renderable: Any, width: int) -> RenderedUnit | None:
+    if isinstance(renderable, Text):
+        items: Sequence[Any] = (renderable,)
+    elif isinstance(renderable, Group):
+        raw_items = renderable.renderables
+        if not raw_items or not all(isinstance(r, Text) for r in raw_items):
+            return None
+        items = raw_items
+    else:
+        return None
+    ptk_lines: list[StyleAndTextTuples] = []
+    for item in items:
+        if item.overflow == "ellipsis" or item.justify is not None or item.no_wrap is True or item.end != "\n":
+            return None
+        plain = item.plain
+        if (
+            "\n" in plain or "\r" in plain or "\t" in plain
+            or "\x1b" in plain or "\x9b" in plain or "\x01" in plain
+            or "\u26a0\ufe0f" in plain
+        ):
+            return None
+        plen = len(plain)
+        if plen > width:
+            return None
+        if plen and not plain.isascii() and plen * 2 > width and cell_len(plain) > width:
+            return None
+        base = item.style
+        base_ptk = _style_pair_ptk(base, "")
+        if base_ptk is None:
+            return None
+        spans = item._spans
+        if not spans:
+            ptk_lines.append([(base_ptk, plain)] if plain else [])
+            continue
+        row: StyleAndTextTuples = []
+        last_style: str | None = None
+        last_text = ""
+        pos = 0
+        for sp in spans:
+            s_start, s_end = sp.start, sp.end
+            if s_start < pos or s_end < s_start or s_end > plen:
+                return None
+            if s_start > pos:
+                chunk = plain[pos:s_start]
+                if last_style is None:
+                    last_style, last_text = base_ptk, chunk
+                elif base_ptk == last_style:
+                    last_text += chunk
+                else:
+                    row.append((last_style, last_text))
+                    last_style, last_text = base_ptk, chunk
+            if s_end > s_start:
+                sp_ptk = _style_pair_ptk(base, sp.style)
+                if sp_ptk is None:
+                    return None
+                chunk = plain[s_start:s_end]
+                if last_style is None:
+                    last_style, last_text = sp_ptk, chunk
+                elif sp_ptk == last_style:
+                    last_text += chunk
+                else:
+                    row.append((last_style, last_text))
+                    last_style, last_text = sp_ptk, chunk
+            pos = s_end
+        if pos < plen:
+            chunk = plain[pos:]
+            if last_style is None:
+                last_style, last_text = base_ptk, chunk
+            elif base_ptk == last_style:
+                last_text += chunk
+            else:
+                row.append((last_style, last_text))
+                last_style, last_text = base_ptk, chunk
+        if last_style is not None:
+            row.append((last_style, last_text))
+        ptk_lines.append(row)
+    while len(ptk_lines) > 1 and not ptk_lines[-1]:
+        ptk_lines.pop()
+    lines_tuple = tuple(ptk_lines) if ptk_lines else ([],)
+    return RenderedUnit([], len(lines_tuple), lines_tuple)
+
+
 def render_rich_unit(renderable: Any, width: int) -> RenderedUnit:
-    console = console_for_width(width)
+    clamped = max(1, int(width))
+    if (fast := _try_render_text_unit_fast(renderable, clamped)) is not None:
+        return fast
+    console = console_for_width(clamped)
     segments = list(console.render(renderable, console.options))
     for seg in segments:
         if not seg.control and ("\x1b" in seg.text or "\x9b" in seg.text or "\x01" in seg.text):
@@ -166,6 +289,7 @@ class RenderUnit(Generic[ModelT]):
     click_target: tuple[str, str] | None = None
     click_first_row_only: bool = False
     prepare_fingerprint: Any = None
+    height_fingerprint: Any = None
 
 
 @dataclass(frozen=True)
@@ -237,11 +361,13 @@ class VirtualRenderer:
     def width(self) -> int:
         return self._width
 
+    @staticmethod
+    def _height_fingerprint(unit: RenderUnit[Any]) -> Any:
+        return unit.fingerprint if unit.height_fingerprint is None else unit.height_fingerprint
+
     def set_width(self, width: int) -> bool:
         if width == self._width:
             return False
-        for key, (owner, fp, rendered) in self._rendered.items():
-            self._last_heights[key] = (owner, fp, rendered.line_count)
         self._rendered.clear()
         self._width = width
         return True
@@ -257,7 +383,8 @@ class VirtualRenderer:
 
     def estimated_height(self, unit: RenderUnit[Any]) -> int:
         c = self._last_heights.get(unit.key)
-        if c is not None and same_owner(c[0], unit.owner) and c[1] == unit.fingerprint and c[2] >= 1:
+        hfp = self._height_fingerprint(unit)
+        if c is not None and same_owner(c[0], unit.owner) and c[1] == hfp and c[2] >= 1:
             return c[2]
         return max(1, int(unit.estimated_lines))
 
@@ -278,7 +405,7 @@ class VirtualRenderer:
             self._post_render(unit, rendered)
         if width == self._width:
             self._rendered[unit.key] = (unit.owner, unit.fingerprint, rendered)
-        self._last_heights[unit.key] = (unit.owner, unit.fingerprint, rendered.line_count)
+        self._last_heights[unit.key] = (unit.owner, self._height_fingerprint(unit), rendered.line_count)
         return rendered
 
     def build_document(

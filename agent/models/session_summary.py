@@ -63,7 +63,7 @@ async def generate_session_summary(
         except Exception:
             pass
         try:
-            await asyncio.wait_for(model.http_async_client.aclose(), timeout=1)
+            await asyncio.shield(asyncio.wait_for(model.http_async_client.aclose(), timeout=1.0))
         except Exception:
             # The request outcome/cancellation must not be replaced by a cleanup failure.
             pass

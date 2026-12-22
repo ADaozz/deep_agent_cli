@@ -105,6 +105,9 @@ class MCPManager:
                     continue
                 affected.append(server_name)
                 self._versions[server_name] = self._versions.get(server_name, 0) + 1
+                for (sid, _ep), ev in list(self._attempt_cancels.items()):
+                    if sid == id(state.config):
+                        ev.set()
                 if state.client is not None:
                     self._retired.append(state.client)
                     state.client = None
@@ -118,17 +121,21 @@ class MCPManager:
         return affected
 
     def _authorize_server_secrets(self, server: MCPServerConfig) -> None:
-        if self._secret_store is None:
+        with self._lock:
+            store = self._secret_store
+        if store is None:
             return
         consumer = mcp_secret_consumer(server)
         for cred in mcp_secret_names(server):
             try:
-                self._secret_store.authorize_consumer(cred, consumer, expected_scope="host", session_id=None)
+                store.authorize_consumer(cred, consumer, expected_scope="host", session_id=None)
             except Exception:  # noqa: BLE001
                 continue
 
     def _revoke_server_secrets(self, server: MCPServerConfig) -> None:
-        if self._secret_store is None or not callable(revoke := getattr(self._secret_store, "revoke_consumer", None)):
+        with self._lock:
+            store = self._secret_store
+        if store is None or not callable(revoke := getattr(store, "revoke_consumer", None)):
             return
         consumer = mcp_secret_consumer(server)
         for cred in mcp_secret_names(server):
@@ -326,6 +333,7 @@ class MCPManager:
                     self._document.invalid[name] = removed_inv
                 return MCPResult(False, False, f"Could not save MCP config: {exc.strerror or exc}")
             self._versions[name] = self._versions.get(name, 0) + 1
+            self._oauth_browser_attempts.pop(name, None)
             if removed_srv is not None:
                 for (sid, _ep), ev in list(self._attempt_cancels.items()):
                     if sid == id(removed_srv):
@@ -379,7 +387,8 @@ class MCPManager:
 
     def snapshot_trusted_tools(self, revision: int) -> frozenset[str]:
         with self._lock:
-            return self._snapshots[revision].trusted_tools
+            snap = self._snapshots.get(revision)
+            return snap.trusted_tools if snap is not None else frozenset()
 
     def snapshot_includes_mcp(self, revision: int) -> bool:
         with self._lock:
@@ -436,11 +445,16 @@ class MCPManager:
                 *(c for snap in self._snapshots.values() for c in snap.clients),
             ]
             self._snapshots.clear()
+            self._published_clients.clear()
             self._retired.clear()
             for s in self._states.values():
                 s.client = None
                 if s.status is ServerStatus.CONNECTED:
                     s.status = ServerStatus.DISCONNECTED
+        try:
+            atexit.unregister(self.close)
+        except Exception:  # noqa: BLE001
+            pass
         self._close_clients(clients)
         self._bridge.shutdown()
 
@@ -570,11 +584,10 @@ class MCPManager:
             else:
                 await asyncio.gather(*(close_client(c) for c in unique), return_exceptions=True)
 
-        coro = _close_all()
         try:
-            self._bridge.call(coro, timeout=5)
+            self._bridge.call(_close_all(), timeout=5)
         except Exception:  # noqa: BLE001
-            coro.close()
+            pass
 
 
 def _warning_summary(state: ServerState) -> str:

@@ -17,7 +17,7 @@ from typing import Any
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMessage
 
 from agent.context.budget import extract_message_text
-from agent.context.contracts import StructuredTaskState
+from agent.context.contracts import StructuredTaskState, _escape_runtime_tags
 from agent.context.policies.deduplicate import norm_path
 from agent.context.projection import is_summary_message
 from agent.core.error_taxonomy import classify_error_category
@@ -340,12 +340,12 @@ def render_live_overlay(
     ]
     if execs:
         lines.append("Running processes:")
-        lines.extend(f"- {item}" for item in execs)
+        lines.extend(f"- {_escape_runtime_tags(item)}" for item in execs)
     if tasks:
         lines.append("Running subagent tasks:")
-        lines.extend(f"- {item}" for item in tasks)
+        lines.extend(f"- {_escape_runtime_tags(item)}" for item in tasks)
     if pending_interaction:
-        lines.append(f"Pending interaction: {pending_interaction}")
+        lines.append(f"Pending interaction: {_escape_runtime_tags(pending_interaction)}")
     lines.append("</runtime_live_state>")
     return "\n".join(lines)
 

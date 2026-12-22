@@ -177,12 +177,12 @@ class SubAgentManager:
         for item in finished[: max(0, len(finished) - FINISHED_TASK_LIMIT)]:
             del self._tasks[item.run_id]
 
-    def record_terminal(self, run_id: str, status: str, result: str, elapsed_seconds: float | None) -> bool:
+    def record_terminal(self, run_id: str, status: str, result: str, elapsed_seconds: float | None, *, emit_notify: bool = True) -> dict[str, Any] | None:
         notice: dict[str, Any] | None = None
         with self._lock:
             task = self._tasks.get(run_id)
-            if task is None or task.done.is_set():
-                return False
+            if task is None or task.discarded or task.done.is_set():
+                return None
             task.status, task.result = status, result  # type: ignore[assignment]
             if elapsed_seconds is not None:
                 task.elapsed_seconds = elapsed_seconds
@@ -190,10 +190,9 @@ class SubAgentManager:
             task.done.set()
             if notify:
                 notice = {"run_id": task.run_id, "tool_call_id": task.tool_call_id, "parent_run_id": task.parent_run_id, "status": status, "content": result}
-        if notice is not None:
+        if notice is not None and emit_notify:
             self.parent.notify(notice)
-            return True
-        return False
+        return notice
 
     def task(self, run_id: str, parent: str) -> TaskRecord | None:
         with self._lock:

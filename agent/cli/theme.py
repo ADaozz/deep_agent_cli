@@ -84,6 +84,7 @@ def _is_valid_style(value: str) -> bool:
     return True
 
 
+@lru_cache(maxsize=512)
 def to_ptk_color(color: str) -> str:
     token = color.strip()
     low = token.lower()
@@ -94,6 +95,7 @@ def to_ptk_color(color: str) -> str:
     return _RICH_TO_PTK_COLORS.get(low, low if low in _PTK_TO_RICH_COLORS else token)
 
 
+@lru_cache(maxsize=512)
 def to_rich_color(color: str) -> str:
     token = color.strip()
     low = token.lower()
@@ -104,37 +106,54 @@ def to_rich_color(color: str) -> str:
     return _PTK_TO_RICH_COLORS.get(low, low if low in _RICH_TO_PTK_COLORS else token)
 
 
+def _parse_style_tokens(
+    style: str,
+    color_fn: Callable[[str], str],
+    *,
+    bg_prefix: str,
+    parts: list[str],
+    allow_negation: bool = False,
+) -> list[str]:
+    tokens = style.strip().split() if style else []
+    i = 0
+    while i < len(tokens):
+        tok, low = tokens[i], tokens[i].lower()
+        if low == "on" and i + 1 < len(tokens):
+            if c := color_fn(tokens[i + 1]):
+                parts.append(f"{bg_prefix}{c}")
+            i += 2
+            continue
+        if low.startswith("bg:"):
+            if c := color_fn(tok[3:]):
+                parts.append(f"{bg_prefix}{c}")
+        elif low.startswith("fg:"):
+            if c := color_fn(tok[3:]):
+                parts.append(c)
+        elif allow_negation and low in {"nobold", "noitalic", "nounderline", "noreverse"}:
+            negated = low[2:]
+            parts = [p for p in parts if p != negated]
+        elif low in _VALID_STYLE_MODIFIERS:
+            parts.append(low)
+        elif c := color_fn(tok):
+            parts.append(c)
+        i += 1
+    return parts
+
+
+@lru_cache(maxsize=512)
 def to_ptk_style(style: str, *, bg: str = "", fg: str = "", extra: str = "") -> str:
     parts: list[str] = []
     if bg and (c := to_ptk_color(bg)):
         parts.append(f"bg:{c}")
     if fg and (c := to_ptk_color(fg)):
         parts.append(c)
-    tokens = style.strip().split() if style else []
-    i = 0
-    while i < len(tokens):
-        tok, low = tokens[i], tokens[i].lower()
-        if low == "on" and i + 1 < len(tokens):
-            if c := to_ptk_color(tokens[i + 1]):
-                parts.append(f"bg:{c}")
-            i += 2
-            continue
-        if low.startswith("bg:"):
-            if c := to_ptk_color(tok[3:]):
-                parts.append(f"bg:{c}")
-        elif low.startswith("fg:"):
-            if c := to_ptk_color(tok[3:]):
-                parts.append(c)
-        elif low in _VALID_STYLE_MODIFIERS:
-            parts.append(low)
-        elif c := to_ptk_color(tok):
-            parts.append(c)
-        i += 1
+    parts = _parse_style_tokens(style, to_ptk_color, bg_prefix="bg:", parts=parts)
     if extra:
         parts.extend(extra.split())
     return " ".join(p for p in parts if p)
 
 
+@lru_cache(maxsize=512)
 def to_rich_style(style: str, *, fg: str = "", bg: str = "", bold: bool = False, italic: bool = False) -> str:
     parts: list[str] = []
     if bold:
@@ -145,29 +164,7 @@ def to_rich_style(style: str, *, fg: str = "", bg: str = "", bold: bool = False,
         parts.append(c)
     if bg and (c := to_rich_color(bg)):
         parts.append(f"on {c}")
-    tokens = style.strip().split() if style else []
-    i = 0
-    while i < len(tokens):
-        tok, low = tokens[i], tokens[i].lower()
-        if low == "on" and i + 1 < len(tokens):
-            if c := to_rich_color(tokens[i + 1]):
-                parts.append(f"on {c}")
-            i += 2
-            continue
-        if low.startswith("bg:"):
-            if c := to_rich_color(tok[3:]):
-                parts.append(f"on {c}")
-        elif low.startswith("fg:"):
-            if c := to_rich_color(tok[3:]):
-                parts.append(c)
-        elif low in {"nobold", "noitalic", "nounderline", "noreverse"}:
-            negated = low[2:]
-            parts = [p for p in parts if p != negated]
-        elif low in _VALID_STYLE_MODIFIERS:
-            parts.append(low)
-        elif c := to_rich_color(tok):
-            parts.append(c)
-        i += 1
+    parts = _parse_style_tokens(style, to_rich_color, bg_prefix="on ", parts=parts, allow_negation=True)
     return " ".join(p for p in parts if p)
 
 
@@ -357,16 +354,33 @@ _TOKEN_GROUPS: tuple[tuple[str, tuple[Any, ...]], ...] = (
 )
 
 
+def _to_pygments_color(color: str) -> str:
+    token = color.strip()
+    if not token:
+        return ""
+    low = token.lower()
+    if _HEX_RE.match(token) or low.startswith("ansi"):
+        return low
+    if low == "default":
+        return ""
+    return _RICH_TO_PTK_COLORS.get(low, token)
+
+
 def _synthesize_pygments_style(style_name: str, cls_name: str, syntax: SyntaxPalette) -> type[PygmentsStyle]:
-    styles: dict[Any, str] = {tok: getattr(syntax, attr) for attr, toks in _TOKEN_GROUPS for tok in toks}
-    styles[Generic.Emph] = f"italic {syntax.control}".strip()
-    kw_bold = f"bold {syntax.keyword}".strip()
+    styles: dict[Any, str] = {tok: _to_pygments_color(getattr(syntax, attr)) for attr, toks in _TOKEN_GROUPS for tok in toks}
+    control = _to_pygments_color(syntax.control)
+    keyword = _to_pygments_color(syntax.keyword)
+    styles[Generic.Emph] = f"italic {control}".strip()
+    kw_bold = f"bold {keyword}".strip()
     styles[Generic.Heading] = styles[Generic.Strong] = styles[Generic.Subheading] = kw_bold
+    bg = _to_pygments_color(syntax.bg)
+    hl = _to_pygments_color(syntax.highlight)
+    fg = _to_pygments_color(syntax.fg)
     return type(cls_name, (PygmentsStyle,), {
         "name": style_name,
-        "background_color": syntax.bg or "#000000",
-        "highlight_color": syntax.highlight or "#264F78",
-        "line_number_color": syntax.fg or "#D4D4D4",
+        "background_color": bg or "#000000",
+        "highlight_color": hl or "#264F78",
+        "line_number_color": fg or "#D4D4D4",
         "styles": styles,
     })
 
@@ -752,11 +766,12 @@ def _merge_theme(
 
     if raw.get("extends"):
         tokens = base_theme.tokens
-        if palette_raw:
+        if palette_raw or appearance != base_theme.appearance:
             derived = derive_tokens_from_palette(palette, appearance=appearance)
+            keys = set(_PALETTE_PROPAGATION.keys()) if appearance != base_theme.appearance else palette_raw
             propagated = {
                 tok: getattr(derived, tok)
-                for pkey in palette_raw
+                for pkey in keys
                 for tok in _PALETTE_PROPAGATION.get(pkey, ())
             }
             if propagated:

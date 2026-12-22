@@ -188,26 +188,41 @@ class ApprovalJournal:
     def claim(self, key, before, fingerprint, *, interactive: bool = False):
         after = before if interactive else "started"
         with self.lock, self.conn:
-            if self.conn.execute("UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=? AND policy_fingerprint=?", (after, key, before, fingerprint)).rowcount:
+            if self.conn.execute("UPDATE auto_approval SET execution=? WHERE call_key=? AND execution=? AND policy_fingerprint IS ?", (after, key, before, fingerprint)).rowcount:
                 return None
             row = self.conn.execute("SELECT execution FROM auto_approval WHERE call_key=?", (key,)).fetchone()
             return _STALE if (row and row[0] == before) else _REPLAY
 
-    def claim_batch(self, items: list[tuple[str, str]], fingerprint: str) -> dict[str, str]:
+    def claim_batch(self, items: list[tuple[str, str]], fingerprint: str | None) -> dict[str, str]:
         if not items:
             return {}
-        with self.lock, self.conn:
-            errors: dict[str, str] = {}
-            for key, before in items:
-                row = self.conn.execute("SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?", (key,)).fetchone()
-                if row and row[0] == before and row[1] == fingerprint:
-                    continue
-                errors[key] = _STALE if (row and row[0] == before) else _REPLAY
-            if errors:
-                return errors
-            for key, before in items:
-                self.conn.execute("UPDATE auto_approval SET execution='started' WHERE call_key=? AND execution=? AND policy_fingerprint=?", (key, before, fingerprint))
-            return {}
+        with self.lock:
+            if not self.conn.in_transaction:
+                self.conn.execute("BEGIN IMMEDIATE")
+            try:
+                errors: dict[str, str] = {}
+                for key, before in items:
+                    row = self.conn.execute("SELECT execution, policy_fingerprint FROM auto_approval WHERE call_key=?", (key,)).fetchone()
+                    if row and row[0] == before and row[1] == fingerprint:
+                        continue
+                    errors[key] = _STALE if (row and row[0] == before) else _REPLAY
+                if errors:
+                    self.conn.rollback()
+                    return errors
+                for key, before in items:
+                    updated = self.conn.execute(
+                        "UPDATE auto_approval SET execution='started' WHERE call_key=? AND execution=? AND policy_fingerprint IS ?",
+                        (key, before, fingerprint),
+                    ).rowcount
+                    if updated != 1:
+                        self.conn.rollback()
+                        return {key: _STALE}
+                self.conn.commit()
+                return {}
+            except Exception:
+                if self.conn.in_transaction:
+                    self.conn.rollback()
+                raise
 
 
 def _call_key(thread, role, message, call) -> str:

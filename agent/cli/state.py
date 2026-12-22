@@ -129,10 +129,10 @@ class CliState:
     session_id: str = ""
     _tool_index: dict[str, ToolBlock] = field(default_factory=dict, repr=False, compare=False)
     _exec_index: dict[str, ToolBlock] = field(default_factory=dict, repr=False, compare=False)
-    _index_sig: tuple[int, int] = field(default=(0, 0), repr=False, compare=False)
+    _index_sig: tuple[int, int, int] = field(default=(0, 0, 0), repr=False, compare=False)
 
     def _sync_tool_index(self) -> None:
-        sig = (id(self.blocks), len(self.blocks))
+        sig = (id(self.blocks), len(self.blocks), id(self.blocks[-1]) if self.blocks else 0)
         if self._index_sig == sig:
             return
         self._tool_index.clear()
@@ -151,7 +151,7 @@ class CliState:
 
     def _index_tool(self, block: ToolBlock) -> None:
         self._register_tool(block)
-        self._index_sig = (id(self.blocks), len(self.blocks))
+        self._index_sig = (id(self.blocks), len(self.blocks), id(self.blocks[-1]) if self.blocks else 0)
 
     @property
     def subagent_count(self) -> int:
@@ -589,7 +589,12 @@ class CliState:
         return next((b for b in reversed(self.blocks) if isinstance(b, ToolBlock) and b.status == "running"), None)
 
     def _has_assistant_text(self, text: str) -> bool:
-        return any(isinstance(b, MessageBlock) and b.kind == "assistant" and b.content == text for b in self.blocks)
+        for b in reversed(self.blocks):
+            if isinstance(b, TurnSummaryBlock) or (isinstance(b, MessageBlock) and b.kind == "user"):
+                break
+            if isinstance(b, MessageBlock) and b.kind == "assistant" and b.content == text:
+                return True
+        return False
 
 
 def _interaction_settlement(result: Any) -> Callable[[ToolBlock], str]:

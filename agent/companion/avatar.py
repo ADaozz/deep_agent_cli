@@ -149,9 +149,12 @@ class Avatar:
             self.pending.cancel()
             self.pending = None
         if self.uploaded:
-            app.output.write_raw("".join(kitty_delete(i, free=True) for i in self.uploaded))
+            try:
+                app.output.write_raw("".join(kitty_delete(i, free=True) for i in self.uploaded))
+                app.output.flush()
+            except OSError:
+                pass
             self.uploaded.clear()
-            app.output.flush()
         if self.timer:
             self.timer.cancel()
             self.timer = None
@@ -289,8 +292,12 @@ class Avatar:
             if payload is None:
                 return
             start = monotonic()
-            app.output.write_raw(f"{ESC}7{ESC}[{key.y+1};{key.x+1}H{payload}{ESC}8")
-            app.output.flush()
+            try:
+                app.output.write_raw(f"{ESC}7{ESC}[{key.y+1};{key.x+1}H{payload}{ESC}8")
+                app.output.flush()
+            except OSError:
+                self.protocol = None
+                return
             self.shown = key
             if monotonic() - start >= CLIPS[name][2]:
                 self._slow_frames += 1

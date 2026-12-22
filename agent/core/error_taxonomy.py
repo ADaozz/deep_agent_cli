@@ -118,7 +118,7 @@ def is_context_overflow_error(exc: BaseException) -> bool:
         status = _exception_status_code(cur)
         if status == 413:
             return True
-        if status in _OVERFLOW_TEXT_STATUS_CODES:
+        if status in _OVERFLOW_TEXT_STATUS_CODES or status is None:
             detail = f"{cur} {_exception_error_code(cur)}"
             if is_context_overflow_message(detail):
                 return True

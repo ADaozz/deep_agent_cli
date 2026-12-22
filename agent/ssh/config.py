@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
+import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 from typing import Any, Literal
 
-from agent.core.io_atomic import atomic_write_bytes
+from agent.core.io_atomic import atomic_write_bytes, open_private_dir, read_private_text
 from agent.secrets.store import RESERVED_SECRET_NAMES, validate_secret_name
 
 SSHScope = Literal["restricted", "full-access"]
@@ -211,15 +214,34 @@ class SSHConfigStore:
         self.directory = (config_dir or (Path.home() / ".deep-agent")).expanduser()
         self.path = self.directory / "ssh.json"
 
+    @contextmanager
+    def _locked(self):
+        dir_fd = open_private_dir(self.directory, mode=0o700, create=True)
+        try:
+            lock_fd = os.open(
+                ".ssh.json.lock",
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                0o600,
+                dir_fd=dir_fd,
+            )
+        finally:
+            os.close(dir_fd)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
     def load(self) -> tuple[dict[str, SSHHostProfile], dict[str, str]]:
         if not self.path.exists():
             return {}, {}
         if self.path.is_symlink():
             return {}, {"_file": f"Refusing symlinked SSH config: {self.path}"}
         try:
-            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "r", encoding="utf-8") as h:
-                raw = json.load(h)
+            raw = json.loads(read_private_text(self.path, max_bytes=2 * 1024 * 1024))
         except (OSError, ValueError) as exc:
             return {}, {"_file": f"Failed to read {self.path}: {exc}"}
         if not isinstance(raw, dict):
@@ -244,28 +266,38 @@ class SSHConfigStore:
         payload = {"version": 1, "hosts": {a: p.to_json() for a, p in sorted(profiles.items())}}
         atomic_write_bytes(self.path, (json.dumps(payload, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), mode=0o600)
 
+    def _load_strict(self) -> dict[str, SSHHostProfile]:
+        profiles, errors = self.load()
+        if errors:
+            detail = "; ".join(f"{k}: {v}" for k, v in sorted(errors.items()))
+            raise SSHConfigError(f"Refusing to overwrite {self.path} with existing errors: {detail}")
+        return profiles
+
     def upsert(self, profile: SSHHostProfile) -> SSHHostProfile:
         saved = replace(profile, source="saved")
-        profiles, _ = self.load()
-        profiles[saved.alias] = saved
-        self.save(profiles)
+        with self._locked():
+            profiles = self._load_strict()
+            profiles[saved.alias] = saved
+            self.save(profiles)
         return saved
 
     def remove(self, alias: str) -> bool:
-        profiles, _ = self.load()
-        if alias not in profiles:
-            return False
-        del profiles[alias]
-        self.save(profiles)
+        with self._locked():
+            profiles = self._load_strict()
+            if alias not in profiles:
+                return False
+            del profiles[alias]
+            self.save(profiles)
         return True
 
     def update_host_key_fingerprint(self, alias: str, fingerprint: str) -> SSHHostProfile | None:
-        profiles, _ = self.load()
-        if (current := profiles.get(alias)) is None:
-            return None
-        updated = replace(current, host_key_fingerprint=fingerprint)
-        profiles[alias] = updated
-        self.save(profiles)
+        with self._locked():
+            profiles = self._load_strict()
+            if (current := profiles.get(alias)) is None:
+                return None
+            updated = replace(current, host_key_fingerprint=fingerprint)
+            profiles[alias] = updated
+            self.save(profiles)
         return updated
 
 
@@ -305,10 +337,17 @@ def discover_ssh_config_aliases(ssh_config_path: Path | None = None, *, _depth: 
 
 
 def _split_remote_dir(spec: str) -> tuple[str, str | None]:
+    best_pos = -1
+    best_marker = ""
+    best_prefix = ""
     for marker, prefix in ((":/", "/"), (":~", "~")):
-        if marker in spec:
-            head, tail = spec.split(marker, 1)
-            return head, prefix + tail
+        pos = spec.find(marker)
+        if pos != -1 and (best_pos == -1 or pos < best_pos):
+            best_pos, best_marker, best_prefix = pos, marker, prefix
+    if best_pos != -1:
+        head = spec[:best_pos]
+        tail = spec[best_pos + len(best_marker) :]
+        return head, best_prefix + tail
     return spec, None
 
 
@@ -338,6 +377,12 @@ def parse_ssh_spec(raw: str, *, saved: Mapping[str, SSHHostProfile] = (), ssh_co
             port = validate_port(rest[1:])
         elif rest:
             raise SSHConfigError(f"Unexpected suffix after IPv6 host in {raw!r}")
+    elif host_port.count(":") > 1:
+        try:
+            ipaddress.IPv6Address(host_port)
+        except ValueError as exc:
+            raise SSHConfigError(f"IPv6 address with port must use brackets like [::1]:22 in {raw!r}") from exc
+        host = host_port
     elif ":" in host_port:
         host_part, port_part = host_port.rsplit(":", 1)
         if not port_part.isdigit():

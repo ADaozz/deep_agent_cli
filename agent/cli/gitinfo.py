@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 import os
+import signal
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -51,6 +52,7 @@ class GitProbe:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C"},
+                start_new_session=True,
             ))
             # Cancellation during spawn must not lose ownership of the child.
             process = await asyncio.shield(spawn)
@@ -76,9 +78,15 @@ class GitProbe:
             if process is not None:
                 if process.returncode is None:
                     try:
-                        process.kill()
-                    except ProcessLookupError:
-                        pass
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError, OSError):
+                        try:
+                            process.kill()
+                        except ProcessLookupError:
+                            pass
                 # wait() alone does not drain/close subprocess pipe transports.
-                await process.communicate()
+                try:
+                    await asyncio.wait_for(process.communicate(), timeout=2.0)
+                except (TimeoutError, OSError):
+                    pass
         return self.summary

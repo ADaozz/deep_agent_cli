@@ -191,7 +191,32 @@ def _observation(obs, status: str, source: str, details: CallDetails) -> ToolCal
     return ToolCallView(row["tool_call_id"], row.get("tool_name") or "tool", status, source, **{k: row[k] for k in _OBS_FIELDS if k in row}, details=details)
 
 
-def observation_views(timeline, live_calls=None, cache=None) -> dict[tuple[str, str], ToolCallView]:
+def _redact_cached(value: Any, secrets) -> Any:
+    if not secrets:
+        return value
+    if isinstance(value, str):
+        return redact_diagnostic_text(value, secrets)
+    if isinstance(value, Mapping):
+        return {(_redact_cached(k, secrets) if isinstance(k, str) else k): _redact_cached(v, secrets) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_cached(v, secrets) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_cached(v, secrets) for v in value)
+    return value
+
+
+def _redact_details(details: CallDetails, secrets) -> CallDetails:
+    if not secrets:
+        return details
+    args = _redact_cached(details.arguments, secrets)
+    excerpt = redact_diagnostic_text(details.output_excerpt, secrets) if details.output_excerpt else ""
+    redacted = details.arguments_redacted or args != details.arguments
+    if args == details.arguments and excerpt == details.output_excerpt and redacted == details.arguments_redacted:
+        return details
+    return replace(details, arguments=args, output_excerpt=excerpt, arguments_redacted=redacted)
+
+
+def observation_views(timeline, live_calls=None, cache=None, *, secrets=()) -> dict[tuple[str, str], ToolCallView]:
     views: dict[tuple[str, str], ToolCallView] = {}
 
     def _add(obs, source: str, status: str | None = None) -> None:
@@ -203,6 +228,8 @@ def observation_views(timeline, live_calls=None, cache=None) -> dict[tuple[str, 
             return
         key = row.get("run_id", ""), row["tool_call_id"]
         details = (cache or {}).get(key)
+        if details is not None and secrets:
+            details = _redact_details(details, secrets)
         views[key] = _observation(obs, status or row.get("outcome") or "unknown", "live" if details is not None else source, details or CallDetails())
 
     if timeline is not None:
@@ -368,8 +395,8 @@ def build_session_inspector(*, load_blocks, companion_provider, secrets=()):
     def _prepare(**args):
         companion = companion_provider()
         thread, generation = companion.thread, companion.session_generation
-        observations = observation_views(companion.timeline, cache=companion.call_cache)
         secret_vals = tuple(secrets() if callable(secrets) else secrets) + companion.secrets
+        observations = observation_views(companion.timeline, cache=companion.call_cache, secrets=secret_vals)
 
         def _inspect(budget=None):
             def _current() -> bool:

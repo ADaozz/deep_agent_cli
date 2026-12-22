@@ -100,7 +100,10 @@ def apply_edit_batch(
     ops: Sequence[EditOp],
 ) -> tuple[str, tuple[EditOpOutcome, ...]] | tuple[int, str]:
     """Apply ``ops`` sequentially in memory; return ``(new_content, outcomes)`` or ``(failed_index, error)``."""
-    current = content
+    crlf_count = content.count("\r\n")
+    lf_only_count = content.count("\n") - crlf_count
+    use_crlf = crlf_count > 0 and crlf_count >= lf_only_count
+    current = content.replace("\r\n", "\n").replace("\r", "\n")
     outcomes: list[EditOpOutcome] = []
     for index, op in enumerate(ops):
         old_s = op.old_string.replace("\r\n", "\n").replace("\r", "\n")
@@ -117,6 +120,8 @@ def apply_edit_batch(
         next_content = current.replace(old_s, new_s)
         outcomes.append(EditOpOutcome(start_lines=tuple(lines), occurrences=occurrences))
         current = next_content
+    if use_crlf:
+        current = current.replace("\n", "\r\n")
     return current, tuple(outcomes)
 
 

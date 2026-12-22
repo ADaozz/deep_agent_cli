@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from typing import Any, Literal
 
@@ -23,7 +23,7 @@ class ModelProfile:
 
     id: str
     model: str
-    api_key: str = "sk-local"
+    api_key: str = field(default="sk-local", repr=False)
     base_url: str = "http://localhost:8000/v1"
     input: tuple[InputKind, ...] = ("text",)
     api: Literal["responses", "chat_completions"] = "responses"
@@ -61,8 +61,8 @@ class ModelProfile:
         if not self.headers:
             return {}
         identity = "" if session_id is None else str(session_id).strip()
-        if any(char in identity for char in ("\r", "\n", "\0")):
-            raise ValueError("session_id must not contain newlines or NUL characters")
+        if _has_ctl(identity):
+            raise ValueError("session_id must not contain control characters")
         resolved: dict[str, str] = {}
         for name, value in self.headers:
             if SESSION_ID_PLACEHOLDER in value:
@@ -71,6 +71,10 @@ class ModelProfile:
                 value = value.replace(SESSION_ID_PLACEHOLDER, identity)
             resolved[name] = value
         return resolved
+
+
+def _has_ctl(text: str) -> bool:
+    return any((ord(char) < 0x20 and char != "\t") or ord(char) == 0x7F for char in text)
 
 
 def _model_headers(value: Any, *, field_name: str) -> tuple[tuple[str, str], ...]:
@@ -99,8 +103,8 @@ def _model_headers(value: Any, *, field_name: str) -> tuple[tuple[str, str], ...
         if isinstance(raw, bool) or not isinstance(raw, (str, int, float)):
             raise ValueError(f"{field_name}.{name} must be a string")
         text = str(raw)
-        if any(char in text for char in ("\r", "\n", "\0")):
-            raise ValueError(f"{field_name}.{name} must not contain newlines or NUL characters")
+        if _has_ctl(text):
+            raise ValueError(f"{field_name}.{name} must not contain newlines or control characters")
         pairs.append((name, text))
     return tuple(pairs)
 
