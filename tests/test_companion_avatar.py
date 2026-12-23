@@ -310,3 +310,94 @@ def test_kitty_upload_roundtrip_and_chunk_boundaries():
         assert 0 < len(payload) <= 4096
         encoded.append(payload)
     assert b64decode("".join(encoded), validate=True) == (FRAMES / "aoi-0.png").read_bytes()
+
+
+@pytest.mark.parametrize("protocol", ["sixel", "kitty"])
+@pytest.mark.parametrize("show_cursor", [True, False])
+def test_avatar_frame_pins_renderer_cursor_and_autowrap_for_real_renderer(protocol, show_cursor, monkeypatch):
+    from prompt_toolkit.data_structures import Point, Size
+
+    monkeypatch.setattr("agent.companion.avatar.sixel_frame", lambda *args: f"{ESC}P0;1q{ST}")
+    avatar = Avatar()
+    avatar.protocol, avatar.cell = protocol, (8, 16)
+    output = []
+    pos = SimpleNamespace(xpos=80, ypos=4, width=46, height=12)
+    screen = SimpleNamespace(visible_windows_to_write_positions={avatar.window: pos}, show_cursor=show_cursor)
+    renderer = SimpleNamespace(
+        last_rendered_screen=screen,
+        _cursor_pos=Point(x=2, y=38),
+        _last_size=Size(rows=44, columns=170),
+        full_screen=True,
+    )
+    app = SimpleNamespace(
+        is_done=False, loop=SimpleNamespace(call_later=lambda *_args: None), create_background_task=None,
+        renderer=renderer, invalidate=lambda: None,
+        output=SimpleNamespace(write_raw=output.append, flush=lambda: None, get_size=lambda: Size(rows=44, columns=170)),
+    )
+    avatar.probed_size = app.output.get_size()
+    if protocol == "sixel":
+        avatar.sixel_size = avatar.cell
+        avatar.sixels[("lain", 0)] = f"{ESC}P0;1q{ST}"
+    avatar.rows("lain", "idle", "")
+    avatar.after_render(app)
+
+    assert len(output) == 1
+    seq = output[0]
+    assert seq.startswith(f"{ESC}[?25l{ESC}7")
+    assert f"{ESC}8{ESC}[?7l{ESC}[0m{ESC}[39;3H" in seq
+    if show_cursor:
+        assert seq.endswith(f"{ESC}[39;3H{ESC}[?25h")
+    else:
+        assert seq.endswith(f"{ESC}[39;3H")
+        assert f"{ESC}[?25h" not in seq
+
+
+def test_probe_swallows_oserror_and_repaint_anchors_fullscreen_cursor():
+    from prompt_toolkit.data_structures import Point, Size
+
+    avatar = Avatar()
+    avatar.replies = SimpleNamespace(parser=None)
+    size = Size(rows=40, columns=120)
+
+    def fail_write(_data):
+        raise OSError("broken pipe")
+
+    broken_app = SimpleNamespace(
+        output=SimpleNamespace(
+            get_size=lambda: size,
+            fileno=lambda: (_ for _ in ()).throw(OSError("no fd")),
+            write_raw=fail_write,
+            flush=lambda: (_ for _ in ()).throw(OSError("broken pipe")),
+        ),
+        invalidate=lambda: None,
+    )
+    avatar._probe(broken_app)  # Must not raise on closed PTY.
+
+    calls = []
+    renderer = SimpleNamespace(
+        full_screen=True,
+        _cursor_pos=Point(x=12, y=28),
+        _last_style="stale",
+        _last_screen="screen",
+    )
+    full_app = SimpleNamespace(
+        renderer=renderer,
+        output=SimpleNamespace(cursor_goto=lambda row, col: calls.append(("goto", row, col))),
+        invalidate=lambda: calls.append(("invalidate",)),
+    )
+    avatar._repaint(full_app)
+    assert calls == [("goto", 0, 0), ("invalidate",)]
+    assert renderer._cursor_pos == Point(x=0, y=0)
+    assert renderer._last_style is None
+    assert renderer._last_screen is None
+
+    minimal_calls = []
+    minimal_renderer = SimpleNamespace(_last_screen="screen")
+    minimal_app = SimpleNamespace(
+        renderer=minimal_renderer,
+        output=SimpleNamespace(),
+        invalidate=lambda: minimal_calls.append("invalidate"),
+    )
+    avatar._repaint(minimal_app)
+    assert minimal_renderer._last_screen is None
+    assert minimal_calls == ["invalidate"]

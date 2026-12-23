@@ -844,6 +844,7 @@ def test_restore_terminal_modes_only_writes_to_a_tty(monkeypatch, tty, fails) ->
     assert written == ([lifecycle._RESTORE_TERMINAL] if tty and not fails else [])
     if written:
         assert b"\x1b[?1000l" in written[0] and b"\x1b[?25h" in written[0]
+        assert b"\x1b[?2004l" in written[0] and b"\x1b[?7h" in written[0] and b"\x1b[0m" in written[0]
         assert b"\x1b[?1049" not in written[0]
 
     monkeypatch.setattr(lifecycle.sys, "__stdout__", None)

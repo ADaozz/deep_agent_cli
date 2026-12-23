@@ -188,7 +188,7 @@ class CliState:
         self.blocks.clear()
         self._tool_index.clear()
         self._exec_index.clear()
-        self._index_sig = (id(self.blocks), 0)
+        self._index_sig = (id(self.blocks), 0, 0)
         self.active_block = None
         self.pending_user_ids.clear()
         self.usage.clear()

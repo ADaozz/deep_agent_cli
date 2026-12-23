@@ -1174,3 +1174,355 @@ def test_help_shortcuts_status_hint_state_and_docs_mcp_schema_alignment(tmp_path
         parsed = load_mcp_file(sample)
         assert parsed.fatal is None, (idx, parsed.fatal)
         assert parsed.invalid == {}, (idx, parsed.invalid)
+
+
+def test_third_party_langchain_logs_and_stderr_do_not_leak_to_terminal(capsys, tmp_path, monkeypatch) -> None:
+    import warnings
+    from agent.redaction import SecretRef
+
+    runner = AgentRunner(model=scripted_model([AIMessage(content="done")]), backend=StateBackend())
+    secret_val = "sk-super-secret-value-12345"
+    monkeypatch.setattr(runner, "summary_secrets", lambda: (SecretRef(name="TEST_KEY", value=secret_val),))
+    with create_pipe_input() as pipe:
+        app = CliApplication(runner, input=pipe, output=DummyOutput())
+        app.buffer.text = "keep this input"
+        app._runtime_log_path = tmp_path / "logs" / "runtime.log"
+        before_blocks = len(app.state.blocks)
+
+        root = logging.getLogger()
+        prev_root = root.handlers[:]
+        prev_last_resort = logging.lastResort
+        prev_warn = warnings.showwarning
+
+        openai_logger = logging.getLogger("langchain_openai.chat_models.base")
+        cb_logger = logging.getLogger("langchain_core.callbacks.manager")
+        prev_cb_handlers = cb_logger.handlers[:]
+        prev_cb_propagate = cb_logger.propagate
+        explicit_stderr = logging.StreamHandler(sys.stderr)
+        cb_logger.handlers = [explicit_stderr]
+        cb_logger.propagate = False
+        try:
+            with app._capture_runtime_logs():
+                openai_logger.warning("OpenAI warning with %s", secret_val)
+                openai_logger.error("OpenAI validation error")
+                cb_logger.warning("Callback error with %s", secret_val)
+                warnings.showwarning(
+                    "stderr warning regression", UserWarning,
+                    "langchain_core/callbacks.py", 12, file=sys.stderr,
+                )
+                assert app.buffer.text == "keep this input"
+                # LangChain logger spam goes to runtime.log, not transcript blocks.
+                assert all(
+                    "OpenAI warning" not in str(getattr(b, "content", ""))
+                    and "Callback error" not in str(getattr(b, "content", ""))
+                    for b in app.state.blocks[before_blocks:]
+                )
+                assert app.state.blocks[-1].content == "UserWarning: stderr warning regression"
+            assert root.handlers == prev_root
+            assert logging.lastResort is prev_last_resort
+            assert cb_logger.handlers == [explicit_stderr]
+            assert warnings.showwarning is prev_warn
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert captured.out == ""
+            log_text = app._runtime_log_path.read_text(encoding="utf-8")
+            assert "OpenAI warning" in log_text
+            assert "OpenAI validation error" in log_text
+            assert "Callback error" in log_text
+            assert secret_val not in log_text
+            assert "$TEST_KEY" in log_text
+        finally:
+            cb_logger.handlers = prev_cb_handlers
+            cb_logger.propagate = prev_cb_propagate
+    runner.close()
+
+
+def test_live_run_async_captures_stray_stdio_without_desyncing_vt100_scroll(tmp_path) -> None:
+    import io
+    import re
+    from prompt_toolkit.data_structures import Size
+    from prompt_toolkit.output.vt100 import Vt100_Output
+    from prompt_toolkit.utils import get_cwidth
+    from agent.cli.state import MessageBlock, ToolBlock
+
+    class Vt100Emulator:
+        def __init__(self, cols: int, rows: int) -> None:
+            self.cols, self.rows = cols, rows
+            self.grid = [[" "] * cols for _ in range(rows)]
+            self.cx = self.cy = 0
+            self.autowrap = True
+            self.scrolled = 0
+            self.saved = (0, 0)
+
+        def feed(self, data: str) -> None:
+            i, n = 0, len(data)
+            while i < n:
+                ch = data[i]
+                if ch == "\x1b":
+                    if i + 1 < n and data[i + 1] == "[":
+                        m = re.match(r"\x1b\[(\??[0-9;]*)([A-Za-z])", data[i:])
+                        if m:
+                            params, cmd = m.group(1), m.group(2)
+                            i += m.end()
+                            nums = [int(p) for p in params.lstrip("?").split(";") if p.isdigit()]
+                            p1 = nums[0] if nums else 0
+                            if cmd == "A":
+                                self.cy = max(0, self.cy - (p1 or 1))
+                            elif cmd == "B":
+                                self.cy = min(self.rows - 1, self.cy + (p1 or 1))
+                            elif cmd == "C":
+                                self.cx = min(self.cols - 1, self.cx + (p1 or 1))
+                            elif cmd == "D":
+                                self.cx = max(0, self.cx - (p1 or 1))
+                            elif cmd in ("H", "f"):
+                                r = (nums[0] if len(nums) >= 1 else 1) - 1
+                                c = (nums[1] if len(nums) >= 2 else 1) - 1
+                                self.cy = max(0, min(self.rows - 1, r))
+                                self.cx = max(0, min(self.cols - 1, c))
+                            elif cmd == "K":
+                                if p1 == 0:
+                                    for x in range(self.cx, self.cols):
+                                        self.grid[self.cy][x] = " "
+                                elif p1 == 1:
+                                    for x in range(0, self.cx + 1):
+                                        self.grid[self.cy][x] = " "
+                                elif p1 == 2:
+                                    self.grid[self.cy] = [" "] * self.cols
+                            elif cmd == "J":
+                                if p1 == 0:
+                                    for x in range(self.cx, self.cols):
+                                        self.grid[self.cy][x] = " "
+                                    for y in range(self.cy + 1, self.rows):
+                                        self.grid[y] = [" "] * self.cols
+                                elif p1 == 2:
+                                    self.grid = [[" "] * self.cols for _ in range(self.rows)]
+                            elif cmd == "l" and params == "?7":
+                                self.autowrap = False
+                            elif cmd == "h" and params == "?7":
+                                self.autowrap = True
+                            continue
+                    elif i + 1 < n and data[i + 1] == "7":
+                        self.saved = (self.cx, self.cy)
+                        i += 2
+                        continue
+                    elif i + 1 < n and data[i + 1] == "8":
+                        self.cx, self.cy = self.saved
+                        i += 2
+                        continue
+                    elif i + 1 < n and data[i + 1] in ("]", "P", "_"):
+                        end = data.find("\x1b\\", i + 2)
+                        end2 = data.find("\x07", i + 2)
+                        cands = [e for e in (end, end2) if e != -1]
+                        if cands:
+                            e = min(cands)
+                            i = e + (2 if e == end else 1)
+                            continue
+                    i += 1
+                elif ch == "\x08":
+                    self.cx = max(0, self.cx - 1)
+                    i += 1
+                elif ch == "\r":
+                    self.cx = 0
+                    i += 1
+                elif ch == "\n":
+                    if self.cy + 1 >= self.rows:
+                        self.grid.pop(0)
+                        self.grid.append([" "] * self.cols)
+                        self.scrolled += 1
+                    else:
+                        self.cy += 1
+                    i += 1
+                else:
+                    w = max(0, get_cwidth(ch))
+                    if w == 0:
+                        i += 1
+                        continue
+                    if self.cx + w > self.cols:
+                        if self.autowrap:
+                            self.cx = 0
+                            if self.cy + 1 >= self.rows:
+                                self.grid.pop(0)
+                                self.grid.append([" "] * self.cols)
+                                self.scrolled += 1
+                            else:
+                                self.cy += 1
+                        else:
+                            self.cx = self.cols - w
+                    if self.cx < self.cols:
+                        if self.grid[self.cy][self.cx] == "" and self.cx > 0:
+                            self.grid[self.cy][self.cx - 1] = " "
+                        if w == 2 and self.cx + 1 < self.cols and self.grid[self.cy][self.cx + 1] != "":
+                            if self.cx + 2 < self.cols and self.grid[self.cy][self.cx + 2] == "":
+                                self.grid[self.cy][self.cx + 2] = " "
+                        if w == 1 and self.cx + 1 < self.cols and self.grid[self.cy][self.cx + 1] == "":
+                            self.grid[self.cy][self.cx + 1] = " "
+                        self.grid[self.cy][self.cx] = ch
+                        if w == 2 and self.cx + 1 < self.cols:
+                            self.grid[self.cy][self.cx + 1] = ""
+                    self.cx = min(self.cols - 1, self.cx + w) if not self.autowrap else self.cx + w
+                    i += 1
+
+        def lines(self) -> list[str]:
+            return ["".join(row).rstrip() for row in self.grid]
+
+    class LiveStdout:
+        def __init__(self, target: Vt100Emulator) -> None:
+            self._target = target
+
+        def write(self, data: str) -> None:
+            self._target.feed(data)
+
+        def flush(self) -> None:
+            pass
+
+        def isatty(self) -> bool:
+            return True
+
+        def fileno(self) -> int:
+            raise io.UnsupportedOperation()
+
+    async def driver() -> None:
+        cols, rows = 120, 30
+        emu = Vt100Emulator(cols, rows)
+        runner = AgentRunner(model=scripted_model([AIMessage(content="ok")]), backend=StateBackend(), thread_id="live-stdio")
+        orig_stdout, orig_stderr = sys.stdout, sys.stderr
+        try:
+            with create_pipe_input() as pipe:
+                out = Vt100_Output(LiveStdout(emu), get_size=lambda: Size(rows=rows, columns=cols), term="xterm-256color")
+                app = CliApplication(runner, input=pipe, output=out)
+                app._runtime_log_path = tmp_path / "logs" / "runtime.log"
+                app.buffer.text = "active editor draft"
+                app.state.running = True
+                app.state.status = "Working…  Esc to cancel"
+                for i in range(16):
+                    app.state.blocks.append(MessageBlock(kind="user", content=f"Prompt {i}"))
+                    app.state.blocks.append(MessageBlock(kind="assistant", content=f"Answer {i} unique body"))
+                app.state.blocks.append(ToolBlock("rt", "execute", {"command": "sleep 5"}, output="r1\nr2", artifact={"running": True}, status="running"))
+
+                task = asyncio.create_task(app.run_async())
+                await asyncio.sleep(0.15)
+                assert sys.stdout is not orig_stdout
+                assert sys.stderr is not orig_stderr
+
+                logging.getLogger("langchain_openai.chat_models.base").warning("LangChain chunk warning")
+                sys.stderr.write("langchain error\n")
+                print("stray stdout")
+                pipe.send_text("\x1b[<64;20;15M")
+                await asyncio.sleep(0.1)
+                pipe.send_text("\x1b[<64;20;15M")
+                await asyncio.sleep(0.1)
+
+                scr = app.application.renderer._last_screen
+                assert scr is not None
+                scr_lines = []
+                for y in range(rows):
+                    chars, x = [], 0
+                    while x < cols:
+                        cell = scr.data_buffer[y][x]
+                        chars.append(cell.char)
+                        x += cell.width or 1
+                    scr_lines.append("".join(chars).rstrip())
+                emu_lines = emu.lines()
+                assert emu.scrolled == 0
+                assert emu_lines == scr_lines
+                working_rows = [y for y, line in enumerate(emu_lines) if "Working…" in line]
+                editor_rows = [y for y, line in enumerate(emu_lines) if "active editor draft" in line]
+                assert len(working_rows) == 1
+                assert len(editor_rows) == 1
+                assert working_rows[0] < editor_rows[0]
+                answers = [line.strip() for line in emu_lines if "unique body" in line]
+                assert len(answers) == len(set(answers))
+
+                app.application.exit()
+                await asyncio.wait_for(task, timeout=2.0)
+
+            assert sys.stdout is orig_stdout
+            assert sys.stderr is orig_stderr
+            runtime_log = app._runtime_log_path.read_text(encoding="utf-8")
+            assert "LangChain chunk warning" in runtime_log
+            assert "langchain error" in runtime_log
+            assert "stray stdout" in runtime_log
+        finally:
+            assert sys.stdout is orig_stdout
+            assert sys.stderr is orig_stderr
+            runner.close()
+
+    asyncio.run(driver())
+
+
+def test_rich_handler_buffer_writes_mcp_redaction_and_warning_sanitization(capsys, tmp_path, monkeypatch) -> None:
+    import io
+    import warnings
+    from rich.console import Console
+    from rich.logging import RichHandler
+    from agent.redaction import SecretRef
+
+    runner = AgentRunner(model=scripted_model([AIMessage(content="done")]), backend=StateBackend())
+    secret_val = "sk-rich-mcp-secret-98765"
+    monkeypatch.setattr(runner, "summary_secrets", lambda: (SecretRef(name="API_TOKEN", value=secret_val),))
+    with create_pipe_input() as pipe:
+        app = CliApplication(runner, input=pipe, output=DummyOutput())
+        app._runtime_log_path = tmp_path / "logs" / "runtime.log"
+        app._mcp_log_path = tmp_path / "logs" / "mcp.log"
+
+        rich_logger = logging.getLogger("test_third_party.rich_stdio")
+        mem_logger = logging.getLogger("test_third_party.rich_memory")
+        prev_rich = (rich_logger.handlers[:], rich_logger.propagate)
+        prev_mem = (mem_logger.handlers[:], mem_logger.propagate)
+        mem_buf = io.StringIO()
+        rich_stdio = RichHandler(console=Console(stderr=True))
+        rich_mem = RichHandler(console=Console(file=mem_buf))
+        rich_logger.handlers = [rich_stdio]
+        rich_logger.propagate = False
+        mem_logger.handlers = [rich_mem]
+        mem_logger.propagate = False
+        try:
+            with app._capture_runtime_logs():
+                assert rich_mem in mem_logger.handlers
+                assert rich_stdio not in rich_logger.handlers
+                rich_logger.warning("rich stderr leak %s", secret_val)
+                mem_logger.warning("in-memory rich log")
+                logging.getLogger("mcp").warning("mcp secret %s", secret_val)
+                with app._capture_terminal_stdio():
+                    zh = "中".encode("utf-8")
+                    sys.stderr.buffer.write(b"buf err split " + zh[:1])
+                    sys.stderr.buffer.write(zh[1:] + b"\n")
+                    sys.stdout.buffer.write(b"buf out line\n")
+                    warnings.showwarning(
+                        f"\x1b[31mwarn ansi {secret_val}\x1b[0m",
+                        UserWarning,
+                        "third_party/mod.py",
+                        7,
+                        file=sys.stderr,
+                    )
+                app._show_runtime_log(f"\x1b[2Jdirect log {secret_val}")
+            assert rich_logger.handlers == [rich_stdio]
+            assert mem_logger.handlers == [rich_mem]
+
+            captured = capsys.readouterr()
+            assert captured.err == ""
+            assert captured.out == ""
+            assert "in-memory rich log" in mem_buf.getvalue()
+
+            runtime_text = app._runtime_log_path.read_text(encoding="utf-8")
+            assert "rich stderr leak" in runtime_text
+            assert "buf err split 中" in runtime_text
+            assert "buf out line" in runtime_text
+            assert secret_val not in runtime_text
+            assert "$API_TOKEN" in runtime_text
+
+            mcp_text = app._mcp_log_path.read_text(encoding="utf-8")
+            assert "mcp secret" in mcp_text
+            assert secret_val not in mcp_text
+            assert "$API_TOKEN" in mcp_text
+
+            warn_block = app.state.blocks[-2].content
+            direct_block = app.state.blocks[-1].content
+            assert warn_block == "UserWarning: warn ansi $API_TOKEN"
+            assert direct_block == "direct log $API_TOKEN"
+            assert "\x1b" not in warn_block and "\x1b" not in direct_block
+            assert secret_val not in warn_block and secret_val not in direct_block
+        finally:
+            rich_logger.handlers, rich_logger.propagate = prev_rich
+            mem_logger.handlers, mem_logger.propagate = prev_mem
+    runner.close()

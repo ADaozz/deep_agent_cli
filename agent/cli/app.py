@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from dataclasses import replace
+import io
 import logging
 import os
 from pathlib import Path
 import signal
+import sys
+import threading
 import time
 from time import monotonic
 from typing import Any
@@ -99,6 +103,7 @@ from agent.companion.controller import Companion
 from agent.companion.panel import build_panel, geometry
 from agent.companion.session_inspector import build_session_inspector
 from agent.mcp.contracts import MCPLogHandler
+from agent.redaction import redact_diagnostic_text
 from agent.runtime.contracts import RunEvent, observation_scope
 from agent.runtime.runner import AgentRunner
 from agent.sessions.reader import read_readonly_transcript
@@ -136,6 +141,8 @@ class CliApplication:
         manager = getattr(runner, "mcp", None)
         mcp_config_dir = config_dir or (manager.path.parent if manager is not None else None)
         self._mcp_log_path = mcp_config_dir / "logs" / f"mcp-{os.getpid()}.log" if mcp_config_dir is not None else None
+        self._runtime_log_path = mcp_config_dir / "logs" / f"runtime-{os.getpid()}.log" if mcp_config_dir is not None else None
+        self._runtime_log_handler: logging.Handler | None = None
         if config_dir is not None:
             sandbox = runner.settings.sandbox if runner.settings is not None else runner._sandbox_config
             require_keybindings_outside_workspace(config_dir, sandbox.workspace if sandbox is not None else Path.cwd())
@@ -569,7 +576,8 @@ class CliApplication:
                     await self.sessions.start()
                     for job in (self.companion.monitor, self.companion.observe):
                         self.lifecycle.spawn(job(), stop=TaskStop.CANCEL, name=f"companion-{job.__name__}")
-                    await self.application.run_async(pre_run=self._before_ui)
+                    with self._capture_terminal_stdio():
+                        await self.application.run_async(pre_run=self._before_ui)
                 finally:
                     self._companion_panel.avatar.close(self.application)
                     await self.lifecycle.shutdown()
@@ -616,6 +624,27 @@ class CliApplication:
         _start_operation(self, manager.connect_pending, quiet_success=True)
 
     @contextmanager
+    def _capture_terminal_stdio(self) -> Iterator[None]:
+        def _sink(stream_name: str, line: str) -> None:
+            handler = self._runtime_log_handler
+            if handler is None:
+                return
+            record = logging.LogRecord(f"stdio.{stream_name}", logging.WARNING, "", 0, line, (), None)
+            handler.handle(record)
+
+        prev_stdout, prev_stderr = sys.stdout, sys.stderr
+        out_proxy = _CapturedTerminalStream("stdout", lambda line: _sink("stdout", line))
+        err_proxy = _CapturedTerminalStream("stderr", lambda line: _sink("stderr", line))
+        sys.stdout = out_proxy  # type: ignore[assignment]
+        sys.stderr = err_proxy  # type: ignore[assignment]
+        try:
+            yield
+        finally:
+            sys.stdout, sys.stderr = prev_stdout, prev_stderr
+            out_proxy.flush()
+            err_proxy.flush()
+
+    @contextmanager
     def _capture_runtime_logs(self) -> Iterator[None]:
         if getattr(self, "_runtime_logs_active", False):
             yield
@@ -636,17 +665,33 @@ class CliApplication:
                 if record.levelno >= logging.WARNING:
                     _post(record.getMessage())
 
+        secrets_provider = getattr(self.runner, "summary_secrets", lambda: ())
+        log_fmt = "%(asctime)s %(levelname)s %(name)s: %(message)s"
         handler = TranscriptHandler()
         mcp_handler: logging.Handler = logging.NullHandler()
         if self._mcp_log_path is not None:
             self._mcp_log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
             self._mcp_log_path.parent.chmod(0o700)
             mcp_handler = MCPLogHandler(self._mcp_log_path, maxBytes=2 * 1024 * 1024, backupCount=2, encoding="utf-8")
-            mcp_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+            mcp_handler.setFormatter(_RedactingLogFormatter(log_fmt, secrets_provider))
+        runtime_handler: logging.Handler = logging.NullHandler()
+        if self._runtime_log_path is not None:
+            try:
+                self._runtime_log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                self._runtime_log_path.parent.chmod(0o700)
+                runtime_handler = MCPLogHandler(
+                    self._runtime_log_path, maxBytes=2 * 1024 * 1024, backupCount=2,
+                    encoding="utf-8", delay=True,
+                )
+                runtime_handler.setFormatter(_RedactingLogFormatter(log_fmt, secrets_provider))
+            except OSError:
+                runtime_handler = logging.NullHandler()
+        runtime_handler.setLevel(logging.WARNING)
+        stdio_streams = tuple(s for s in (sys.stdout, sys.stderr, sys.__stdout__, sys.__stderr__) if s is not None)
         prev_warn = warnings.showwarning
 
         def show_warning(message, category, filename, lineno, file=None, line=None):
-            if file is not None:
+            if file is not None and file not in stdio_streams and not isinstance(file, _CapturedTerminalStream):
                 prev_warn(message, category, filename, lineno, file=file, line=line)
                 return
             text = f"{category.__name__}: {str(message)[:2000]}"
@@ -655,12 +700,29 @@ class CliApplication:
             else:
                 _post(text)
 
+        dedicated_names = ("deepagents.backends.filesystem", "fastmcp", "mcp")
         previous = []
-        for name in ("deepagents.backends.filesystem", "fastmcp", "mcp"):
+        for name in dedicated_names:
             logger = logging.getLogger(name)
             previous.append((logger, logger.handlers[:], logger.propagate))
             logger.handlers = [handler if name == "deepagents.backends.filesystem" else mcp_handler]
             logger.propagate = False
+        dedicated_set = set(dedicated_names)
+        for obj in list(logging.Logger.manager.loggerDict.values()):
+            if not isinstance(obj, logging.Logger) or obj.name in dedicated_set:
+                continue
+            if any(_is_stdio_log_handler(h, stdio_streams) for h in obj.handlers):
+                previous.append((obj, obj.handlers[:], obj.propagate))
+                new_handlers = [h for h in obj.handlers if not _is_stdio_log_handler(h, stdio_streams)]
+                if runtime_handler not in new_handlers:
+                    new_handlers.append(runtime_handler)
+                obj.handlers = new_handlers
+        root = logging.getLogger()
+        prev_root_handlers = root.handlers[:]
+        prev_last_resort = logging.lastResort
+        root.handlers = [h for h in prev_root_handlers if not _is_stdio_log_handler(h, stdio_streams)] + [runtime_handler]
+        logging.lastResort = runtime_handler
+        self._runtime_log_handler = runtime_handler
         try:
             self._runtime_logs_active = True
             with warnings.catch_warnings():
@@ -668,13 +730,21 @@ class CliApplication:
                 yield
         finally:
             self._runtime_logs_active = False
+            self._runtime_log_handler = None
+            logging.lastResort = prev_last_resort
+            root.handlers = prev_root_handlers
             for logger, handlers, propagate in previous:
                 logger.handlers, logger.propagate = handlers, propagate
             handler.close()
             mcp_handler.close()
+            runtime_handler.close()
 
     def _show_runtime_log(self, message: str) -> None:
-        self.state.add_system(message)
+        try:
+            secrets = self.runner.summary_secrets()
+        except Exception:  # noqa: BLE001
+            secrets = ()
+        self.state.add_system(redact_diagnostic_text(message, secrets))
         self.application.invalidate()
 
     def _start_git_watch(self) -> None:
@@ -1299,6 +1369,165 @@ class CliApplication:
 def default_config_dir() -> Path:
     configured = os.environ.get("DEEP_AGENT_CONFIG_DIR")
     return Path(configured).expanduser() if configured else Path.home() / ".deep-agent"
+
+
+class _RedactingLogFormatter(logging.Formatter):
+    """Format log records while redacting known secrets and terminal control codes."""
+
+    def __init__(self, fmt: str, secrets_provider: Callable[[], Any]) -> None:
+        super().__init__(fmt)
+        self._secrets_provider = secrets_provider
+
+    def format(self, record: logging.LogRecord) -> str:
+        formatted = super().format(record)
+        try:
+            secrets = self._secrets_provider()
+        except Exception:  # noqa: BLE001
+            secrets = ()
+        return redact_diagnostic_text(formatted, secrets)
+
+
+class _CapturedBinaryStream:
+    """Thread-safe binary view backing ``_CapturedTerminalStream.buffer``."""
+
+    def __init__(self, text_stream: _CapturedTerminalStream) -> None:
+        self._text = text_stream
+        self._lock = threading.Lock()
+        self._decoder = codecs.getincrementaldecoder(text_stream.encoding)(errors=text_stream.errors)
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("fileno")
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        raw = bytes(data)
+        if not raw:
+            return 0
+        with self._lock:
+            decoded = self._decoder.decode(raw, final=False)
+        if decoded:
+            self._text.write(decoded)
+        return len(raw)
+
+    def writelines(self, lines: Iterable[bytes | bytearray | memoryview]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def _flush_decoder(self) -> None:
+        with self._lock:
+            tail = self._decoder.decode(b"", final=True)
+        if tail:
+            self._text.write(tail)
+
+    def flush(self) -> None:
+        self._flush_decoder()
+        self._text.flush()
+
+    def close(self) -> None:
+        self.flush()
+
+
+class _CapturedTerminalStream:
+    """Thread-safe text stream proxy that diverts direct stdout/stderr writes off the TUI."""
+
+    encoding = "utf-8"
+    errors = "replace"
+    _MAX_BUFFER_CHARS = 8192
+
+    def __init__(self, stream_name: str, sink: Callable[[str], None]) -> None:
+        self._stream_name = stream_name
+        self._sink = sink
+        self._lock = threading.Lock()
+        self._local = threading.local()
+        self._buffer = ""
+        self.buffer = _CapturedBinaryStream(self)
+
+    def isatty(self) -> bool:
+        return False
+
+    def writable(self) -> bool:
+        return True
+
+    def readable(self) -> bool:
+        return False
+
+    def fileno(self) -> int:
+        raise io.UnsupportedOperation("fileno")
+
+    def _emit_lines(self, lines: list[str]) -> None:
+        if getattr(self._local, "active", False):
+            return
+        self._local.active = True
+        try:
+            for line in lines:
+                if line:
+                    self._sink(line)
+        finally:
+            self._local.active = False
+
+    def write(self, data: str) -> int:
+        if not data:
+            return 0
+        text = str(data).replace("\r", "")
+        to_emit: list[str] = []
+        with self._lock:
+            combined = self._buffer + text
+            if "\n" in combined:
+                parts = combined.split("\n")
+                to_emit = parts[:-1]
+                self._buffer = parts[-1]
+            else:
+                self._buffer = combined
+            if len(self._buffer) > self._MAX_BUFFER_CHARS:
+                to_emit.append(self._buffer)
+                self._buffer = ""
+        if to_emit:
+            self._emit_lines(to_emit)
+        return len(data)
+
+    def writelines(self, lines: Iterable[str]) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        self.buffer._flush_decoder()
+        with self._lock:
+            pending = self._buffer
+            self._buffer = ""
+        if pending:
+            self._emit_lines([pending])
+
+    def close(self) -> None:
+        self.flush()
+
+
+def _is_stdio_log_handler(handler: logging.Handler, stdio_streams: tuple[Any, ...]) -> bool:
+    if isinstance(handler, logging.FileHandler):
+        return False
+    stream = getattr(handler, "stream", None)
+    if stream is None:
+        console = getattr(handler, "console", None)
+        if console is None:
+            return False
+        if getattr(console, "_file", None) is None:
+            return True
+        stream = getattr(console, "file", None)
+    if stream is None:
+        return False
+    if stream in stdio_streams:
+        return True
+    try:
+        return bool(stream.isatty())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _register_terminal_sequences() -> None:

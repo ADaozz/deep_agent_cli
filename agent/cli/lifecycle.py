@@ -61,13 +61,17 @@ class TaskCleanupFailure:
     error: BaseException | None = None
 
 
-# Idempotent only: no alternate-screen exit, which moves the cursor when the
-# terminal is not on the alternate screen.
-_RESTORE_TERMINAL = b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?25h"
+# Idempotent only: mouse reporting off, bracketed paste off, autowrap on,
+# SGR reset, and cursor visible. No alternate-screen exit, which moves the
+# cursor when the terminal is not on the alternate screen.
+_RESTORE_TERMINAL = (
+    b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l"
+    b"\x1b[?2004l\x1b[?7h\x1b[0m\x1b[?25h"
+)
 
 
 def restore_terminal_modes() -> None:
-    """Turn mouse reporting off and show the cursor, whatever state the UI left."""
+    """Restore mouse, bracketed paste, autowrap, SGR, and cursor visibility."""
     stream = sys.__stdout__
     if stream is None:
         return

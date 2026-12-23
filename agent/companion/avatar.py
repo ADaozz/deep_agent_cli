@@ -12,6 +12,7 @@ import termios
 from time import monotonic
 from typing import NamedTuple
 
+from prompt_toolkit.data_structures import Point
 from prompt_toolkit.output.color_depth import ColorDepth
 from prompt_toolkit.output.vt100 import Vt100_Output
 
@@ -45,6 +46,27 @@ class Placement(NamedTuple):
 
     def image_id(self, base):
         return base + self.frame + (16 if self.name == "aoi" else 0)
+
+
+def _frame_escape_sequence(app, screen, key: Placement, payload: str) -> str:
+    body = f"{ESC}7{ESC}[{key.y+1};{key.x+1}H{payload}{ESC}8"
+    renderer = getattr(app, "renderer", None)
+    cursor = getattr(renderer, "_cursor_pos", None)
+    if cursor is None:
+        return body
+    cx = max(0, int(cursor.x))
+    cy = max(0, int(cursor.y))
+    size = getattr(renderer, "_last_size", None)
+    if size is not None:
+        cols = getattr(size, "columns", 0)
+        rows = getattr(size, "rows", 0)
+        if cols > 0:
+            cx = min(cx, cols - 1)
+        if rows > 0:
+            cy = min(cy, rows - 1)
+    autowrap_off = f"{ESC}[?7l" if getattr(renderer, "full_screen", False) else ""
+    restore_vis = f"{ESC}[?25h" if getattr(screen, "show_cursor", True) else ""
+    return f"{ESC}[?25l{body}{autowrap_off}{ESC}[0m{ESC}[{cy+1};{cx+1}H{restore_vis}"
 
 
 class Avatar:
@@ -141,8 +163,11 @@ class Avatar:
                     self._set_cell(w // cols, h // rows)
             except (OSError, ValueError):
                 pass
-            app.output.write_raw(QUERY if first else ESC + "[16t")
-            app.output.flush()
+            try:
+                app.output.write_raw(QUERY if first else ESC + "[16t")
+                app.output.flush()
+            except OSError:
+                pass
 
     def _release(self, app) -> None:
         if self.pending:
@@ -293,7 +318,7 @@ class Avatar:
                 return
             start = monotonic()
             try:
-                app.output.write_raw(f"{ESC}7{ESC}[{key.y+1};{key.x+1}H{payload}{ESC}8")
+                app.output.write_raw(_frame_escape_sequence(app, screen, key, payload))
                 app.output.flush()
             except OSError:
                 self.protocol = None
@@ -310,5 +335,16 @@ class Avatar:
 
     @staticmethod
     def _repaint(app) -> None:
-        app.renderer._last_screen = None
+        renderer = getattr(app, "renderer", None)
+        output = getattr(app, "output", None)
+        if renderer is not None:
+            if getattr(renderer, "full_screen", False) and hasattr(output, "cursor_goto"):
+                try:
+                    output.cursor_goto(0, 0)
+                except OSError:
+                    pass
+                else:
+                    renderer._cursor_pos = Point(x=0, y=0)
+                    renderer._last_style = None
+            renderer._last_screen = None
         app.invalidate()
